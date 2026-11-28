@@ -64,6 +64,9 @@ struct Fixture {
     filings: Vec<Filing>,
     #[serde(default)]
     agent_calibration: BTreeMap<String, f64>,
+    /// What whoever built this data says about it, such as how the universe was chosen.
+    #[serde(default)]
+    assumptions: Vec<String>,
 }
 
 /// Market data loaded from a fixture. Cheap to clone.
@@ -88,6 +91,15 @@ impl FixtureMarket {
     /// Starting calibration per agent, to seed the store with.
     pub fn seed_calibrations(&self) -> &BTreeMap<String, f64> {
         &self.0.agent_calibration
+    }
+
+    /// The assumptions behind this data, which go into every contract and delivery made
+    /// from it. Data that states none says so, rather than claiming to be unbiased.
+    pub fn assumptions(&self) -> Vec<String> {
+        if self.0.assumptions.is_empty() {
+            return vec!["data_assumptions_not_stated".into()];
+        }
+        self.0.assumptions.clone()
     }
 
     /// What a worker may read: filings in `markets` only, and the given calibrations.
@@ -266,6 +278,16 @@ mod tests {
             "/../../fixtures/market.json"
         ))
         .unwrap()
+    }
+
+    /// Data says what it assumes; data that says nothing is not taken to be unbiased.
+    #[test]
+    fn assumptions_come_from_the_data() {
+        let stated = market().assumptions();
+        assert!(stated.contains(&"point_in_time_universe_without_survivor_bias".to_string()));
+        let silent = r#"{"securities": [], "financials": [], "prices": [], "filings": []}"#;
+        let silent = FixtureMarket::parse(silent).unwrap();
+        assert_eq!(silent.assumptions(), ["data_assumptions_not_stated"]);
     }
 
     fn tickers(market: &FixtureMarket, day: &str) -> Vec<String> {

@@ -6,7 +6,7 @@ Reply with one JSON object and nothing else:
 Tools:
 
 1. research {}
-   Three specialists and an investment committee review the best candidates for the task's date. Returns, for each security, the consensus score, the dispersion between reviewers, whether it is vetoed and whether it needs a person's review, plus the committee's suggested weights. Do this first.
+   Three specialists and an investment committee review the best candidates for the task's date. Returns, for each security, the consensus score, the dispersion between reviewers, whether it is vetoed and whether it needs a person's review, plus the committee's suggested weights. A security marked NOT-REVIEWED was only screened: the specialists did not examine it, and it cannot be held. Do this first.
 
 2. screen {}
    The quantitative screen alone: every security's score and veto reasons. Optional.
@@ -23,7 +23,7 @@ Tools:
    The committee's suggestion already meets all of these. A person may have to approve the draft.
 
 5. submit_paper_orders {}
-   Place paper orders for the latest draft. A person must approve them. If the approval is refused, do not ask again; finish.
+   Place paper orders for the latest draft. A person must approve them. If the approval is refused, do not ask again; finish. Orders are placed once per task: after that, no new draft and no further orders are accepted, so finish.
 
 6. finish {"note": "<what you did>"}
    You are done. The harness then verifies the work independently. If it finds gaps, you will be told and can fix them.

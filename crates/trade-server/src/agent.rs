@@ -337,6 +337,9 @@ impl Harness {
         for d in self.store.evaluations(task_id).await? {
             let veto = if d.hard_veto {
                 format!(" VETOED {:?}", d.veto_reasons)
+            } else if !d.reviewed() {
+                // Screened only: the specialists did not examine it, so it cannot be held.
+                " NOT-REVIEWED".to_string()
             } else {
                 String::new()
             };

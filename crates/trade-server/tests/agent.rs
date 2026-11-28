@@ -11,8 +11,12 @@ use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
-use trade_core::{ActionIntentStatus, ApprovalId, Completeness, GateError, TaskId};
+use trade_core::{
+    ActionIntentStatus, ApprovalId, Completeness, GateError, PreDispatchError, TaskId,
+};
+use trade_gate::run;
 use trade_server::agent::{OBSERVATION, REPLY};
+use trade_server::tools::SubmitOrders;
 use trade_server::{AgentModel, Harness, Step};
 
 /// Replies in order; then it keeps saying `finish`. Keeps every request it receives.
@@ -359,4 +363,93 @@ async fn an_unreachable_model_leaves_the_task_unchanged() {
         (after.state(), after.turns_used),
         (before.state(), before.turns_used)
     );
+}
+
+/// Research screens every security, but the specialists examine only the best candidates.
+/// One they did not examine is left out of the committee's suggestion, is marked for the
+/// model, and is refused by the gate whoever proposes it.
+#[tokio::test]
+async fn a_security_the_specialists_did_not_examine_cannot_be_held() {
+    // With two candidates examined, find one the specialists skip.
+    let mut probe = common::harness().await;
+    probe.strategy.research.max_candidates = 2;
+    let probe_task = common::start(&probe, "2026-02-10").await;
+    probe.advance(&probe_task).await.unwrap();
+    let decisions = probe.store.evaluations(&probe_task).await.unwrap();
+    let skipped = decisions
+        .iter()
+        .find(|d| !d.reviewed() && !d.hard_veto && d.consensus_score > 0.0)
+        .expect("a positive candidate nobody examined")
+        .ticker
+        .clone();
+    let (_, suggested) = probe.proposal(&probe_task).await.unwrap();
+    assert!(!suggested.weights.is_empty());
+    assert!(!suggested.weights.contains_key(&skipped), "{suggested:?}");
+
+    let mut base = common::harness().await;
+    base.strategy.research.max_candidates = 2;
+    let draft = format!(
+        r#"{{"tool": "create_rebalance_draft", "args": {{"weights_bps": {{"{skipped}": 1000}}}}}}"#
+    );
+    let (h, _) = agent_harness(base, &[r#"{"tool": "research", "args": {}}"#, &draft]).await;
+    let task = common::start(&h, "2026-02-10").await;
+    h.advance(&task).await.unwrap();
+    let said = transcript(&h, &task).await;
+    assert!(
+        said.iter()
+            .any(|l| l.contains(&format!("{skipped} ")) && l.contains("NOT-REVIEWED")),
+        "{said:#?}"
+    );
+    let refusal = format!(
+        "create_rebalance_draft: refused: business_rule_violation:unevaluated_ticker:{skipped}"
+    );
+    assert!(said.iter().any(|l| l.starts_with(&refusal)), "{said:#?}");
+    assert!(h.store.latest_draft(&task).await.unwrap().is_none());
+}
+
+/// Orders are placed once per task. After that the gate accepts neither a new draft nor
+/// orders for another draft, so a rework cannot double the position.
+#[tokio::test]
+async fn orders_are_placed_once_per_task() {
+    let (h, _) = agent_harness(
+        common::harness().await,
+        &[
+            r#"{"tool": "research", "args": {}}"#,
+            COMMITTEE_DRAFT,
+            // A second draft before the orders is fine: the orders take the latest.
+            r#"{"tool": "create_rebalance_draft", "args": {"weights_bps": {"CAT_IND": 3000, "MSFT_QUAL": 3000}}}"#,
+            r#"{"tool": "submit_paper_orders", "args": {}}"#,
+            r#"{"tool": "create_rebalance_draft", "args": {"weights_bps": {"CAT_IND": 3500}}}"#,
+            r#"{"tool": "finish", "args": {}}"#,
+        ],
+    )
+    .await;
+    let task = common::start(&h, "2026-02-10").await;
+    let step = h.advance(&task).await.unwrap();
+    let step = approve(&h, step, true).await;
+    let step = approve(&h, step, true).await;
+    let step = approve(&h, step, true).await;
+    let Step::Delivered(manifest) = &step else {
+        panic!("expected a delivery, got {step:?}")
+    };
+    // What is delivered is what was ordered: the second draft.
+    assert_eq!(manifest.completeness, Completeness::Complete);
+    assert_eq!(manifest.weights.len(), 2);
+    assert_eq!(h.broker.count_orders_for_task(&task), 1);
+    let said = transcript(&h, &task).await;
+    let refusal = "create_rebalance_draft: refused: business_rule_violation:orders_already_placed";
+    assert!(said.iter().any(|l| l.starts_with(refusal)), "{said:#?}");
+
+    // Sent back for rework, the gate still refuses orders for the earlier draft.
+    h.dispute(&task, "do more", "pm_alice").await.unwrap();
+    let contract = h.store.contract(&task).await.unwrap().unwrap();
+    let first = h.store.draft(&format!("DRAFT-{task}-1")).await.unwrap();
+    let request = SubmitOrders::request(&contract, first.expect("the first draft"));
+    let again = run(&h.store, &h.order_tool(), &request).await;
+    assert!(
+        matches!(&again, Err(GateError::PreDispatch(PreDispatchError::BusinessRuleViolation(r)))
+            if r.starts_with("orders_already_placed:")),
+        "{again:?}"
+    );
+    assert_eq!(h.broker.count_orders_for_task(&task), 1);
 }

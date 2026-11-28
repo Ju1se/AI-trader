@@ -664,3 +664,114 @@ async fn a_task_out_of_budget_waits_for_its_owner() {
     let (_, task) = call(&router, "GET", &format!("/v1/tasks/{other}"), owner, None).await;
     assert_eq!(state(&task), "HANDED_OFF");
 }
+
+/// A request that could never be pinned creates no task, and a task left in the queue by a
+/// try that stopped part-way is framed when its trigger comes again.
+#[tokio::test]
+async fn a_bad_request_creates_nothing_and_a_queued_task_is_framed_on_retry() {
+    let (app, router) = app(false).await;
+    let mut body = new_task(Some("2026-02-10"));
+    body["goal"] = json!("  ");
+    let (status, err) = call(&router, "POST", "/v1/tasks", Some("alice"), Some(body)).await;
+    assert_eq!(
+        (status, err["error"]["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_request"))
+    );
+    let (_, list) = call(&router, "GET", "/v1/tasks", Some("alice"), None).await;
+    assert_eq!(list["total"], 0);
+
+    // Admitted but never framed, as after a crash between the two.
+    let queued = app.harness().admit("retry-me", "alice", "api").await;
+    assert_eq!(queued.unwrap().0.state().code(), "QUEUED");
+    let mut again = new_task(Some("2026-02-10"));
+    again["trigger_key"] = json!("retry-me");
+    let (status, body) = call(&router, "POST", "/v1/tasks", Some("alice"), Some(again)).await;
+    assert_eq!(
+        (status, body["created"].as_bool(), state(&body)),
+        (StatusCode::OK, Some(false), "RUNNING")
+    );
+    // The contract carries what the data states about itself, and the task has its plan.
+    let assumptions = body["task"]["contract"]["assumptions"].to_string();
+    assert!(
+        assumptions.contains("without_survivor_bias"),
+        "{assumptions}"
+    );
+    assert_eq!(body["task"]["plan"]["version"], 1);
+}
+
+/// A cancelled task leaves nothing in the approval inbox, and its request can no longer be
+/// decided.
+#[tokio::test]
+async fn cancelling_a_task_closes_its_approval() {
+    let (_, router) = app(false).await;
+    let id = create(&router, Some("2026-02-10")).await;
+    let step = advance(&router, &id).await;
+    let approval = step["step"]["approval_id"].as_str().unwrap().to_string();
+    let cancel = Some(json!({"reason": "not needed"}));
+    let path = format!("/v1/tasks/{id}/cancel");
+    let (status, body) = call(&router, "POST", &path, Some("alice"), cancel).await;
+    assert_eq!((status, state(&body)), (StatusCode::OK, "CANCELLED"));
+
+    let inbox = "/v1/approvals?status=PENDING";
+    let (_, pending) = call(&router, "GET", inbox, Some("bob"), None).await;
+    assert_eq!(pending["total"], 0);
+    let one = format!("/v1/approvals/{approval}");
+    let (_, closed) = call(&router, "GET", &one, Some("bob"), None).await;
+    assert_eq!(
+        (closed["status"].as_str(), closed["note"].as_str()),
+        (Some("EXPIRED"), Some("task_ended"))
+    );
+    let (status, body) = decide(&router, &approval, "bob", "approve").await;
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("approval_not_pending"))
+    );
+}
+
+/// Settling an action by hand is for the person who took the task over, on a task that is
+/// handed off, and only for an action that is really unsettled.
+#[tokio::test]
+async fn only_the_person_who_took_over_settles_an_action() {
+    let (_, router) = app(true).await;
+    let (_, seeded) = call(&router, "POST", "/v1/dev/seed", None, None).await;
+    let id_of = |name: &str| {
+        seeded["tasks"][name]["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let path = format!("/v1/tasks/{}/resolve", id_of("handed-off"));
+    let not_sent = json!({"idempotency_key": "no-such-action", "outcome": "not_sent"});
+    let code = |body: &Value| body["error"]["code"].as_str().map(str::to_string);
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        &path,
+        Some("alice"),
+        Some(not_sent.clone()),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&body).as_deref()),
+        (StatusCode::FORBIDDEN, Some("not_allowed"))
+    );
+    let owner = Some("risk_committee_lead");
+    let no_receipt = json!({"idempotency_key": "k", "outcome": "sent"});
+    let (status, body) = call(&router, "POST", &path, owner, Some(no_receipt)).await;
+    assert_eq!(
+        (status, code(&body).as_deref()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_request"))
+    );
+    let (status, body) = call(&router, "POST", &path, owner, Some(not_sent.clone())).await;
+    assert_eq!(
+        (status, code(&body).as_deref()),
+        (StatusCode::NOT_FOUND, Some("action_not_found"))
+    );
+    let running = format!("/v1/tasks/{}/resolve", id_of("draft-approval"));
+    let (status, body) = call(&router, "POST", &running, owner, Some(not_sent)).await;
+    assert_eq!(
+        (status, code(&body).as_deref()),
+        (StatusCode::CONFLICT, Some("not_handed_off"))
+    );
+}

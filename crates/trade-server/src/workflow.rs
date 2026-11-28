@@ -12,9 +12,9 @@ use trade_adapters::{FixtureMarket, PaperBroker};
 use trade_core::{
     ActionIntentRecord, ActionIntentStatus, AgentEvidenceOutput, ApprovalId, ApprovalRecord,
     ApprovalStatus, AsOfDate, Completeness, CostEntry, DeliveryManifest, GateError, HandoffPackage,
-    PitMarketSource, PitSecuritySnapshot, Plan, PortfolioActionPayload, PreDispatchError, RiskTier,
-    TaskContract, TaskId, TaskRecord, TaskState, TaskTypeConfig, TimeoutAction, TransitionError,
-    UsdCents, WaitMetadata, sha256_hex,
+    IdempotencyKey, PitMarketSource, PitSecuritySnapshot, Plan, PortfolioActionPayload,
+    PreDispatchError, RiskTier, TaskContract, TaskId, TaskRecord, TaskState, TaskTypeConfig,
+    TimeoutAction, TransitionError, UsdCents, WaitMetadata, sha256_hex,
 };
 use trade_gate::{DispatchResult, GRANTABLE_LIMITS, GateOutcome, GateRequest, run};
 use trade_quant::{QuantSecurityResult, score_pit_universe};
@@ -25,7 +25,7 @@ use crate::agent::AgentModel;
 use crate::config::Strategy;
 use crate::tools::{
     CreateDraft, DRAFT_TOOL, ORDER_TOOL, READ_FILINGS, READ_MARKET, ReadPit, SubmitOrders,
-    action_key, done_steps, limit_breaches,
+    action_key, done_steps, invalid_citations, limit_breaches,
 };
 
 /// The task type this harness runs.
@@ -236,14 +236,17 @@ impl Harness {
 
     // ---- ADMIT and FRAME -------------------------------------------------------------
 
-    /// ADMIT, then FRAME when the trigger is new. The same trigger always gives the same
-    /// task, framed once. Returns the task as it is afterwards, and whether it is new.
+    /// ADMIT, then FRAME. The same trigger always gives the same task, framed once. A task
+    /// still in the queue was never framed, because an earlier try stopped part-way, so
+    /// this try frames it. Returns the task as it is afterwards, and whether it is new.
     pub async fn start(
         &self,
         requester: &str,
         source: &str,
         req: &TaskRequest,
     ) -> Result<(TaskRecord, bool), GateError> {
+        // No task is created for a request that could never be pinned.
+        trade_core::require_non_empty(&req.goal, "goal")?;
         let trigger_key = match &req.trigger_key {
             Some(key) => key.clone(),
             None => {
@@ -253,7 +256,7 @@ impl Harness {
             }
         };
         let (task, created) = self.admit(&trigger_key, requester, source).await?;
-        if created {
+        if matches!(task.state(), TaskState::Queued) {
             self.frame(&task.task_id, req).await?;
         }
         Ok((self.task(&task.task_id).await?, created))
@@ -359,17 +362,13 @@ impl Harness {
                 "delivery_manifest".into(),
             ],
             done_checks: config.done_criteria.clone(),
-            assumptions: vec![
-                "accounting_lag_enforced_by_filing_date".into(),
-                "point_in_time_universe_without_survivor_bias".into(),
-            ],
+            // What the data's builder states about it; the code claims nothing itself.
+            assumptions: self.market.assumptions(),
             irreversible_steps_deferred: req.orders_optional,
         };
-        self.store.save_contract(&contract).await?;
         let plan = new_plan(&config, &contract)?;
-        self.store.save_plan(&task.task_id, &plan, "framed").await?;
         self.store
-            .save(&mut task, "contract_pinned", "frame")
+            .pin_contract(&contract, &plan, &mut task, "frame")
             .await?;
         Ok(Framing::Ready(contract))
     }
@@ -692,24 +691,14 @@ impl Harness {
                 check.fail(criterion, format!("unknown_criterion:{criterion}"));
             }
         }
-        let as_of = &contract.as_of_date;
         let decisions = self.store.evaluations(&task.task_id).await?;
 
         // Every record a specialist cites existed and was public on the as-of date.
-        let outputs: Vec<&AgentEvidenceOutput> =
-            decisions.iter().flat_map(|d| &d.worker_outputs).collect();
-        if outputs.is_empty() {
+        if !decisions.iter().any(|d| d.reviewed()) {
             check.fail(CITATIONS, "no_specialist_evidence");
         }
-        for out in &outputs {
-            for record in &out.cited_record_ids {
-                if !self.market.record_public(record, as_of) {
-                    check.fail(
-                        CITATIONS,
-                        format!("invalid_or_future_citation:{}:{record}", out.ticker),
-                    );
-                }
-            }
+        for bad in invalid_citations(&self.market, &decisions, &contract.as_of_date) {
+            check.fail(CITATIONS, bad);
         }
 
         // The draft holds only evaluated, unvetoed securities, within the portfolio limits.
@@ -719,19 +708,13 @@ impl Harness {
                 check.fail(CONSTRAINTS, "missing_rebalance_draft");
             }
             Some(draft) => {
-                let vetoed: BTreeMap<&str, bool> = decisions
-                    .iter()
-                    .map(|d| (d.ticker.as_str(), d.hard_veto))
-                    .collect();
                 for ticker in draft.weights.keys() {
-                    match vetoed.get(ticker.as_str()) {
-                        None => {
-                            check.fail(HOLDINGS, format!("unevaluated_ticker_in_draft:{ticker}"))
-                        }
-                        Some(true) => {
+                    match decisions.iter().find(|d| &d.ticker == ticker) {
+                        Some(d) if d.hard_veto => {
                             check.fail(HOLDINGS, format!("vetoed_ticker_in_draft:{ticker}"))
                         }
-                        Some(false) => {}
+                        Some(d) if d.reviewed() => {}
+                        _ => check.fail(HOLDINGS, format!("unevaluated_ticker_in_draft:{ticker}")),
                     }
                 }
                 let (universe, _) = self.screen(contract)?;
@@ -1176,11 +1159,52 @@ impl Harness {
             .map(|a| a.task_id)
             .collect();
         for task_id in &tasks {
-            if !self.reconcile(task_id).await? {
+            if self.reconcile(task_id).await? {
+                continue;
+            }
+            // A task already with a person from an earlier run stays with them.
+            let with_a_person =
+                matches!(self.task(task_id).await?.state(), TaskState::HandedOff(_));
+            if !with_a_person {
                 self.hand_off(task_id, "outcome_unknown_at_restart").await?;
             }
         }
         Ok(tasks.into_iter().collect())
+    }
+
+    /// Diagram 4b's last branch: the person who took over records what they found about an
+    /// action the system could not settle. With the target system's receipt it went
+    /// through; without one it was never sent, and its approval can be used again. Then
+    /// the task can be handed back or cancelled. Verification still reads the target
+    /// system itself, so a wrong entry here does not pass.
+    pub async fn resolve_action(
+        &self,
+        task_id: &TaskId,
+        key: &IdempotencyKey,
+        by: &str,
+        receipt_id: Option<&str>,
+    ) -> Result<TaskRecord, GateError> {
+        let mut task = self.task(task_id).await?;
+        if !matches!(task.state(), TaskState::HandedOff(_)) {
+            return Err(not_now(&task, "RUNNING"));
+        }
+        let unsettled = self.store.unsettled_actions().await?;
+        if !unsettled
+            .iter()
+            .any(|a| &a.task_id == task_id && &a.idempotency_key == key)
+        {
+            return Err(GateError::not_found("action", key));
+        }
+        let result = match receipt_id {
+            Some(receipt_id) => DispatchResult::Verified {
+                receipt_id: receipt_id.into(),
+            },
+            None => DispatchResult::NotSent {
+                detail: format!("resolved_by:{by}"),
+            },
+        };
+        self.store.reconcile(key, &result, &mut task, by).await?;
+        Ok(task)
     }
 }
 

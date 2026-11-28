@@ -131,7 +131,7 @@ impl InvestmentCommittee {
 
         let mut eligible: Vec<&CommitteeDecision> = decisions
             .iter()
-            .filter(|d| !d.hard_veto && d.consensus_score > 0.0)
+            .filter(|d| d.reviewed() && !d.hard_veto && d.consensus_score > 0.0)
             .collect();
         eligible.sort_by(|a, b| {
             b.consensus_score

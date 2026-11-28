@@ -1034,5 +1034,9 @@
   "management_capalloc": 0.78,
   "moat": 0.8,
   "quant": 0.85
- }
+ },
+ "assumptions": [
+  "accounting_lag_enforced_by_filing_date",
+  "point_in_time_universe_without_survivor_bias"
+ ]
 }

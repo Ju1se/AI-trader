@@ -325,6 +325,14 @@ pub struct CommitteeDecision {
     pub worker_outputs: Vec<AgentEvidenceOutput>,
 }
 
+impl CommitteeDecision {
+    /// Whether the specialists examined this security. Research screens every security but
+    /// examines only the best candidates, and only an examined one may be held.
+    pub fn reviewed(&self) -> bool {
+        !self.worker_outputs.is_empty()
+    }
+}
+
 /// Caller action payload. Notice: NEVER contains `vetoed_tickers` — the backend reads
 /// the authoritative veto set directly from the database (`security_evaluations`)!
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -11,9 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use trade_adapters::{BrokerOrderReceipt, FixtureMarket, PaperBroker};
 use trade_core::{
-    ActionIntentRecord, ActionIntentStatus, ExecError, GateError, IdempotencyKey, PitMarketSource,
-    PitSecuritySnapshot, Plan, PortfolioActionPayload, PreDispatchError, RiskTier, StepStatus,
-    StoredDraft, TaskContract, TaskId, TaskRecord, UsdCents, WeightBps,
+    ActionIntentRecord, ActionIntentStatus, AsOfDate, CommitteeDecision, ExecError, GateError,
+    IdempotencyKey, PitMarketSource, PitSecuritySnapshot, Plan, PortfolioActionPayload,
+    PreDispatchError, RiskTier, StepStatus, StoredDraft, TaskContract, TaskId, TaskRecord,
+    UsdCents, WeightBps,
 };
 use trade_gate::{DispatchResult, GateRequest, Tool, VerifiedGateTicket};
 use trade_research::InvestmentCommittee;
@@ -34,8 +35,12 @@ const MAX_POSITION_BPS: u16 = 4_500;
 /// What the portfolio rules are checked against.
 #[derive(Debug, Clone)]
 pub struct PortfolioFacts {
-    pub evaluated: BTreeSet<String>,
+    /// The securities the specialists examined. Only these may be held.
+    pub reviewed: BTreeSet<String>,
     pub vetoed: BTreeSet<String>,
+    /// Records the specialists cite that did not exist or were not public on the contract's
+    /// date. Any of them stops every write: the research cannot be trusted.
+    pub bad_citations: Vec<String>,
     pub contract: TaskContract,
     /// The market data of the contract's date, for the liquidity and industry limits.
     pub universe: Vec<PitSecuritySnapshot>,
@@ -44,6 +49,28 @@ pub struct PortfolioFacts {
     /// The plan in force and the steps already done, which decide whether a write may run.
     pub plan: Option<Plan>,
     pub done: BTreeSet<String>,
+    /// The keys of this task's verified actions, and the one that placed its orders.
+    pub verified: Vec<IdempotencyKey>,
+    pub orders_placed: Option<IdempotencyKey>,
+}
+
+/// Every citation of a record that did not exist or was not public on `as_of`. The gate
+/// checks this before a write and the verifier checks it again at CLOSE.
+pub fn invalid_citations(
+    market: &FixtureMarket,
+    decisions: &[CommitteeDecision],
+    as_of: &AsOfDate,
+) -> Vec<String> {
+    let outputs = decisions.iter().flat_map(|d| &d.worker_outputs);
+    outputs
+        .flat_map(|out| {
+            let invalid = |record: &&String| !market.record_public(record, as_of);
+            out.cited_record_ids
+                .iter()
+                .filter(invalid)
+                .map(move |record| format!("invalid_or_future_citation:{}:{record}", out.ticker))
+        })
+        .collect()
 }
 
 /// The plan steps already done, worked out from stored facts: a read step once research
@@ -73,8 +100,21 @@ pub fn done_steps(
 
 /// Diagram 2: a write runs only when its step of the plan is ready, and never once a person
 /// refused the step. A tool outside the plan is not ordered by it.
-fn check_step(tool: &str, facts: &PortfolioFacts) -> Result<(), PreDispatchError> {
+///
+/// Once the orders are placed the task writes nothing more: another draft would no longer
+/// be what was ordered, and another set of orders would double the position. Sending again
+/// the very action already done is not a new write; the gate replays its receipt.
+fn check_step(
+    tool: &str,
+    args: &PortfolioActionPayload,
+    facts: &PortfolioFacts,
+) -> Result<(), PreDispatchError> {
     use PreDispatchError::BusinessRuleViolation as Rule;
+    if let Some(placed) = &facts.orders_placed
+        && !facts.verified.contains(&action_key(tool, args))
+    {
+        return Err(Rule(format!("orders_already_placed:{placed}")));
+    }
     let Some(plan) = &facts.plan else {
         return Ok(());
     };
@@ -171,18 +211,28 @@ async fn load_portfolio_facts(
         .as_ref()
         .map(|p| done_steps(p, !decisions.is_empty(), &actions))
         .unwrap_or_default();
-    Ok(PortfolioFacts {
-        evaluated: decisions.iter().map(|d| d.ticker.clone()).collect(),
-        vetoed: decisions
+    let verified = || {
+        actions
             .iter()
-            .filter(|d| d.hard_veto)
-            .map(|d| d.ticker.clone())
-            .collect(),
+            .filter(|a| a.status == ActionIntentStatus::Verified)
+    };
+    let tickers = |keep: fn(&&CommitteeDecision) -> bool| {
+        let kept = decisions.iter().filter(keep);
+        kept.map(|d| d.ticker.clone()).collect()
+    };
+    Ok(PortfolioFacts {
+        reviewed: tickers(|d| d.reviewed()),
+        vetoed: tickers(|d| d.hard_veto),
+        bad_citations: invalid_citations(market, &decisions, &contract.as_of_date),
         contract,
         universe,
         draft,
         plan,
         done,
+        verified: verified().map(|a| a.idempotency_key.clone()).collect(),
+        orders_placed: verified()
+            .find(|a| a.tool_name == ORDER_TOOL)
+            .map(|a| a.idempotency_key.clone()),
     })
 }
 
@@ -217,12 +267,17 @@ fn check_portfolio(
     {
         return Err(Rule("single_position_exceeds_45pct_cap".into()));
     }
+    // Evidence first: nothing is written, least of all ordered, on research that cites a
+    // record from the future or one that does not exist.
+    if let Some(bad) = facts.bad_citations.first() {
+        return Err(Rule(bad.clone()));
+    }
     for ticker in args.weights_bps.keys() {
-        if !facts.evaluated.contains(ticker) {
-            return Err(Rule(format!("unevaluated_ticker:{ticker}")));
-        }
         if facts.vetoed.contains(ticker) {
             return Err(Rule(format!("vetoed_ticker_in_portfolio:{ticker}")));
+        }
+        if !facts.reviewed.contains(ticker) {
+            return Err(Rule(format!("unevaluated_ticker:{ticker}")));
         }
     }
     let breaches = limit_breaches(
@@ -405,7 +460,7 @@ impl Tool for CreateDraft {
         task: &TaskRecord,
         facts: &Self::Facts,
     ) -> Result<(), PreDispatchError> {
-        check_step(DRAFT_TOOL, facts)?;
+        check_step(DRAFT_TOOL, args, facts)?;
         check_portfolio(args, task, facts, &self.committee)
     }
 
@@ -564,7 +619,7 @@ impl Tool for SubmitOrders {
         task: &TaskRecord,
         facts: &Self::Facts,
     ) -> Result<(), PreDispatchError> {
-        check_step(ORDER_TOOL, facts)?;
+        check_step(ORDER_TOOL, args, facts)?;
         check_portfolio(args, task, facts, &self.committee)?;
         if args.portfolio_capital_cents.is_none_or(|c| c.cents() <= 0) {
             return Err(PreDispatchError::InvalidArguments(

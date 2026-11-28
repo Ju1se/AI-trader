@@ -24,8 +24,8 @@ use tokio::sync::broadcast;
 use tower_http::cors::{Any, CorsLayer};
 use trade_adapters::BrokerFault;
 use trade_core::{
-    ActionIntentRecord, ApprovalId, ApprovalRecord, ApprovalStatus, GateError, PreDispatchError,
-    RiskTier, TaskId, TaskRecord, TaskState, TaskTypeConfig, UsdCents,
+    ActionIntentRecord, ApprovalId, ApprovalRecord, ApprovalStatus, GateError, IdempotencyKey,
+    PreDispatchError, RiskTier, TaskId, TaskRecord, TaskState, TaskTypeConfig, UsdCents,
 };
 
 use crate::workflow::{Framing, Harness, Step, TaskRequest};
@@ -213,6 +213,7 @@ impl App {
             .route("/tasks/{id}/reopen", post(reopen))
             .route("/tasks/{id}/hand-back", post(hand_back))
             .route("/tasks/{id}/limit", post(limit))
+            .route("/tasks/{id}/resolve", post(resolve))
             .route("/approvals", get(list_approvals))
             .route("/approvals/{id}", get(approval_detail))
             .route("/approvals/{id}/decision", post(decide))
@@ -525,6 +526,15 @@ struct LimitBody {
 }
 
 #[derive(Deserialize)]
+struct ResolveBody {
+    /// The unsettled action, by its idempotency key.
+    idempotency_key: String,
+    /// `sent`, with the target system's `receipt_id`, or `not_sent`.
+    outcome: String,
+    receipt_id: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct DecisionBody {
     /// `approve` or `reject`.
     decision: String,
@@ -773,6 +783,31 @@ async fn limit(
             )));
         }
     }
+    updated(&app, &id).await
+}
+
+/// Diagram 4b: the person who took over records how an action the system could not settle
+/// ended.
+async fn resolve(
+    State(app): State<App>,
+    User(user): User,
+    Path(id): Path<String>,
+    Body(body): Body<ResolveBody>,
+) -> ApiResult<Json<Value>> {
+    let h = app.harness();
+    let id = TaskId::new(id);
+    waiting_for(h, &id, &user, "HANDED_OFF", "not_handed_off").await?;
+    let receipt = match (body.outcome.as_str(), body.receipt_id.as_deref()) {
+        ("sent", Some(receipt)) if !receipt.trim().is_empty() => Some(receipt),
+        ("not_sent", _) => None,
+        _ => {
+            return Err(invalid(
+                "outcome must be sent with a receipt_id, or not_sent",
+            ));
+        }
+    };
+    let key = IdempotencyKey::new(body.idempotency_key);
+    h.resolve_action(&id, &key, &user, receipt).await?;
     updated(&app, &id).await
 }
 

@@ -348,7 +348,14 @@ def build_market(raws, calibration):
     dates = sorted(d for d, ts in usable.items() if len(ts & filed(d)) >= 3)[-8:]
 
     market = {"securities": securities, "financials": financials, "prices": prices,
-              "filings": filings, "agent_calibration": calibration}
+              "filings": filings, "agent_calibration": calibration,
+              # Stated to whoever reads a result made from this data: these go into every
+              # task contract and delivery manifest.
+              "assumptions": [
+                  f"filing_date_assumed_{FILING_LAG_DAYS}_days_after_fiscal_year_end",
+                  "universe_is_stocks_listed_today_survivor_bias_present",
+                  "prices_adjusted_with_todays_splits_and_dividends",
+              ]}
     run = {
         "latest_as_of": latest,
         "rebalance_dates": dates,

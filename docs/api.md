@@ -37,11 +37,11 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | 403 | `self_approval_forbidden` | 发起人或配置管理员想批准;发起人想给自己的任务加额度 |
 | 403 | `not_requester` | 不是发起人却去回答问题 |
 | 403 | `not_allowed` | 不是发起人却去验收、取消、重开;不是接手人却去交回;不是任务等的负责人却去处理触上限 |
-| 404 | `task_not_found` `approval_not_found` `contract_not_found` `draft_not_found` `task_type_not_found` | 对象不存在。后两个只在数据不完整时出现 |
+| 404 | `task_not_found` `approval_not_found` `action_not_found` `contract_not_found` `draft_not_found` `task_type_not_found` | 对象不存在。后三个只在数据不完整时出现 |
 | 409 | `invalid_transition` | 当前状态不允许这个操作 |
 | 409 | `state_conflict` | 任务被别人同时改了,重新取详情后再试 |
 | 409 | `unresolved_actions` | 还有已发出但结果未定的动作,不能取消或判失败 |
-| 409 | `not_awaiting_input` `not_settling` `not_limit_reached` | 任务不在对应的等待状态 |
+| 409 | `not_awaiting_input` `not_settling` `not_limit_reached` `not_handed_off` | 任务不在对应的等待状态 |
 | 409 | `approval_not_pending` | 这条批准已经处理过 |
 | 409 | `approval_expired` | 批准已过期,按否决处理,任务同时变化(见「批准」) |
 | 422 | `invalid_request` | 请求体不合法,或字段取值不认识 |
@@ -90,6 +90,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | `POST /v1/tasks/{id}/reopen` | 重开已完成的任务 | 发起人 |
 | `POST /v1/tasks/{id}/hand-back` | 转人工后交回 Agent | 接手人 |
 | `POST /v1/tasks/{id}/limit` | 触上限后加额度,或交付已完成的部分 | 任务等的负责人(`wait.owner`) |
+| `POST /v1/tasks/{id}/resolve` | 转人工后,记下一个系统查不清的动作实际怎样了 | 接手人(`wait.owner`) |
 | `GET /v1/approvals` | 批准收件箱,可按 `status` 过滤 | 已识别的用户 |
 | `GET /v1/approvals/{id}` | 批准详情:确切内容和规则 | 已识别的用户 |
 | `POST /v1/approvals/{id}/decision` | 批准或否决 | 发起人和配置管理员以外的人 |
@@ -115,7 +116,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `goal` | 是 | 任务目标,写进合约 |
+| `goal` | 是 | 任务目标,写进合约。为空时返回 422,不建任务 |
 | `as_of_date` | 否 | 调仓日。缺了或格式不对,任务会停在 `AWAITING_INPUT` 问发起人 |
 | `portfolio_capital_usd` | 否 | 资金。缺了同上 |
 | `markets` | 否 | 研究范围,默认 `["US"]`。超出发起人被授权的市场时同样会问 |
@@ -123,7 +124,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | `orders_optional` | 否 | 下单的批准被否决时,能不能只交付草稿。默认 `true`;为 `false` 时否决下单会让任务以 `DECLINED` 结束 |
 | `trigger_key` | 否 | 触发事件自带的标识,用来去重。不传时由发起人和请求内容算出 |
 
-新建返回 201,去重命中返回 200 且 `created` 为 `false`,`task` 是已有的那个任务:
+新建返回 201,去重命中返回 200 且 `created` 为 `false`,`task` 是已有的那个任务。如果那个任务上次没定完合约、还在 `QUEUED`,这次请求会接着把合约定下来:
 
 ```json
 {"created": true, "task": {"id": "TASK-40f4d4b068", "state": "RUNNING", "...": "..."}}
@@ -161,7 +162,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | 字段 | 内容 |
 |---|---|
 | `open_questions` | `AWAITING_INPUT` 时要发起人回答的问题,例如 `["missing_as_of_date"]` |
-| `contract` | 合约:目标、调仓日、范围、资金(分)、上限、验收标准、假设 |
+| `contract` | 合约:目标、调仓日、范围、资金(分)、上限、验收标准、假设。每个任务定一次,之后不改。`assumptions` 是数据自己声明的,例如 yfinance 数据会写明有幸存者偏差;数据没声明时是 `data_assumptions_not_stated` |
 | `plan` | 计划(图 2):`version` 和 `steps`,每一步有 `id`、`tool`、`depends_on`、`skippable` 和 `status`(`done`、`ready`、`blocked`、`skipped`)。有人否决可以跳过的步骤后,`version` 加一、那一步变成 `skipped` |
 | `approvals` | 这个任务的批准,格式同批准收件箱 |
 | `draft` | 最新的调仓草稿:`draft_id`、`as_of_date`、`weights`(基点) |
@@ -179,14 +180,14 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | `step.kind` | 意思 | 前端接着做什么 |
 |---|---|---|
 | `needs_approval` | 一个动作等人批准,带 `approval_id` 和 `tool` | 去批准收件箱 |
-| `denied` | 闸门拒绝了这个动作,`reason` 是原因,例如 `business_rule_violation:vetoed_ticker_in_portfolio:TRAP_CO` | 展示原因。连续被拒到上限后任务停在 `LIMIT_REACHED` 等负责人 |
+| `denied` | 闸门拒绝了这个动作,`reason` 是原因,例如 `business_rule_violation:vetoed_ticker_in_portfolio:TRAP_CO`。其他常见的:`unevaluated_ticker:…`(专家没审过的股票)、`invalid_or_future_citation:…`(研究引用的记录不存在或当时还没公开,草稿和下单都会被拦)、`orders_already_placed:…`(这个任务已经下过单,不再接受新草稿或再次下单) | 展示原因。连续被拒到上限后任务停在 `LIMIT_REACHED` 等负责人 |
 | `delivered` | 已验收并交付,任务进入 `SETTLING`,带 `completeness` 和 `gaps` | 请发起人验收 |
 | `handed_off` | 转人工了,`owner` 是接手人 | 展示交接包 |
 | `waiting` | 任务在等人或已结束,`state` 是当前状态。`LIMIT_REACHED` 表示用完了轮数、花费、时间或连续被拒的上限 | `LIMIT_REACHED` 时请 `wait.owner` 处理(见下节),其余无 |
 
 验收只看库里的事实:专家引用的记录在调仓日之前已公开,草稿里没有被否决的股票,权重满足总量、单只、行业和流动性上限,每个动作都已核对并且券商那边还能读到一样的单。没通过会自动返工,返工次数用完就转人工。
 
-## 回答、验收、取消、重开、交回、触上限
+## 回答、验收、取消、重开、交回、触上限、人工核实
 
 | 接口 | 请求体 | 成功后 |
 |---|---|---|
@@ -198,8 +199,12 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | `POST /v1/tasks/{id}/cancel` | `{"reason": "不需要了"}` | `CANCELLED` |
 | `POST /v1/tasks/{id}/reopen` | `{"reason": "发现公司行动遗漏"}` | `RUNNING`,算一次返工 |
 | `POST /v1/tasks/{id}/hand-back` | 无 | `RUNNING` |
+| `POST /v1/tasks/{id}/resolve` | `{"idempotency_key": "submit_paper_orders:DRAFT-…", "outcome": "sent", "receipt_id": "PO-…"}` | 动作记为已核对。任务仍是 `HANDED_OFF`,接手人再交回或由发起人取消 |
+| `POST /v1/tasks/{id}/resolve` | `{"idempotency_key": "…", "outcome": "not_sent"}` | 动作记为没发出,它用过的批准退回,交回后会用同一个幂等键重发 |
 
 都返回更新后的任务详情(`answer` 除外,见上)。发起人在验收窗口内既不验收也不退回,窗口结束时按验收通过结案。触上限的任务只有 `wait.owner`(任务类型配置的 `escalation_owner_id`)能处理,发起人不能给自己的任务加额度;负责人在 `limit_ttl_s`(默认 4 小时)内不处理,到期按 `deliver` 处理。
+
+`resolve` 用在对账查不清的时候:动作发出去了,但券商那边的记录和发出的内容对不上,系统不敢自己下结论,任务转给人。这时任务既不能继续也不能取消,直到接手人查明并记下结果;幂等键在交接包的 `pending_actions` 和 `/actions` 里。人记的结果不会绕过验收:交付前系统仍然自己向券商核对。
 
 ## 批准
 
@@ -231,6 +236,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 - 批准后任务回到 `RUNNING`,再推进时闸门核对并用掉这条批准。
 - 否决草稿(R2)时任务以 `DECLINED` 结束。否决下单(R3)时,合约允许(`orders_optional`)就回到 `RUNNING`,只交付草稿,交付清单为 `PARTIAL`;不允许就以 `DECLINED` 结束。
 - 过期的批准不能再批,返回 409 `approval_expired`,同时按否决处理。没人处理的批准到期时,后台也会这样处理。
+- 任务结束(取消、被否决、失败)时,它还没处理或没用掉的批准记为 `EXPIRED`,`note` 是 `task_ended`,不会留在收件箱里。
 
 ## 记分卡
 

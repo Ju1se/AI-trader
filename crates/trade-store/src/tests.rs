@@ -556,3 +556,65 @@ async fn results_deliveries_and_handoffs_round_trip() {
     );
     assert_eq!(reload(&store, &task).await.state().code(), "HANDED_OFF");
 }
+
+/// FRAME writes the task, its contract and its plan together or not at all: a copy of the
+/// task that went stale writes nothing, and a task's contract is pinned once.
+#[tokio::test]
+async fn a_contract_is_pinned_with_its_plan_in_one_step() {
+    let store = store().await;
+    store.put_task_type(&config()).await.unwrap();
+    let (task, _) = store.create_task(&queued("T1"), "test").await.unwrap();
+    let contract = trade_core::TaskContract {
+        task_id: task.task_id.clone(),
+        goal: "rebalance".into(),
+        as_of_date: AsOfDate::new("2026-02-10").unwrap(),
+        universe_markets: vec!["US".into()],
+        portfolio_capital: UsdCents::from_cents(100_000_000),
+        max_positions: 3,
+        expected_outputs: vec!["rebalance_draft".into()],
+        done_checks: vec!["citations_pit_valid".into()],
+        assumptions: vec![],
+        irreversible_steps_deferred: true,
+    };
+    let step = trade_core::PlanStep {
+        id: "draft".into(),
+        tool: "create_rebalance_draft".into(),
+        depends_on: vec![],
+        skippable: false,
+        skipped: false,
+    };
+    let plan = trade_core::Plan::new(vec![step]).unwrap();
+
+    // Someone else moved the task on after this copy was read.
+    let mut stale = task.clone();
+    let mut newer = task.clone();
+    newer.turns_used = 1;
+    store.save(&mut newer, "moved on", "other").await.unwrap();
+    stale.transition(TaskState::Running, store.now()).unwrap();
+    let err = store
+        .pin_contract(&contract, &plan, &mut stale, "frame")
+        .await;
+    assert!(matches!(err, Err(GateError::Conflict(_))), "{err:?}");
+    assert!(store.contract(&task.task_id).await.unwrap().is_none());
+    assert!(store.plan(&task.task_id).await.unwrap().is_none());
+
+    newer.transition(TaskState::Running, store.now()).unwrap();
+    store
+        .pin_contract(&contract, &plan, &mut newer, "frame")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.contract(&task.task_id).await.unwrap(),
+        Some(contract.clone())
+    );
+    assert_eq!(store.plan(&task.task_id).await.unwrap(), Some(plan.clone()));
+    let stored = reload(&store, &newer).await;
+    assert_eq!(stored.state().code(), "RUNNING");
+
+    // A second contract for the same task is refused whole: the version does not move.
+    let again = store
+        .pin_contract(&contract, &plan, &mut newer, "frame")
+        .await;
+    assert!(again.is_err());
+    assert_eq!(reload(&store, &newer).await.version(), stored.version());
+}

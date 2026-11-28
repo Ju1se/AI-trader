@@ -243,6 +243,20 @@ pub(crate) async fn save_in(
     if updated.rows_affected() != 1 {
         return Err(conflict());
     }
+    // A task that has ended keeps no open approval: nobody can decide or use one any more,
+    // so it leaves the inbox with the task.
+    if task.state().is_terminal() {
+        sqlx::query(
+            "UPDATE approvals SET status = 'EXPIRED', decision_note = 'task_ended',
+                 decided_epoch_s = $2
+             WHERE task_id = $1 AND status IN ('PENDING', 'APPROVED')",
+        )
+        .bind(task.task_id.as_str())
+        .bind(now)
+        .execute(&mut *conn)
+        .await
+        .map_err(db)?;
+    }
     let version = task.version() + 1;
     let to_state = task.state().code();
     log_in(
@@ -506,18 +520,33 @@ impl Store {
         all(rows)
     }
 
-    pub async fn save_contract(&self, contract: &TaskContract) -> Result<(), GateError> {
+    /// FRAME's result in one transaction: the task, with its contract and version 1 of its
+    /// plan. A task that changed meanwhile writes nothing, and a task has one contract for
+    /// good: pinning a second one is an error.
+    pub async fn pin_contract(
+        &self,
+        contract: &TaskContract,
+        plan: &Plan,
+        task: &mut TaskRecord,
+        actor: &str,
+    ) -> Result<(), GateError> {
         contract.validate()?;
+        let now = self.now();
+        let mut tx = self.begin().await?;
+        let change = Change::new("update", actor, "contract_pinned");
+        let version = save_in(&mut tx, task, &change, now).await?;
         sqlx::query(
-            "INSERT INTO contracts (task_id, contract_json, created_epoch_s) VALUES ($1, $2, $3)
-             ON CONFLICT (task_id) DO UPDATE SET contract_json = EXCLUDED.contract_json",
+            "INSERT INTO contracts (task_id, contract_json, created_epoch_s) VALUES ($1, $2, $3)",
         )
         .bind(contract.task_id.as_str())
         .bind(to_json(contract)?)
-        .bind(self.now())
-        .execute(&self.pool)
+        .bind(now)
+        .execute(&mut *tx)
         .await
         .map_err(db)?;
+        insert_plan_in(&mut tx, &task.task_id, plan, "framed", now).await?;
+        tx.commit().await.map_err(db)?;
+        task.set_persisted_version(version);
         Ok(())
     }
 

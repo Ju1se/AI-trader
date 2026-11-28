@@ -337,31 +337,40 @@ async fn a_restart_settles_what_a_crash_left_in_flight() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// The verifier reads stored facts only: a citation of a record that did not exist by the
-/// as-of date fails the check, every rework fails it again, and then a person takes over.
+/// Evidence is checked before anything is written, least of all ordered: a citation of a
+/// record that did not exist by the as-of date stops the draft a person already approved.
+/// Trying again changes nothing, so the run of refusals reaches its limit, and what the
+/// owner then has delivered fails verification and goes to a person.
 #[tokio::test]
-async fn a_tampered_citation_fails_verification_and_goes_to_a_person() {
+async fn a_tampered_citation_stops_the_writes_and_goes_to_a_person() {
     let h = common::harness().await;
     let task = common::start(&h, "2026-02-10").await;
     let step = h.advance(&task).await.unwrap();
     let mut decisions = h.store.evaluations(&task).await.unwrap();
-    let examined = decisions
-        .iter_mut()
-        .find(|d| !d.worker_outputs.is_empty())
-        .unwrap();
+    let examined = decisions.iter_mut().find(|d| d.reviewed()).unwrap();
     examined.worker_outputs[0]
         .cited_record_ids
         .push("FIL-FROM-THE-FUTURE".into());
     h.store.save_evaluations(&task, &decisions).await.unwrap();
 
-    let step = common::approve(&h, step).await;
-    let step = common::approve(&h, step).await;
+    let mut step = common::approve(&h, step).await;
+    let Step::Denied(reason) = &step else {
+        panic!("expected a refusal, got {step:?}")
+    };
+    assert!(reason.contains("invalid_or_future_citation"), "{reason}");
+    assert!(h.store.latest_draft(&task).await.unwrap().is_none());
+    assert_eq!(h.broker.count_orders_for_task(&task), 0);
+
+    for _ in 0..h.task_type.budget_limits.max_consecutive_denials {
+        step = h.advance(&task).await.unwrap();
+    }
+    assert_eq!(step, Step::Waiting("LIMIT_REACHED"));
+    let step = h.deliver_what_is_done(&task).await.unwrap();
     assert_eq!(
         step,
         Step::HandedOff(h.task_type.waits.escalation_owner_id.clone())
     );
-    let handed = h.task(&task).await.unwrap();
-    assert_eq!(handed.reworks_used, h.task_type.budget_limits.max_reworks);
+    assert_eq!(h.broker.count_orders_for_task(&task), 0);
     let package = h.store.handoff(&task).await.unwrap().unwrap();
     assert!(
         package
@@ -491,4 +500,74 @@ async fn a_missing_credential_is_refused_before_dispatch() {
     let actions = h.store.actions(&task).await.unwrap();
     assert!(actions.iter().all(|a| a.tool_name != ORDER_TOOL));
     assert_eq!(state(&h.task(&task).await.unwrap()), "RUNNING");
+}
+
+/// Diagram 4b's last branch. The broker shows other orders under the task's key, so the
+/// system cannot settle the action and a person takes over. A restart leaves the task with
+/// that person. Once they record what they found, the task has a way out again.
+#[tokio::test]
+async fn a_person_settles_an_action_the_system_could_not() {
+    let path = std::env::temp_dir().join(format!("trade-resolve-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let db = path.to_string_lossy().to_string();
+    let broker = PaperBroker::new(PAPER_BROKER_KEY);
+    let key = Some(PAPER_BROKER_KEY);
+
+    let h = common::harness_on(&db, broker.clone(), key, |_| {}).await;
+    let owner = h.task_type.waits.escalation_owner_id.clone();
+    let task = common::start(&h, "2026-02-10").await;
+    let step = h.advance(&task).await.unwrap();
+    let step = common::approve(&h, step).await;
+    let contract = h.store.contract(&task).await.unwrap().unwrap();
+    let draft = h.store.latest_draft(&task).await.unwrap().unwrap();
+    let action = SubmitOrders::request(&contract, draft).idempotency_key;
+    let other = [("CAT_IND".to_string(), WeightBps::new(100).unwrap())].into();
+    let foreign = broker
+        .submit_orders(
+            PAPER_BROKER_KEY,
+            &action,
+            &task,
+            &contract.as_of_date,
+            contract.portfolio_capital,
+            &other,
+        )
+        .unwrap();
+    assert_eq!(
+        common::approve(&h, step).await,
+        Step::HandedOff(owner.clone())
+    );
+    drop(h);
+
+    // Start-up finds the action still unsettled and leaves the task where it is.
+    let h = common::harness_on(&db, broker.clone(), key, |_| {}).await;
+    assert_eq!(h.recover().await.unwrap(), vec![task.clone()]);
+    assert_eq!(state(&h.task(&task).await.unwrap()), "HANDED_OFF");
+
+    // Only an unsettled action of this task can be settled, and only while a person has it.
+    let missing = IdempotencyKey::new("no-such-action");
+    let unknown = h.resolve_action(&task, &missing, &owner, None).await;
+    assert!(
+        matches!(unknown, Err(GateError::NotFound { .. })),
+        "{unknown:?}"
+    );
+
+    // The person finds those orders are not the task's: it was never sent.
+    assert_ne!(foreign.receipt_id, "");
+    h.resolve_action(&task, &action, &owner, None)
+        .await
+        .unwrap();
+    let actions = h.store.actions(&task).await.unwrap();
+    let settled = actions.iter().find(|a| a.idempotency_key == action);
+    assert_eq!(settled.unwrap().status, ActionIntentStatus::Failed);
+    h.hand_back(&task, &owner).await.unwrap();
+    let cancelled = h.cancel(&task, "broker conflict", "pm_alice").await;
+    assert_eq!(state(&cancelled.unwrap()), "CANCELLED");
+    let approvals = h.store.task_approvals(&task).await.unwrap();
+    assert!(
+        approvals
+            .iter()
+            .all(|a| !matches!(a.status, ApprovalStatus::Pending | ApprovalStatus::Approved)),
+        "{approvals:?}"
+    );
+    let _ = std::fs::remove_file(&path);
 }
