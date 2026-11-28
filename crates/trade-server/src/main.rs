@@ -15,7 +15,7 @@ use std::process;
 
 use serde_json::json;
 use trade_core::TaskState;
-use trade_quant::run_pit_backtest;
+use trade_quant::{pitfalls, quant_schedule, settle};
 use trade_server::agent::{OBSERVATION, REPLY};
 use trade_server::api::step_view;
 use trade_server::{AgentModel, App, Harness, Step};
@@ -187,11 +187,11 @@ async fn run() -> Result<()> {
         "serve" => return serve(h, &args).await,
         "agent" => return agent(&h, &args).await,
         "backtest" => {
-            let bt = run_pit_backtest(&h.market, &s.rebalance_dates, &s.backtest, &s.factors)?;
+            let schedule = quant_schedule(&h.market, &s.rebalance_dates, &s.backtest, &s.factors)?;
+            let bt = settle(&h.market, &schedule, &s.backtest)?;
             json!({
-                "overall": bt.overall,
-                "in_sample": bt.in_sample,
-                "out_of_sample": bt.out_of_sample,
+                "summary": bt.summary,
+                "pitfalls": pitfalls(&bt, &s.backtest, &h.market.assumptions()),
                 "periods": bt.periods,
             })
         }

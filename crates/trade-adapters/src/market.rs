@@ -2,7 +2,8 @@
 //!
 //! For each date it shows only what was public then: securities listed and not yet
 //! delisted, each one's latest financials filed by that date, and its latest price on or
-//! before it. Realised forward returns are kept apart and only the backtest asks for them.
+//! before it. What happened afterwards (returns, delistings) is kept apart and only the
+//! backtest asks for it.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -22,6 +23,9 @@ struct Security {
     market: String,
     list_date: String,
     delist_date: Option<String>,
+    /// What a holder got back when the security was delisted. Never part of a snapshot.
+    #[serde(default)]
+    delist_return: Option<f64>,
     #[serde(flatten)]
     rest: Map<String, Value>,
 }
@@ -40,10 +44,22 @@ struct Financial {
 struct Price {
     ticker: String,
     trade_date: String,
-    /// Known only a month later. Never part of a snapshot.
-    forward_1m_return: f64,
+    /// The close adjusted for splits and dividends, for returns only. Without it the
+    /// plain close is used. Never part of a snapshot.
+    #[serde(default)]
+    adj_close: Option<f64>,
     #[serde(flatten)]
     rest: Map<String, Value>,
+}
+
+impl Price {
+    /// The price to measure a holder's return with.
+    fn for_returns(&self) -> Result<f64, String> {
+        self.adj_close
+            .or_else(|| self.rest.get("close_price")?.as_f64())
+            .filter(|p| *p > 0.0)
+            .ok_or_else(|| format!("bad_price:{}:{}", self.ticker, self.trade_date))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -203,7 +219,6 @@ fn snapshot_of(s: &Security, f: &Financial, p: &Price) -> Result<PitSecuritySnap
     for (key, value) in [
         ("ticker", Value::from(s.ticker.as_str())),
         ("list_date", Value::from(s.list_date.as_str())),
-        ("delist_date", Value::from(s.delist_date.clone())),
         ("fin_record_id", Value::from(f.record_id.as_str())),
         ("period_end", Value::from(f.period_end.as_str())),
         ("filing_date", Value::from(f.filing_date.as_str())),
@@ -226,16 +241,37 @@ impl PitMarketSource for FixtureMarket {
             .collect()
     }
 
-    fn get_forward_returns(
+    fn get_returns(
         &self,
-        as_of: &AsOfDate,
+        from: &AsOfDate,
+        to: &AsOfDate,
         markets: &[String],
     ) -> Result<BTreeMap<String, f64>, String> {
-        Ok(self
-            .active(as_of, markets)
+        let end = to.as_str();
+        self.active(from, markets)
             .into_iter()
-            .map(|(s, _, p)| (s.ticker.clone(), p.forward_1m_return))
-            .collect())
+            .map(|(s, _, bought)| {
+                let ticker = &s.ticker;
+                if s.delist_date.as_deref().is_some_and(|day| day <= end) {
+                    let lost = s
+                        .delist_return
+                        .ok_or_else(|| format!("missing_delist_return:{ticker}"))?;
+                    return Ok((ticker.clone(), lost));
+                }
+                let sold = self
+                    .0
+                    .prices
+                    .iter()
+                    .filter(|p| &p.ticker == ticker && p.trade_date.as_str() <= end)
+                    .max_by(|a, b| a.trade_date.cmp(&b.trade_date))
+                    .filter(|p| p.trade_date > bought.trade_date)
+                    .ok_or_else(|| format!("missing_price:{ticker}:{end}"))?;
+                Ok((
+                    ticker.clone(),
+                    sold.for_returns()? / bought.for_returns()? - 1.0,
+                ))
+            })
+            .collect()
     }
 }
 
@@ -284,7 +320,9 @@ mod tests {
     #[test]
     fn assumptions_come_from_the_data() {
         let stated = market().assumptions();
-        assert!(stated.contains(&"point_in_time_universe_without_survivor_bias".to_string()));
+        assert!(
+            stated.contains(&"survivorship:universe_is_point_in_time_with_delisted".to_string())
+        );
         let silent = r#"{"securities": [], "financials": [], "prices": [], "filings": []}"#;
         let silent = FixtureMarket::parse(silent).unwrap();
         assert_eq!(silent.assumptions(), ["data_assumptions_not_stated"]);
@@ -316,10 +354,6 @@ mod tests {
                 );
                 assert!(row.trade_date.as_str() <= day);
             }
-            // Forward returns exist for exactly the securities in the snapshot.
-            let forward = market.get_forward_returns(&as_of, &us).unwrap();
-            let names: Vec<&String> = snapshot.iter().map(|s| &s.ticker).collect();
-            assert_eq!(forward.keys().collect::<Vec<_>>(), names);
         }
         // Delisted on 2026-03-15: present before, gone after.
         assert!(tickers(&market, "2026-02-10").contains(&"DEBT_FAIL".to_string()));
@@ -330,6 +364,43 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Returns run from one date to the next, for exactly the securities in the first
+    /// date's snapshot; a delisting in between pays the delisting return.
+    #[test]
+    fn returns_are_what_a_holder_earned_between_two_dates() {
+        let market = market();
+        let us = ["US".to_string()];
+        let day = |d: &str| AsOfDate::new(d).unwrap();
+        let earned = market
+            .get_returns(&day("2026-02-10"), &day("2026-05-01"), &us)
+            .unwrap();
+        assert_eq!(
+            earned.keys().cloned().collect::<Vec<_>>(),
+            tickers(&market, "2026-02-10")
+        );
+        assert!((earned["AAPL_MOAT"] - (242.0 / 225.0 - 1.0)).abs() < 1e-12);
+        assert_eq!(earned["DEBT_FAIL"], -0.9); // delisted on 2026-03-15
+
+        // No price after the first date: an error, not a zero return.
+        let err = market
+            .get_returns(&day("2026-05-01"), &day("2026-08-01"), &us)
+            .unwrap_err();
+        assert!(err.starts_with("missing_price:"), "{err}");
+
+        // The adjusted close, when given, is what returns are measured with.
+        let split = r#"{"securities": [{"ticker": "S", "market": "US", "list_date": "2020-01-01"}],
+            "financials": [{"record_id": "F", "ticker": "S", "filing_date": "2020-02-01",
+                            "period_end": "2019-12-31"}],
+            "prices": [{"ticker": "S", "trade_date": "2024-01-31", "close_price": 300.0, "adj_close": 100.0},
+                       {"ticker": "S", "trade_date": "2024-04-30", "close_price": 110.0, "adj_close": 110.0}],
+            "filings": []}"#;
+        let split = FixtureMarket::parse(split).unwrap();
+        let earned = split
+            .get_returns(&day("2024-01-31"), &day("2024-04-30"), &us)
+            .unwrap();
+        assert!((earned["S"] - 0.10).abs() < 1e-12);
     }
 
     #[test]

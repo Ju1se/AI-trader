@@ -106,6 +106,24 @@ impl AsOfDate {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Calendar days from this date to `later`; negative when `later` is earlier.
+    pub fn days_until(&self, later: &AsOfDate) -> i64 {
+        day_number(&later.0) - day_number(&self.0)
+    }
+}
+
+/// Days since 1970-01-01 of a validated `YYYY-MM-DD` date, in the Gregorian calendar.
+fn day_number(date: &str) -> i64 {
+    let part = |range: std::ops::Range<usize>| date[range].parse::<i64>().unwrap_or(0);
+    let (year, month, day) = (part(0..4), part(5..7), part(8..10));
+    // Count years from March, so the leap day is the last day of the year.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 /// Fixed-point portfolio weight in basis points: `0..=10_000` (`10_000 == 100.00%`).

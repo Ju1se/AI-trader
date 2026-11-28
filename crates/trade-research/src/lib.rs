@@ -484,8 +484,6 @@ mod tests {
             market: "US".into(),
             industry: "Tech".into(),
             list_date: "2017-01-01".into(),
-            delist_date: None,
-            delist_return: None,
             fin_record_id: "FIN-DISP".into(),
             period_end: PeriodEndDate::new("2025-12-31").unwrap(),
             filing_date: FilingDate::new("2026-02-01").unwrap(),

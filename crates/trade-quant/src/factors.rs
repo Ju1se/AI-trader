@@ -145,8 +145,6 @@ pub struct QuantSecurityResult {
     pub hard_veto: bool,
     pub veto_reasons: Vec<String>,
     pub adv_usd: f64,
-    pub delist_date: Option<String>,
-    pub delist_return: Option<f64>,
     pub assumptions: Vec<String>,
 }
 
@@ -441,8 +439,6 @@ pub fn score_pit_universe(
             hard_veto: !veto_reasons.is_empty(),
             veto_reasons,
             adv_usd: row.adv_usd,
-            delist_date: row.delist_date.clone(),
-            delist_return: row.delist_return,
             assumptions: assumptions[idx].clone(),
         });
     }

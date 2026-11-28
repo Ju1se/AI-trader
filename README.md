@@ -12,7 +12,7 @@
 | 路径 | 内容 |
 |---|---|
 | `crates/trade-core` | 类型、ID、任务状态机(图 4a)、步骤计划(图 2)、风险分级、合约、错误类型。无 IO |
-| `crates/trade-quant` | 因子打分和否决、时点回测。无 IO |
+| `crates/trade-quant` | 因子打分和否决;回测的记账:收益、成本、基准、误差范围、五个陷阱的清单。无 IO |
 | `crates/trade-research` | 三个专家和投资委员会。无 IO |
 | `crates/trade-gate` | 闸门:纯函数 `decide`(图 3a)和执行顺序 `run`。只定义接口,无 IO |
 | `crates/trade-store` | 唯一访问数据库的地方。SQLite 和 PostgreSQL 共用一套 SQL |
@@ -34,8 +34,9 @@ cargo test --workspace
 # 一个任务从受理走到交付:不配模型时按固定规则,bob 批准两次,最后一行是 JSON 结果
 cargo run -p trade-server --bin trade -- agent --approve-as approver_bob
 
-# 回测;单日研究和委员会建议的权重。都输出 JSON
+# 回测:每个调仓日持有到下一个,和「全部股票等权」的基准比;输出汇总、五个陷阱的清单和逐期明细
 cargo run -p trade-server --bin trade -- backtest
+# 单日研究和委员会建议的权重。都输出 JSON
 cargo run -p trade-server --bin trade -- research --as-of 2026-02-10
 
 # 启动接口,带联调接口,数据存在 trade.db

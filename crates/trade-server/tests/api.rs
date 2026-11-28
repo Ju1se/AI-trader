@@ -693,7 +693,7 @@ async fn a_bad_request_creates_nothing_and_a_queued_task_is_framed_on_retry() {
     // The contract carries what the data states about itself, and the task has its plan.
     let assumptions = body["task"]["contract"]["assumptions"].to_string();
     assert!(
-        assumptions.contains("without_survivor_bias"),
+        assumptions.contains("survivorship:universe_is_point_in_time_with_delisted"),
         "{assumptions}"
     );
     assert_eq!(body["task"]["plan"]["version"], 1);

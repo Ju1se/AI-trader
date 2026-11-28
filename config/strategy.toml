@@ -108,12 +108,13 @@ negative = ["restatement", "material weakness", "sec investigation", "bill-and-h
 missing_without_filings = 0.25
 confidence_floor = 0.10
 
-# The backtest uses the markets and factor settings above.
+# The backtest uses the markets and factor settings above. Each rebalance date is held until
+# the next one, so N dates give N-1 periods and the last date only settles the last period.
 [backtest]
 top_n = 3
 portfolio_capital = 100_000_000 # cents
-one_way_cost = 15               # bps
+one_way_cost = 15               # bps on every dollar traded: commission plus slippage
 max_adv_participation = 0.10
 max_single_weight = 0.40
 buffer_band_pct = 0.20
-oos_start_date = "2026-02-10"
+min_periods = 24                # below this, volatility, Sharpe and drawdown are withheld

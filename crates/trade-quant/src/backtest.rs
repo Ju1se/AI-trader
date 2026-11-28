@@ -1,57 +1,25 @@
-//! Survivor-bias-free, look-ahead-free PIT backtester enforcing all 5 pitfalls,
-//! with exact numerical parity against the v0.1-python-mvp baseline.
+//! Point-in-time backtest accounting.
+//!
+//! A strategy says what it wants to hold on each rebalance date. This module settles that:
+//! the return earned until the next date, the cost of the trades, an equal-weight benchmark,
+//! and how far the result can be trusted. Choosing the weights is not done here, so every
+//! strategy is settled by the same code.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use trade_core::{AsOfDate, Bps, PitMarketSource, UsdCents, round4};
 
-use crate::factors::{FactorParams, QuantSecurityResult, score_pit_universe};
+use crate::factors::{FactorParams, score_pit_universe};
 
+/// What a strategy wants to hold from `date` until the next rebalance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SurvivorshipAudit {
-    pub survivors_only_return: f64,
-    pub survivor_bias_free_return: f64,
-    pub artificial_gain_pct_points: f64,
-}
-
-/// Exact verification of the textbook Survivorship Bias exercise (`8 Common Backtesting Pitfalls Exercise.pdf`).
-pub fn audit_survivorship_bias_exercise() -> SurvivorshipAudit {
-    let survivors = [0.30_f64, -0.20_f64];
-    let all_stocks = [0.30_f64, -0.20_f64, -0.90_f64];
-    let surv_avg = survivors.iter().sum::<f64>() / (survivors.len() as f64);
-    let all_avg = all_stocks.iter().sum::<f64>() / (all_stocks.len() as f64);
-    let bias_pts = ((surv_avg - all_avg) * 1000.0).round() / 10.0;
-    SurvivorshipAudit {
-        survivors_only_return: (surv_avg * 10_000.0).round() / 10_000.0,
-        survivor_bias_free_return: (all_avg * 10_000.0).round() / 10_000.0,
-        artificial_gain_pct_points: bias_pts,
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PeriodBacktestRecord {
-    pub rebalance_date: AsOfDate,
-    pub selected_tickers: Vec<String>,
-    pub vetoed_tickers: Vec<String>,
+pub struct Rebalance {
+    pub date: AsOfDate,
     pub weights: BTreeMap<String, f64>,
-    pub turnover: f64,
-    pub cost_drag: f64,
-    pub gross_return: f64,
-    pub net_return: f64,
-    pub rank_ic: Option<f64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WindowMetrics {
-    pub periods: usize,
-    pub cumulative_return: f64,
-    pub annualized_return: f64,
-    pub annualized_volatility: f64,
-    pub sharpe_ratio: f64,
-    pub max_drawdown: f64,
-    pub avg_turnover: f64,
-    pub avg_rank_ic: Option<f64>,
+    /// The scores the weights were chosen from, for the rank IC. May be empty.
+    pub scores: BTreeMap<String, f64>,
+    pub vetoed: Vec<String>,
 }
 
 /// Backtest settings. Loaded from `config/strategy.toml`, so they change without recompiling.
@@ -61,11 +29,13 @@ pub struct BacktestConfig {
     pub markets: Vec<String>,
     pub top_n: usize,
     pub portfolio_capital: UsdCents,
+    /// Commission plus slippage, charged on every dollar traded.
     pub one_way_cost: Bps,
     pub max_adv_participation: f64,
     pub max_single_weight: f64,
     pub buffer_band_pct: f64,
-    pub oos_start_date: Option<AsOfDate>,
+    /// With fewer holding periods than this, volatility, Sharpe and drawdown are withheld.
+    pub min_periods: usize,
 }
 
 impl Default for BacktestConfig {
@@ -78,18 +48,71 @@ impl Default for BacktestConfig {
             max_adv_participation: 0.10,
             max_single_weight: 0.40,
             buffer_band_pct: 0.20,
-            oos_start_date: None,
+            min_periods: 24,
         }
     }
 }
 
-#[derive(Debug, Clone)]
+/// One holding period: the weights set on `start`, settled on `end`.
+#[derive(Debug, Clone, Serialize)]
+pub struct Period {
+    pub start: AsOfDate,
+    pub end: AsOfDate,
+    pub weights: BTreeMap<String, f64>,
+    pub vetoed_tickers: Vec<String>,
+    pub turnover: f64,
+    pub cost_drag: f64,
+    pub gross_return: f64,
+    pub net_return: f64,
+    /// Every security tradable on `start`, equally weighted, without costs.
+    pub benchmark_return: f64,
+    pub excess_return: f64,
+    /// The largest trade as a share of that security's average daily trading value.
+    pub max_adv_participation: f64,
+    pub rank_ic: Option<f64>,
+    /// Securities in the universe on `start` and gone by `end`. Their last return counts.
+    pub left_universe: Vec<String>,
+}
+
+/// The whole run. Figures that need a longer sample are `None` when it is too short.
+#[derive(Debug, Clone, Serialize)]
+pub struct Summary {
+    pub periods: usize,
+    pub years: f64,
+    pub cumulative_return: f64,
+    pub annualized_return: f64,
+    pub benchmark_cumulative_return: f64,
+    /// Net return minus the benchmark, per period: mean, standard error, 95% interval.
+    pub mean_excess_return: f64,
+    pub excess_std_error: Option<f64>,
+    pub excess_interval_95: Option<[f64; 2]>,
+    pub avg_turnover: f64,
+    /// The one-way cost at which the mean excess return is zero.
+    pub break_even_cost_bps: Option<f64>,
+    pub max_adv_participation: f64,
+    pub avg_rank_ic: Option<f64>,
+    pub rank_ic_std_error: Option<f64>,
+    pub left_universe: usize,
+    pub insufficient_sample: bool,
+    pub annualized_volatility: Option<f64>,
+    /// Annualised return over annualised volatility; no risk-free rate is subtracted.
+    pub sharpe_ratio: Option<f64>,
+    pub max_drawdown: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct BacktestResult {
-    pub config: BacktestConfig,
-    pub periods: Vec<PeriodBacktestRecord>,
-    pub overall: WindowMetrics,
-    pub in_sample: Option<WindowMetrics>,
-    pub out_of_sample: Option<WindowMetrics>,
+    pub summary: Summary,
+    pub periods: Vec<Period>,
+}
+
+/// One of the five backtesting pitfalls: what this run did about it, and what the data says
+/// about itself.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Pitfall {
+    pub pitfall: &'static str,
+    pub engine: String,
+    pub data: Vec<String>,
 }
 
 fn round6(x: f64) -> f64 {
@@ -139,307 +162,532 @@ fn spearman_ic(scores: &[f64], returns: &[f64]) -> Option<f64> {
     Some(round4(num / (dx.sqrt() * dy.sqrt())))
 }
 
-fn compute_window_metrics(records: &[PeriodBacktestRecord]) -> WindowMetrics {
-    if records.is_empty() {
-        return WindowMetrics {
-            periods: 0,
-            cumulative_return: 0.0,
-            annualized_return: 0.0,
-            annualized_volatility: 0.0,
-            sharpe_ratio: 0.0,
-            max_drawdown: 0.0,
-            avg_turnover: 0.0,
-            avg_rank_ic: None,
-        };
+/// Mean, and the standard error of the mean when there are at least two values.
+pub fn mean_and_error(xs: &[f64]) -> (f64, Option<f64>) {
+    let n = xs.len() as f64;
+    if xs.is_empty() {
+        return (0.0, None);
     }
-    let n = records.len();
-    let mut nav = 1.0_f64;
-    let mut peak = 1.0_f64;
-    let mut max_dd = 0.0_f64;
-    for r in records {
-        nav *= 1.0 + r.net_return;
-        peak = peak.max(nav);
-        let dd = (nav / peak) - 1.0;
-        max_dd = max_dd.min(dd);
+    let mean = xs.iter().sum::<f64>() / n;
+    if xs.len() < 2 {
+        return (mean, None);
     }
-    let cum_ret = nav - 1.0;
-    let ann_ret = if nav > 0.0 {
-        nav.powf(12.0 / (n as f64)) - 1.0
-    } else {
-        -1.0
-    };
-    let mean_r = records.iter().map(|r| r.net_return).sum::<f64>() / (n as f64);
-    let ann_vol = if n >= 2 {
-        let var = records
-            .iter()
-            .map(|r| (r.net_return - mean_r).powi(2))
-            .sum::<f64>()
-            / ((n - 1) as f64);
-        var.sqrt() * 12.0_f64.sqrt()
-    } else {
-        0.0
-    };
-    let sharpe = if ann_vol > 1e-9 {
-        ann_ret / ann_vol
-    } else {
-        0.0
-    };
-    let avg_to = records.iter().map(|r| r.turnover).sum::<f64>() / (n as f64);
-    let ics: Vec<f64> = records.iter().filter_map(|r| r.rank_ic).collect();
-    let avg_ic = if ics.is_empty() {
-        None
-    } else {
-        Some(round4(ics.iter().sum::<f64>() / (ics.len() as f64)))
-    };
-    WindowMetrics {
-        periods: n,
-        cumulative_return: round4(cum_ret),
-        annualized_return: round4(ann_ret),
-        annualized_volatility: round4(ann_vol),
-        sharpe_ratio: round4(sharpe),
-        max_drawdown: round4(max_dd),
-        avg_turnover: round4(avg_to),
-        avg_rank_ic: avg_ic,
+    let var = xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    (mean, Some((var / n).sqrt()))
+}
+
+/// The two-sided 95% point of Student's t.
+pub fn t_95(degrees_of_freedom: usize) -> f64 {
+    const TABLE: [f64; 30] = [
+        12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160,
+        2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056,
+        2.052, 2.048, 2.045, 2.042,
+    ];
+    match degrees_of_freedom {
+        0 => f64::INFINITY,
+        df @ 1..=30 => TABLE[df - 1],
+        df => {
+            // The normal point, widened by the first two terms of the series in 1/df.
+            let df = df as f64;
+            1.96 + 2.372 / df + 2.823 / (df * df)
+        }
     }
 }
 
-/// The return actually earned until the next rebalance: the delisting return if the
-/// security was delisted in between, otherwise its forward return from the data source.
-fn realized_holding_return(
-    res: &QuantSecurityResult,
-    next_dt: Option<&AsOfDate>,
-    forward: &BTreeMap<String, f64>,
-) -> Result<f64, String> {
-    if let (Some(delist_dt), Some(delist_ret)) = (&res.delist_date, res.delist_return)
-        && next_dt.is_none_or(|nxt| delist_dt.as_str() <= nxt.as_str())
-    {
-        return Ok(delist_ret);
-    }
-    forward
-        .get(&res.ticker)
-        .copied()
-        .ok_or_else(|| format!("missing_forward_return:{}", res.ticker))
+/// A security a strategy may hold, with the score it is ranked by.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    pub ticker: String,
+    pub score: f64,
+    pub adv_usd: f64,
 }
 
-pub fn run_pit_backtest(
+/// Equal weights for the best `top_n` of `ranked` (best first). A security already held
+/// stays while it ranks inside the buffer band, so small changes in rank cause no trades.
+/// Each weight is capped by `max_single_weight` and by the share of the security's daily
+/// trading value the portfolio may take; what the caps leave over stays in cash.
+pub fn equal_weight_top(
+    ranked: &[Candidate],
+    held: &BTreeMap<String, f64>,
+    config: &BacktestConfig,
+) -> BTreeMap<String, f64> {
+    let band = ((config.top_n as f64) * (1.0 + config.buffer_band_pct)).ceil() as usize;
+    let band = band.max(config.top_n).min(ranked.len());
+    let mut chosen: Vec<&Candidate> = ranked[..band]
+        .iter()
+        .filter(|c| held.contains_key(&c.ticker))
+        .take(config.top_n)
+        .collect();
+    for candidate in ranked {
+        if chosen.len() >= config.top_n {
+            break;
+        }
+        if !chosen.iter().any(|c| c.ticker == candidate.ticker) {
+            chosen.push(candidate);
+        }
+    }
+    if chosen.is_empty() {
+        return BTreeMap::new();
+    }
+    let equal = 1.0 / (chosen.len() as f64);
+    let capital = config.portfolio_capital.to_dollars().max(1.0);
+    chosen
+        .into_iter()
+        .filter_map(|c| {
+            let by_volume = config.max_adv_participation * c.adv_usd / capital;
+            let weight = equal.min(config.max_single_weight).min(by_volume);
+            (weight > 0.0).then(|| (c.ticker.clone(), round6(weight)))
+        })
+        .collect()
+}
+
+/// The quant screen as a strategy: on each date, the best unvetoed securities by quant score.
+pub fn quant_schedule(
     source: &dyn PitMarketSource,
-    rebalance_dates: &[AsOfDate],
+    dates: &[AsOfDate],
     config: &BacktestConfig,
     factors: &FactorParams,
-) -> Result<BacktestResult, String> {
-    let mut prev_weights: BTreeMap<String, f64> = BTreeMap::new();
-    let mut periods = Vec::with_capacity(rebalance_dates.len());
-    let cap_usd = config.portfolio_capital.to_dollars().max(1.0);
-
-    for (idx, dt) in rebalance_dates.iter().enumerate() {
-        let next_dt = rebalance_dates.get(idx + 1);
-        let snapshot = source.get_pit_snapshot(dt, &config.markets)?;
-        let forward = source.get_forward_returns(dt, &config.markets)?;
-        let scored = score_pit_universe(&snapshot, dt, factors);
-
-        let eligible: Vec<&QuantSecurityResult> = scored.iter().filter(|r| !r.hard_veto).collect();
-        let vetoed: Vec<String> = scored
+) -> Result<Vec<Rebalance>, String> {
+    let mut held = BTreeMap::new();
+    let mut schedule = Vec::with_capacity(dates.len());
+    for date in dates {
+        let snapshot = source.get_pit_snapshot(date, &config.markets)?;
+        let scored = score_pit_universe(&snapshot, date, factors);
+        let (vetoed, kept): (Vec<_>, Vec<_>) = scored.iter().partition(|r| r.hard_veto);
+        let ranked: Vec<Candidate> = kept
             .iter()
-            .filter(|r| r.hard_veto)
-            .map(|r| r.ticker.clone())
-            .collect();
-
-        // Buffer band retention to suppress noisy turnover
-        let cutoff = ((config.top_n as f64) * (1.0 + config.buffer_band_pct)).ceil() as usize;
-        let cutoff = cutoff.max(config.top_n).min(eligible.len());
-        let mut selected: Vec<String> = Vec::with_capacity(config.top_n);
-        for r in eligible.iter().take(cutoff) {
-            if prev_weights.contains_key(&r.ticker) && selected.len() < config.top_n {
-                selected.push(r.ticker.clone());
-            }
-        }
-        for r in &eligible {
-            if selected.len() >= config.top_n {
-                break;
-            }
-            if !selected.contains(&r.ticker) {
-                selected.push(r.ticker.clone());
-            }
-        }
-
-        let by_ticker: BTreeMap<&str, &QuantSecurityResult> =
-            scored.iter().map(|r| (r.ticker.as_str(), r)).collect();
-
-        let mut new_weights: BTreeMap<String, f64> = BTreeMap::new();
-        if !selected.is_empty() {
-            let raw_w = 1.0 / (selected.len() as f64);
-            for t in &selected {
-                let q = by_ticker[t.as_str()];
-                let adv_cap_w = (config.max_adv_participation * q.adv_usd) / cap_usd;
-                let w = raw_w.min(config.max_single_weight).min(adv_cap_w);
-                if w > 0.0 {
-                    new_weights.insert(t.clone(), round6(w));
-                }
-            }
-        }
-
-        let mut all_tickers: BTreeSet<&String> = BTreeSet::new();
-        all_tickers.extend(prev_weights.keys());
-        all_tickers.extend(new_weights.keys());
-
-        let traded_frac: f64 = all_tickers
-            .into_iter()
-            .map(|t| {
-                let w_new = new_weights.get(t).copied().unwrap_or(0.0);
-                let w_old = prev_weights.get(t).copied().unwrap_or(0.0);
-                (w_new - w_old).abs()
+            .map(|r| Candidate {
+                ticker: r.ticker.clone(),
+                score: r.quant_score,
+                adv_usd: r.adv_usd,
             })
-            .sum();
-
-        let turnover = 0.5 * traded_frac;
-        let cost_drag = traded_frac * config.one_way_cost.as_ratio();
-        let mut gross_ret = 0.0;
-        for (t, &w) in &new_weights {
-            gross_ret += w * realized_holding_return(by_ticker[t.as_str()], next_dt, &forward)?;
-        }
-        let net_ret = gross_ret - cost_drag;
-
-        let ic_scores: Vec<f64> = eligible.iter().map(|r| r.quant_score).collect();
-        let ic_rets = eligible
-            .iter()
-            .map(|r| realized_holding_return(r, next_dt, &forward))
-            .collect::<Result<Vec<f64>, String>>()?;
-
-        periods.push(PeriodBacktestRecord {
-            rebalance_date: dt.clone(),
-            selected_tickers: selected,
-            vetoed_tickers: vetoed,
-            weights: new_weights.clone(),
-            turnover: round4(turnover),
-            cost_drag: round6(cost_drag),
-            gross_return: round6(gross_ret),
-            net_return: round6(net_ret),
-            rank_ic: spearman_ic(&ic_scores, &ic_rets),
+            .collect();
+        held = equal_weight_top(&ranked, &held, config);
+        schedule.push(Rebalance {
+            date: date.clone(),
+            weights: held.clone(),
+            scores: ranked.into_iter().map(|c| (c.ticker, c.score)).collect(),
+            vetoed: vetoed.iter().map(|r| r.ticker.clone()).collect(),
         });
-        prev_weights = new_weights;
     }
+    Ok(schedule)
+}
 
-    let overall = compute_window_metrics(&periods);
-    let (in_sample, out_of_sample) = if let Some(oos_dt) = &config.oos_start_date {
-        let is_vec: Vec<PeriodBacktestRecord> = periods
-            .iter()
-            .filter(|p| &p.rebalance_date < oos_dt)
-            .cloned()
+/// Settle a schedule. Each entry is held until the next entry's date, so N entries give
+/// N-1 periods and the last entry only closes the last period. Trades are counted from the
+/// previous target weights, not from weights that drifted with prices.
+pub fn settle(
+    source: &dyn PitMarketSource,
+    schedule: &[Rebalance],
+    config: &BacktestConfig,
+) -> Result<BacktestResult, String> {
+    let capital = config.portfolio_capital.to_dollars().max(1.0);
+    let cost = config.one_way_cost.as_ratio();
+    let none = BTreeMap::new();
+    let mut periods = Vec::with_capacity(schedule.len().saturating_sub(1));
+
+    for (idx, pair) in schedule.windows(2).enumerate() {
+        let (now, next) = (&pair[0], &pair[1]);
+        let returns = source.get_returns(&now.date, &next.date, &config.markets)?;
+        let adv: BTreeMap<String, f64> = source
+            .get_pit_snapshot(&now.date, &config.markets)?
+            .into_iter()
+            .map(|s| (s.ticker, s.adv_usd))
             .collect();
-        let oos_vec: Vec<PeriodBacktestRecord> = periods
-            .iter()
-            .filter(|p| &p.rebalance_date >= oos_dt)
-            .cloned()
+        let still_there: BTreeSet<String> = source
+            .get_pit_snapshot(&next.date, &config.markets)?
+            .into_iter()
+            .map(|s| s.ticker)
             .collect();
-        (
-            Some(compute_window_metrics(&is_vec)),
-            Some(compute_window_metrics(&oos_vec)),
-        )
-    } else {
-        let mid = periods.len() / 2;
-        if mid > 0 {
-            (
-                Some(compute_window_metrics(&periods[..mid])),
-                Some(compute_window_metrics(&periods[mid..])),
-            )
+        let previous = if idx == 0 {
+            &none
         } else {
-            (None, None)
+            &schedule[idx - 1].weights
+        };
+
+        let mut gross = 0.0;
+        for (ticker, weight) in &now.weights {
+            let earned = returns
+                .get(ticker)
+                .ok_or_else(|| format!("missing_return:{ticker}:{}", now.date.as_str()))?;
+            gross += weight * earned;
         }
+        let mut traded = 0.0;
+        let mut participation = 0.0_f64;
+        for ticker in now.weights.keys().chain(previous.keys()) {
+            // A ticker in both maps is visited twice, so each visit counts half.
+            let both = now.weights.contains_key(ticker) && previous.contains_key(ticker);
+            let change = (now.weights.get(ticker).copied().unwrap_or(0.0)
+                - previous.get(ticker).copied().unwrap_or(0.0))
+            .abs();
+            traded += if both { 0.5 * change } else { change };
+            if let Some(volume) = adv.get(ticker).filter(|v| **v > 0.0) {
+                participation = participation.max(change * capital / volume);
+            }
+        }
+        let benchmark = if returns.is_empty() {
+            0.0
+        } else {
+            returns.values().sum::<f64>() / (returns.len() as f64)
+        };
+        let net = gross - traded * cost;
+        let (scores, earned): (Vec<f64>, Vec<f64>) = now
+            .scores
+            .iter()
+            .filter_map(|(ticker, score)| returns.get(ticker).map(|r| (*score, *r)))
+            .unzip();
+
+        periods.push(Period {
+            start: now.date.clone(),
+            end: next.date.clone(),
+            weights: now.weights.clone(),
+            vetoed_tickers: now.vetoed.clone(),
+            turnover: round4(0.5 * traded),
+            cost_drag: round6(traded * cost),
+            gross_return: round6(gross),
+            net_return: round6(net),
+            benchmark_return: round6(benchmark),
+            excess_return: round6(net - benchmark),
+            max_adv_participation: round4(participation),
+            rank_ic: spearman_ic(&scores, &earned),
+            left_universe: returns
+                .keys()
+                .filter(|t| !still_there.contains(*t))
+                .cloned()
+                .collect(),
+        });
+    }
+    Ok(BacktestResult {
+        summary: summarize(&periods, config),
+        periods,
+    })
+}
+
+fn summarize(periods: &[Period], config: &BacktestConfig) -> Summary {
+    let n = periods.len();
+    let years = match (periods.first(), periods.last()) {
+        (Some(first), Some(last)) => (first.start.days_until(&last.end) as f64) / 365.25,
+        _ => 0.0,
+    };
+    let (mut nav, mut peak, mut drawdown, mut benchmark_nav) = (1.0_f64, 1.0_f64, 0.0_f64, 1.0);
+    for p in periods {
+        nav *= 1.0 + p.net_return;
+        benchmark_nav *= 1.0 + p.benchmark_return;
+        peak = peak.max(nav);
+        drawdown = drawdown.min(nav / peak - 1.0);
+    }
+    let annualized = if years > 0.0 && nav > 0.0 {
+        nav.powf(1.0 / years) - 1.0
+    } else {
+        0.0
     };
 
-    Ok(BacktestResult {
-        config: config.clone(),
-        periods,
-        overall,
-        in_sample,
-        out_of_sample,
-    })
+    let excess: Vec<f64> = periods.iter().map(|p| p.excess_return).collect();
+    let (mean_excess, excess_error) = mean_and_error(&excess);
+    let interval = excess_error.map(|se| {
+        let half = t_95(n - 1) * se;
+        [round6(mean_excess - half), round6(mean_excess + half)]
+    });
+    let ics: Vec<f64> = periods.iter().filter_map(|p| p.rank_ic).collect();
+    let (mean_ic, ic_error) = mean_and_error(&ics);
+
+    // Net excess = gross excess - traded * cost, so it is zero where cost = gross / traded.
+    let mean_traded = periods.iter().map(|p| 2.0 * p.turnover).sum::<f64>() / (n.max(1) as f64);
+    let mean_gross_excess = periods
+        .iter()
+        .map(|p| p.gross_return - p.benchmark_return)
+        .sum::<f64>()
+        / (n.max(1) as f64);
+    let break_even =
+        (mean_traded > 1e-9).then(|| (mean_gross_excess / mean_traded * 1e5).round() / 10.0);
+
+    let enough = n >= config.min_periods.max(2);
+    let net: Vec<f64> = periods.iter().map(|p| p.net_return).collect();
+    let volatility = mean_and_error(&net)
+        .1
+        .filter(|_| enough && years > 0.0)
+        // The standard error times sqrt(n) is the standard deviation of one period.
+        .map(|se| se * (n as f64).sqrt() * ((n as f64) / years).sqrt());
+
+    Summary {
+        periods: n,
+        years: round4(years),
+        cumulative_return: round4(nav - 1.0),
+        annualized_return: round4(annualized),
+        benchmark_cumulative_return: round4(benchmark_nav - 1.0),
+        mean_excess_return: round6(mean_excess),
+        excess_std_error: excess_error.map(round6),
+        excess_interval_95: interval,
+        avg_turnover: round4(periods.iter().map(|p| p.turnover).sum::<f64>() / (n.max(1) as f64)),
+        break_even_cost_bps: break_even,
+        max_adv_participation: periods
+            .iter()
+            .map(|p| p.max_adv_participation)
+            .fold(0.0, f64::max),
+        avg_rank_ic: (!ics.is_empty()).then(|| round4(mean_ic)),
+        rank_ic_std_error: ic_error.map(round4),
+        left_universe: periods.iter().map(|p| p.left_universe.len()).sum(),
+        insufficient_sample: !enough,
+        annualized_volatility: volatility.map(round4),
+        sharpe_ratio: volatility
+            .filter(|v| *v > 1e-9)
+            .map(|v| round4(annualized / v)),
+        max_drawdown: enough.then(|| round4(drawdown)),
+    }
+}
+
+/// The five pitfalls of the backtesting exercise, for one run. `assumptions` is what the
+/// data states about itself, each entry prefixed with the pitfall it bears on, such as
+/// `survivorship:universe_is_stocks_listed_today`.
+pub fn pitfalls(
+    result: &BacktestResult,
+    config: &BacktestConfig,
+    assumptions: &[String],
+) -> Vec<Pitfall> {
+    let s = &result.summary;
+    let stated = |name: &str| -> Vec<String> {
+        let found: Vec<String> = assumptions
+            .iter()
+            .filter_map(|a| a.strip_prefix(name)?.strip_prefix(':'))
+            .map(str::to_string)
+            .collect();
+        if found.is_empty() {
+            vec!["not_stated".into()]
+        } else {
+            found
+        }
+    };
+    let row = |pitfall: &'static str, engine: String| Pitfall {
+        pitfall,
+        engine,
+        data: stated(pitfall),
+    };
+    vec![
+        row(
+            "look_ahead",
+            "each date sees only records filed and prices traded on or before it; returns \
+             are read after the weights are fixed"
+                .into(),
+        ),
+        row(
+            "survivorship",
+            format!(
+                "the universe on each date is what the data lists then; securities that \
+                 left it during the sample, with their last returns counted: {}",
+                s.left_universe
+            ),
+        ),
+        row(
+            "overfitting",
+            format!(
+                "{} periods over {:.1} years; fewer than {} is reported as an insufficient \
+                 sample; no parameter was fitted to this sample",
+                s.periods, s.years, config.min_periods
+            ),
+        ),
+        row(
+            "costs",
+            format!(
+                "{} bps one way on every trade; the mean excess return is zero at {} bps",
+                config.one_way_cost.0,
+                s.break_even_cost_bps
+                    .map_or("an undefined number of".into(), |b| b.to_string())
+            ),
+        ),
+        row(
+            "liquidity",
+            format!(
+                "positions are capped at {:.0}% of average daily trading value; the largest \
+                 trade was {:.2}% of it",
+                config.max_adv_participation * 100.0,
+                s.max_adv_participation * 100.0
+            ),
+        ),
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use trade_core::{FilingDate, PeriodEndDate, PitSecuritySnapshot};
+    use trade_core::PitSecuritySnapshot;
 
-    fn sample_snap(
-        ticker: &str,
-        bm_bv: f64,
-        z_ebit: f64,
-        cfo: f64,
-        beneish: f64,
-    ) -> PitSecuritySnapshot {
-        PitSecuritySnapshot {
-            ticker: ticker.into(),
-            name: ticker.into(),
-            market: "US".into(),
-            industry: "Tech".into(),
-            list_date: "2015-01-01".into(),
-            delist_date: None,
-            delist_return: None,
-            fin_record_id: format!("FIN-{ticker}"),
-            period_end: PeriodEndDate::new("2025-12-31").unwrap(),
-            filing_date: FilingDate::new("2026-02-01").unwrap(),
-            book_value: bm_bv,
-            market_cap: 1000.0,
-            enterprise_value: 1000.0,
-            revenue: 900.0,
-            revenue_3y_ago: 700.0,
-            gross_profit: 450.0,
-            ebit: z_ebit,
-            net_income: 150.0,
-            interest_expense: 10.0,
-            cfo,
-            capex: 30.0,
-            total_assets: 1000.0,
-            prev_total_assets: 950.0,
-            current_assets: 400.0,
-            current_liabilities: 180.0,
-            total_debt: 150.0,
-            cash: 200.0,
-            retained_earnings: 500.0,
-            total_liabilities: 350.0,
-            shares_out: 98.0,
-            prev_shares_out: 100.0,
-            goodwill: 40.0,
-            prev_goodwill: 40.0,
-            sbc_expense: 10.0,
-            insider_net_buy_usd: 200_000.0,
-            beneish_m: beneish,
-            roic: 0.24,
-            wacc: 0.08,
-            trade_date: "2026-02-10".into(),
-            close_price: 100.0,
-            adv_usd: 20_000_000.0,
-            amihud_illiq: 0.01,
-            momentum_12_1: 0.10,
-            is_halted: false,
-            is_st: false,
+    /// A market that is only a table of returns: `(from, ticker, return)`.
+    struct Returns(Vec<(&'static str, &'static str, f64)>);
+
+    impl PitMarketSource for Returns {
+        fn get_pit_snapshot(
+            &self,
+            _: &AsOfDate,
+            _: &[String],
+        ) -> Result<Vec<PitSecuritySnapshot>, String> {
+            Ok(Vec::new())
+        }
+
+        fn get_returns(
+            &self,
+            from: &AsOfDate,
+            _: &AsOfDate,
+            _: &[String],
+        ) -> Result<BTreeMap<String, f64>, String> {
+            Ok(self
+                .0
+                .iter()
+                .filter(|(day, _, _)| *day == from.as_str())
+                .map(|(_, ticker, r)| (ticker.to_string(), *r))
+                .collect())
         }
     }
 
+    fn hold(date: &str, weights: &[(&str, f64)]) -> Rebalance {
+        Rebalance {
+            date: AsOfDate::new(date).unwrap(),
+            weights: weights.iter().map(|(t, w)| (t.to_string(), *w)).collect(),
+            scores: BTreeMap::new(),
+            vetoed: Vec::new(),
+        }
+    }
+
+    fn config(cost_bps: u32, min_periods: usize) -> BacktestConfig {
+        BacktestConfig {
+            one_way_cost: Bps(cost_bps),
+            min_periods,
+            ..Default::default()
+        }
+    }
+
+    /// Three periods worked by hand.
     #[test]
-    fn survivorship_exercise_matches_pdf() {
-        let ex = audit_survivorship_bias_exercise();
-        assert!((ex.survivors_only_return - 0.05).abs() < 1e-6);
-        assert!((ex.survivor_bias_free_return - (-0.2667)).abs() < 1e-4);
-        assert!((ex.artificial_gain_pct_points - 31.7).abs() < 1e-6);
+    fn periods_are_settled_to_the_next_date_and_annualised_by_the_calendar() {
+        let market = Returns(vec![
+            ("2024-01-01", "A", 0.10),
+            ("2024-01-01", "B", 0.00),
+            ("2024-07-01", "A", -0.05),
+            ("2024-07-01", "B", 0.05),
+            ("2025-01-01", "A", 0.20),
+            ("2025-01-01", "B", 0.10),
+        ]);
+        let schedule = [
+            hold("2024-01-01", &[("A", 1.0)]),
+            hold("2024-07-01", &[("A", 0.5), ("B", 0.5)]),
+            hold("2025-01-01", &[("B", 1.0)]),
+            hold("2026-01-01", &[]),
+        ];
+        let bt = settle(&market, &schedule, &config(10, 3)).unwrap();
+        let p = &bt.periods;
+        assert_eq!(p.len(), 3);
+        // Buy A: 100% traded. Then half into B: 100% traded (50% out, 50% in). Then all B.
+        assert_eq!(
+            p.iter().map(|x| x.turnover).collect::<Vec<_>>(),
+            [0.5, 0.5, 0.5]
+        );
+        assert_eq!(
+            p.iter().map(|x| x.net_return).collect::<Vec<_>>(),
+            [0.099, -0.001, 0.099]
+        );
+        assert_eq!(
+            p.iter().map(|x| x.benchmark_return).collect::<Vec<_>>(),
+            [0.05, 0.0, 0.15]
+        );
+        let s = &bt.summary;
+        // 1.099 * 0.999 * 1.099 = 1.206593; two years and a day from first date to last.
+        assert_eq!(s.cumulative_return, 0.2066);
+        assert!((s.years - 2.0014).abs() < 1e-4);
+        assert!((s.annualized_return - 0.0984).abs() < 2e-4);
+        assert_eq!(s.benchmark_cumulative_return, 0.2075);
+        // Gross excess is 0.05, 0.0 and -0.05: zero on average, so no cost is affordable.
+        assert_eq!(s.break_even_cost_bps, Some(0.0));
+        assert!(!s.insufficient_sample);
+        assert!(s.sharpe_ratio.is_some() && s.max_drawdown.is_some());
     }
 
     #[test]
-    fn factor_scoring_flags_negative_cfo_value_trap() {
-        let dt = AsOfDate::new("2026-02-10").unwrap();
-        let rows = vec![
-            sample_snap("GOOD_A", 900.0, 260.0, 220.0, -2.7),
-            sample_snap("GOOD_B", 800.0, 240.0, 200.0, -2.6),
-            sample_snap("TRAP_X", 1400.0, 180.0, -50.0, -1.1),
-        ];
-        let scored = score_pit_universe(&rows, &dt, &FactorParams::default());
-        let trap = scored.iter().find(|r| r.ticker == "TRAP_X").unwrap();
-        assert!(trap.hard_veto);
-        assert!(
-            trap.veto_reasons
-                .iter()
-                .any(|s| s == "negative_cfo_positive_ni")
+    fn a_short_sample_withholds_risk_figures() {
+        let market = Returns(vec![("2024-01-01", "A", 0.10)]);
+        let schedule = [hold("2024-01-01", &[("A", 1.0)]), hold("2024-07-01", &[])];
+        let s = settle(&market, &schedule, &config(10, 24)).unwrap().summary;
+        assert!(s.insufficient_sample);
+        assert_eq!(
+            (s.sharpe_ratio, s.annualized_volatility, s.max_drawdown),
+            (None, None, None)
         );
+        assert_eq!(s.excess_interval_95, None);
+    }
+
+    #[test]
+    fn a_held_security_without_a_return_is_an_error() {
+        let market = Returns(vec![("2024-01-01", "A", 0.10)]);
+        let schedule = [hold("2024-01-01", &[("B", 1.0)]), hold("2024-07-01", &[])];
+        let err = settle(&market, &schedule, &config(10, 24)).unwrap_err();
+        assert_eq!(err, "missing_return:B:2024-01-01");
+    }
+
+    #[test]
+    fn a_higher_cost_never_helps() {
+        let market = Returns(vec![("2024-01-01", "A", 0.10), ("2024-07-01", "A", 0.02)]);
+        let schedule = [
+            hold("2024-01-01", &[("A", 0.6)]),
+            hold("2024-07-01", &[("A", 0.3)]),
+            hold("2025-01-01", &[]),
+        ];
+        let net = |bps| {
+            settle(&market, &schedule, &config(bps, 2))
+                .unwrap()
+                .summary
+                .cumulative_return
+        };
+        assert!(net(0) > net(15) && net(15) > net(100));
+    }
+
+    #[test]
+    fn held_securities_stay_inside_the_buffer_band() {
+        let ranked: Vec<Candidate> = ["A", "B", "C", "D", "E"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| Candidate {
+                ticker: t.to_string(),
+                score: 1.0 - (i as f64) * 0.1,
+                adv_usd: 1e9,
+            })
+            .collect();
+        let config = BacktestConfig {
+            top_n: 3,
+            buffer_band_pct: 0.34, // a band of five
+            ..Default::default()
+        };
+        let fresh = equal_weight_top(&ranked, &BTreeMap::new(), &config);
+        assert_eq!(fresh.keys().collect::<Vec<_>>(), ["A", "B", "C"]);
+        // D is held and still inside the band, so it stays and C is not bought.
+        let held: BTreeMap<String, f64> = [("D".to_string(), 0.3)].into();
+        let kept = equal_weight_top(&ranked, &held, &config);
+        assert_eq!(kept.keys().collect::<Vec<_>>(), ["A", "B", "D"]);
+    }
+
+    #[test]
+    fn the_data_speaks_for_itself_in_the_pitfall_list() {
+        let market = Returns(vec![("2024-01-01", "A", 0.10)]);
+        let schedule = [hold("2024-01-01", &[("A", 1.0)]), hold("2024-07-01", &[])];
+        let config = config(10, 24);
+        let bt = settle(&market, &schedule, &config).unwrap();
+        let stated = ["survivorship:universe_is_stocks_listed_today".to_string()];
+        let list = pitfalls(&bt, &config, &stated);
+        assert_eq!(
+            list.iter().map(|p| p.pitfall).collect::<Vec<_>>(),
+            [
+                "look_ahead",
+                "survivorship",
+                "overfitting",
+                "costs",
+                "liquidity"
+            ]
+        );
+        assert_eq!(list[1].data, ["universe_is_stocks_listed_today"]);
+        assert_eq!(list[0].data, ["not_stated"]);
+    }
+
+    #[test]
+    fn the_t_table_meets_its_tail() {
+        assert_eq!(t_95(1), 12.706);
+        assert_eq!(t_95(30), 2.042);
+        assert!((t_95(31) - 2.0395).abs() < 1e-3 && (t_95(120) - 1.9799).abs() < 1e-3);
     }
 }

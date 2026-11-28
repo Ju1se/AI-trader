@@ -521,8 +521,9 @@ pub struct HandoffPackage {
     pub partial_weights: BTreeMap<String, WeightBps>,
 }
 
-/// Everything public about one security on a given date. Forward returns are deliberately
-/// absent: the backtest gets them through `PitMarketSource::get_forward_returns`.
+/// Everything public about one security on a given date. What happened afterwards is
+/// deliberately absent: returns and delistings reach the backtest alone, through
+/// `PitMarketSource::get_returns`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PitSecuritySnapshot {
     pub ticker: String,
@@ -530,8 +531,6 @@ pub struct PitSecuritySnapshot {
     pub market: String,
     pub industry: String,
     pub list_date: String,
-    pub delist_date: Option<String>,
-    pub delist_return: Option<f64>,
     pub fin_record_id: String,
     pub period_end: PeriodEndDate,
     pub filing_date: FilingDate,

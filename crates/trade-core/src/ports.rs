@@ -25,11 +25,14 @@ pub trait PitMarketSource {
         markets: &[String],
     ) -> Result<Vec<PitSecuritySnapshot>, String>;
 
-    /// Realised one-month returns after `as_of`. Only the backtest calls this; snapshots
-    /// handed to research never carry them, so look-ahead cannot reach the workers.
-    fn get_forward_returns(
+    /// What a holder of each security tradable on `from` earned by `to`: the change in
+    /// price, or the delisting return if it was delisted in between. A security with no
+    /// price by `to` is an error, never a zero. Only the backtest calls this; snapshots
+    /// handed to research never carry returns, so look-ahead cannot reach the workers.
+    fn get_returns(
         &self,
-        as_of: &AsOfDate,
+        from: &AsOfDate,
+        to: &AsOfDate,
         markets: &[String],
     ) -> Result<BTreeMap<String, f64>, String>;
 }

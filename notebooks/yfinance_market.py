@@ -14,8 +14,8 @@ writes a folder the backend can run on (`trade ... --root /content/yf`):
 Point-in-time rules, so nothing reaches a date before it was public:
 - annual statements count as filed FILING_LAG_DAYS after the fiscal year ends;
 - market value on a financial record is the price on its filing date times the shares then;
-- price rows hold only what was known on their day, except forward_1m_return, which the
-  backtest alone reads (and which is 0 where the month has not passed yet);
+- price rows hold only what was known on their day; the backtest works out returns itself,
+  from one rebalance date's price to the next;
 - news counts from its publication day; the company profile from the last trading day fetched.
 
 yfinance has no insider buying, so it is 0. Items a company does not report are defaulted
@@ -274,8 +274,6 @@ def _price_rows(prices):
             "adv_usd": sum(traded) / len(traded) if traded else 0.0,
             "amihud_illiq": 1e6 * sum(moves) / len(moves) if moves else 0.0,
             "momentum_12_1": close[i - MONTH] / close[i - YEAR] - 1 if i >= YEAR else 0.0,
-            "forward_1m_return": close[i + MONTH] / close[i] - 1 if i + MONTH < len(days) else 0.0,
-            "has_forward": i + MONTH < len(days),
             "has_momentum": i >= YEAR,
             "is_halted": False,
             "is_st": False,
@@ -335,26 +333,29 @@ def build_market(raws, calibration):
                             "source": item["publisher"], "content": text})
         notes_by_ticker[ticker] = sorted(notes)
 
-    # Rebalance on quarter ends with a known next month, a year of history, and filed statements.
+    # Rebalance on quarter ends with a year of history and filed statements. Each date is held
+    # until the next, and the latest day fetched closes the last period.
     included = {s["ticker"] for s in securities}
     usable = {}
     for raw in raws:
         if raw["ticker"] not in included:
             continue
         for row in _price_rows(raw["prices"]):
-            if row["trade_date"][5:7] in ("03", "06", "09", "12") and row["has_forward"] and row["has_momentum"]:
+            if row["trade_date"][5:7] in ("03", "06", "09", "12") and row["has_momentum"]:
                 usable.setdefault(row["trade_date"], set()).add(raw["ticker"])
     filed = lambda day: {f["ticker"] for f in financials if f["filing_date"] <= day}
     dates = sorted(d for d, ts in usable.items() if len(ts & filed(d)) >= 3)[-8:]
+    if dates and latest > dates[-1]:
+        dates.append(latest)
 
     market = {"securities": securities, "financials": financials, "prices": prices,
               "filings": filings, "agent_calibration": calibration,
               # Stated to whoever reads a result made from this data: these go into every
               # task contract and delivery manifest.
               "assumptions": [
-                  f"filing_date_assumed_{FILING_LAG_DAYS}_days_after_fiscal_year_end",
-                  "universe_is_stocks_listed_today_survivor_bias_present",
-                  "prices_adjusted_with_todays_splits_and_dividends",
+                  f"look_ahead:filing_date_assumed_{FILING_LAG_DAYS}_days_after_fiscal_year_end",
+                  "look_ahead:market_value_uses_prices_adjusted_for_later_splits_and_dividends",
+                  "survivorship:universe_is_stocks_listed_today",
               ]}
     run = {
         "latest_as_of": latest,
@@ -367,7 +368,6 @@ def build_market(raws, calibration):
             "insider_net_buy_usd": "not available from yfinance; 0",
             "wacc": "4% plus beta times 5.5%, kept between 6% and 12%",
             "roic": f"EBIT after a {TAX_RATE:.0%} tax rate, over equity plus debt minus cash",
-            "forward_1m_return": "0 where the following month has not passed; only the backtest reads it",
         },
     }
     return market, run
@@ -392,8 +392,7 @@ def strategy_text(base, dates, positions):
     text = set_key(base, None, "rebalance_dates", dates)
     text = set_key(text, "research", "audit_tickers", [])
     text = set_key(text, "research", "max_positions", positions)
-    text = set_key(text, "backtest", "top_n", positions)
-    return set_key(text, "backtest", "oos_start_date", dates[len(dates) // 2])
+    return set_key(text, "backtest", "top_n", positions)
 
 
 def write_root(root, repo, market, run, positions):
