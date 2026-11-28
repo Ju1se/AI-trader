@@ -201,13 +201,13 @@ M7 结束时在 Colab 的 L4 上用 qwen3.8:27b 跑了一遍:固定规则和模�
 |---|---|---|
 | 图 0 总体活动图 | `server/src/workflow.rs`:`admit`、`frame`、`advance`、`close`、`confirm_settlement` | `tests/workflow.rs` 的 `full_run_completes_and_a_reopened_task_counts_once` |
 | 图 1 职责泳道 | crate 边界本身;`gate::run` 的顺序;`VerifiedGateTicket` | 依赖方向由 Cargo 保证 |
-| 图 2 定义阶段 | `Harness::frame` 定合约或提问,并存计划第 1 版;闸门第 5 道拒绝没就绪或已跳过的步骤,固定规则和模型两条路都受它约束;研究阶段专家只拿只读视图 | `ambiguous_request_waits_for_an_answer_then_goes_to_a_person`、`the_plan_orders_the_steps_and_a_refused_step_stays_dropped`、`refused_orders_are_skipped_and_the_draft_delivered_as_partial`;`plan.rs` 的拓扑排序和环检测有属性测试 |
-| 图 3a 闸门 | `gate::decide` | `refusals_follow_diagram_3a_in_order` 等 4 个表驱动测试 |
-| 图 3b 批准 | store 的批准表和事务;`Harness::decide_approval`(绕开或被否决) | `approval_is_used_once_for_exactly_its_payload`、`a_rejection_after_the_gate_read_wins`、`refused_orders_are_skipped_and_the_draft_delivered_as_partial`、`refusing_a_required_step_declines_the_task` |
-| 图 4a 状态机 | `core/src/state.rs` 的迁移表;store 带版本号的更新;触上限也是等待状态,`Harness::grant_budget` 加额度回到运行,`deliver_what_is_done` 和到期处理交付已完成的部分 | `transition_table_matches_diagram_4a_exactly`、`random_walks_keep_diagram_invariants`、`stale_copy_cannot_overwrite_a_newer_write`、`the_owner_grants_more_budget_and_the_task_finishes`、`a_used_up_limit_waits_for_the_owner_then_delivers_what_was_finished`、`a_grant_cannot_buy_more_reworks` |
-| 图 4b 恢复 | `Harness::reconcile`、`Harness::recover`(启动时);两个工具按幂等键回读 | `a_request_lost_before_the_broker_is_reconciled_and_sent_once`、`a_lost_reply_after_a_fill_is_reconciled_without_a_second_order`、`a_restart_settles_what_a_crash_left_in_flight` |
-| 图 5 场景 | 命令行 `agent`、`research`、`backtest` | `tests/parity.rs` 和 Python 基准逐项比对 |
-| 图 6 收尾与度量 | `Harness::verify`(只读库、行情和券商)、交付、验收、到期结案;store 的单位成本 | `a_tampered_citation_fails_verification_and_goes_to_a_person`、`verification_fails_without_any_evidence`、`spend_limit_sees_every_cost_and_unit_economics_counts_ended_tasks_once` |
+| 图 2 定义阶段 | `Harness::start` 和 `frame` 定合约或提问;`Store::pin_contract` 把合约、计划第 1 版和任务状态一起写入;闸门第 5 道拒绝没就绪或已跳过的写操作,固定规则和模型两条路都受它约束;研究阶段专家只拿只读视图 | `ambiguous_request_waits_for_an_answer_then_goes_to_a_person`、`a_bad_request_creates_nothing_and_a_queued_task_is_framed_on_retry`、`a_contract_is_pinned_with_its_plan_in_one_step`、`the_plan_orders_the_steps_and_a_refused_step_stays_dropped`、`refused_orders_are_skipped_and_the_draft_delivered_as_partial`;`plan.rs` 的拓扑排序和环检测有属性测试 |
+| 图 3a 闸门 | `gate::decide` 定顺序;第 5 道的业务规则在 `server/src/tools.rs` | `refusals_follow_diagram_3a_in_order` 等 4 个表驱动测试;业务规则:`a_security_the_specialists_did_not_examine_cannot_be_held`、`orders_are_placed_once_per_task`、`a_tampered_citation_stops_the_writes_and_goes_to_a_person` |
+| 图 3b 批准 | store 的批准表和事务;`Harness::decide_approval`(绕开或被否决);任务结束时没用掉的批准一起失效 | `approval_is_used_once_for_exactly_its_payload`、`refused_orders_are_skipped_and_the_draft_delivered_as_partial`、`refusing_a_required_step_declines_the_task`、`cancelling_a_task_closes_its_approval`;`a_rejection_after_the_gate_read_wins` 测的是存储层撤回已批准的请求,接口还没开放撤回 |
+| 图 4a 状态机 | `core/src/state.rs` 的迁移表;store 带版本号的更新;触上限也是等待状态,`Harness::grant_budget` 加额度回到运行,`deliver_what_is_done` 和到期处理交付已完成的部分 | `transition_table_matches_diagram_4a_exactly` 对照的是图上的边加图下的两条通则(8 个状态可转人工,7 个可取消);`random_walks_keep_diagram_invariants`、`stale_copy_cannot_overwrite_a_newer_write`、`the_owner_grants_more_budget_and_the_task_finishes`、`a_used_up_limit_waits_for_the_owner_then_delivers_what_was_finished`、`a_grant_cannot_buy_more_reworks` |
+| 图 4b 恢复 | `Harness::reconcile`、`Harness::recover`(启动时);两个工具按幂等键回读;查不清时转人工,接手人用 `Harness::resolve_action` 记下结果 | `a_request_lost_before_the_broker_is_reconciled_and_sent_once`、`a_lost_reply_after_a_fill_is_reconciled_without_a_second_order`、`a_restart_settles_what_a_crash_left_in_flight`、`a_person_settles_an_action_the_system_could_not` |
+| 图 5 场景 | `POST /v1/tasks`、`/advance`、批准和 `/settle`;命令行 `agent` 走同一条路 | `tests/api.rs` 的 `full_path_with_both_approvals_delivery_and_settlement` 按图上的时序走一遍;`tests/parity.rs` 把研究的数字和 Python 基准逐项比对 |
+| 图 6 收尾与度量 | `Harness::verify`(只读库、行情和券商)、交付、验收、到期结案;store 的单位成本 | `verification_fails_without_any_evidence`、`a_tampered_citation_stops_the_writes_and_goes_to_a_person`、`spend_limit_sees_every_cost_and_unit_economics_counts_ended_tasks_once` |
 | 图 7 组件 | crate 划分;`server/src/api.rs` 的接口和事件流 | `tests/api.rs` |
 | 图 8 数据模型 | `migrations/0001_schema.sql`;`0002_plans.sql` 存计划的各个版本(PLAN);`0003_budget_grants.sql` 记负责人加的额度 | store 的测试,SQLite 和 PostgreSQL 16 上都跑过 |
 
@@ -278,7 +278,7 @@ M7 结束时在 Colab 的 L4 上用 qwen3.8:27b 跑了一遍:固定规则和模�
 - 记成本原来不更新任务的花费,花费上限形同虚设。现在同一个事务里更新。
 - 等人批准的时间原来会算进墙上时间。现在只算运行的时间。
 - PostgreSQL 的 `SUM(BIGINT)` 返回 `NUMERIC`,原来的单位成本查询在 PostgreSQL 上会读不出来。现在显式转换。
-- 批准后、用掉之前可以撤回;撤回和闸门同时发生时,以撤回为准。
+- 存储层支持在批准后、用掉之前撤回,撤回和闸门同时发生时以撤回为准。撤回的接口还没有开放。
 - 闸门写入的辅助函数原来用异步闭包,在 axum 里过不了 `Send` 检查,改成了一个小枚举。
 
 M7 之后拿代码对照导图和软件工程图检查了一遍,又修了这些:
@@ -293,6 +293,15 @@ M7 之后拿代码对照导图和软件工程图检查了一遍,又修了这些:
 - 合约里原来写死了「没有幸存者偏差」。现在假设由数据自己声明:演示数据写明没有,yfinance 数据写明有。
 
 ### 8.8 还没做的,和有意留着的
+
+对照检查留下的问题,要先定规则才能改:
+
+- 人做完决定(批准、加额度、交回、退回)之后,任务回到运行中就开始计时,但要等有人调用推进才继续。这段空闲时间算进了运行时间上限,和 E2「等人的时间不计入」相反。可以改成从真正推进时计时,或者决定之后自动推进。
+- 退回和重开之后什么也不重做:步骤完成与否按库里的事实算,所以会原样再交付一次;发起人退回的理由也不给模型看。
+- 成本口径:模型调用记 0,花费上限管不住付费模型;人工时间只记验收时的复核;只交付了草稿的任务,发起人接受后也算完成。
+- 请求里的明确要求(比如「务必持有某只」)和硬规则冲突时,既不问发起人,也不写进缺口。
+- 回测每期只用调仓后一个月的收益,调仓间隔更长时中间的月份没算,年化又按每期一个月算。这是从 Python 版继承的,改了会和比对基准对不上。
+- 批准时不核对批准人的角色;排队没有超时;没有任何用例把任务判为已失败;固定规则的研究读取不过闸门。
 
 还没做的:
 
@@ -341,7 +350,7 @@ M7 开始时是 8,102 行:
 - 专家规则进配置加了 46 行,步骤计划加了 254 行(其中 `plan.rs` 122 行),加额度加了 142 行。
 - 最后去掉建任务时的两个中间结构,两个「等某人决定」的接口共用一段检查,又减了 54 行。
 
-结果比开始时多 195 行(2.4%),没有做到计划里「不超过开始时」的目标,多出来的都是新功能。更早的数字:M5 结束时 7,244 行,M6 接入模型后 7,989 行。超出最初估算的部分主要在 server:HTTP 接口、到期处理和对账、模型驱动的执行循环,估算时都没算进去。
+结果比开始时多 195 行(2.4%),没有做到计划里「不超过开始时」的目标,多出来的都是新功能。之后对照检查的修复又加了 129 行,现在是 8,426 行,测试 4,101 行。更早的数字:M5 结束时 7,244 行,M6 接入模型后 7,989 行。超出最初估算的部分主要在 server:HTTP 接口、到期处理和对账、模型驱动的执行循环,估算时都没算进去。
 
 能再减的地方:
 
