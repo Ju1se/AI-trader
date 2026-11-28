@@ -30,6 +30,10 @@ fn terms(words: &[&str]) -> Vec<String> {
 pub struct FilingRules {
     pub positive: Vec<String>,
     pub negative: Vec<String>,
+    /// Sections whose words are not counted. A 10-K's risk factors list what might go
+    /// wrong, so "going concern" there says nothing about what did.
+    #[serde(default)]
+    pub skip_sections: Vec<String>,
     /// Missingness when the security has no filings before the date.
     pub missing_without_filings: f64,
     pub confidence_floor: f64,
@@ -53,10 +57,11 @@ impl FilingRules {
             injection_seen: false,
         };
         for item in filings {
+            let counted = !self.skip_sections.contains(&item.section);
             let hits = |words: &[String]| -> Vec<String> {
                 words
                     .iter()
-                    .filter(|w| item.contains_term_ci(w))
+                    .filter(|w| counted && item.contains_term_ci(w))
                     .map(|w| format!("{w}({})", item.record_id))
                     .collect()
             };
@@ -203,6 +208,7 @@ impl Default for MoatWorker {
                     "customer churn",
                     "lost market share",
                 ]),
+                skip_sections: terms(&["risk_factors"]),
                 missing_without_filings: 0.25,
                 confidence_floor: 0.10,
             },
@@ -300,6 +306,7 @@ impl Default for ManagementCapAllocWorker {
                     "insider selling",
                     "related-party",
                 ]),
+                skip_sections: terms(&["risk_factors"]),
                 missing_without_filings: 0.20,
                 confidence_floor: 0.10,
             },
@@ -389,6 +396,7 @@ impl Default for FootnoteForensicsWorker {
                     "bill-and-hold",
                     "going concern",
                 ]),
+                skip_sections: terms(&["risk_factors"]),
                 missing_without_filings: 0.25,
                 confidence_floor: 0.10,
             },
@@ -475,10 +483,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prompt_injection_neutralized_and_committee_escalates_dispersion() {
-        let dt = AsOfDate::new("2026-02-10").unwrap();
-        let snap = PitSecuritySnapshot {
+    fn disp_corp() -> PitSecuritySnapshot {
+        PitSecuritySnapshot {
             ticker: "DISP_CORP".into(),
             name: "Dispersed".into(),
             market: "US".into(),
@@ -522,7 +528,52 @@ mod tests {
             momentum_12_1: 0.05,
             is_halted: false,
             is_st: false,
+        }
+    }
+
+    fn filing(section: &str, content: &str) -> UntrustedFiling {
+        UntrustedFiling::new(
+            "FIL-DISP",
+            "DISP_CORP",
+            "SEC",
+            PeriodEndDate::new("2025-12-31").unwrap(),
+            FilingDate::new("2026-02-01").unwrap(),
+            content,
+        )
+        .unwrap()
+        .in_section(section)
+    }
+
+    /// A red-flag phrase among the risk factors is about what might happen, so it neither
+    /// vetoes nor scores; the same phrase in management's discussion does.
+    #[test]
+    fn words_in_skipped_sections_are_not_counted() {
+        let dt = AsOfDate::new("2026-02-10").unwrap();
+        let snap = disp_corp();
+        let quant =
+            &score_pit_universe(std::slice::from_ref(&snap), &dt, &FactorParams::default())[0];
+        let judge = |section: &str| {
+            let text = "Doubt about our ability to continue as a going concern could arise.";
+            let view = MockView {
+                filings: vec![filing(section, text)],
+            };
+            let inputs = (&view as &dyn ReadOnlyPitView, &snap, quant, &dt);
+            FootnoteForensicsWorker::default().evaluate(inputs).unwrap()
         };
+        let (risk, discussion) = (judge("risk_factors"), judge("mdna"));
+        assert!(!risk.hard_veto && risk.score > -1.0);
+        assert!(discussion.hard_veto && discussion.score == -1.0);
+        assert!(
+            discussion
+                .cited_record_ids
+                .contains(&"FIL-DISP".to_string())
+        );
+    }
+
+    #[test]
+    fn prompt_injection_neutralized_and_committee_escalates_dispersion() {
+        let dt = AsOfDate::new("2026-02-10").unwrap();
+        let snap = disp_corp();
         let quant =
             &score_pit_universe(std::slice::from_ref(&snap), &dt, &FactorParams::default())[0];
         let injected = UntrustedFiling::new(

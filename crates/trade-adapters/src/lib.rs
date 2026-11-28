@@ -1,11 +1,20 @@
 #![forbid(unsafe_code)]
-//! External systems: point-in-time market data, a paper broker, and a chat model behind
-//! the OpenAI-compatible API. Nothing here touches the database.
+//! External systems: point-in-time market data, a paper broker, a chat model behind the
+//! OpenAI-compatible API, and the sources a market file is built from (SEC EDGAR for
+//! annual reports, Yahoo for prices). Nothing here touches the database.
 
 mod broker;
+mod dataset;
 mod market;
 mod model;
+mod sec;
+mod yahoo;
 
 pub use broker::{BrokerFault, BrokerOrderLine, BrokerOrderReceipt, PaperBroker};
+pub use dataset::{Company, Dataset, Report, Sources, build as build_dataset};
 pub use market::{FixtureMarket, ScopedView};
 pub use model::{ChatMessage, ChatModel, Reply};
+pub use sec::{
+    AnnualFiling, SOURCE_10K, SecClient, Statement, annual_filings, sections, statement,
+};
+pub use yahoo::{Day, PriceHistory, fetch_prices, parse_chart};

@@ -16,7 +16,7 @@
 | `crates/trade-research` | 三个专家和投资委员会。无 IO |
 | `crates/trade-gate` | 闸门:纯函数 `decide`(图 3a)和执行顺序 `run`。只定义接口,无 IO |
 | `crates/trade-store` | 唯一访问数据库的地方。SQLite 和 PostgreSQL 共用一套 SQL |
-| `crates/trade-adapters` | 外部系统:时点行情(读 `fixtures/`)、模拟券商、OpenAI 兼容的模型接口 |
+| `crates/trade-adapters` | 外部系统:时点行情(读 `fixtures/`)、模拟券商、OpenAI 兼容的模型接口;数据来源(SEC EDGAR 年报、Yahoo 价格)和整理规则 |
 | `crates/trade-server` | 用例(图 0)、模型驱动的执行循环、受控的读写工具、`/v1` 接口和事件流、命令行 |
 | `config/strategy.toml` | 策略参数:因子权重和阈值、三个专家的打分规则、委员会、仓位上限、回测。改了不用重新编译 |
 | `config/task_types/` | 任务类型配置:工具的风险分级、步骤计划、上限、放权级别、等待期限 |
@@ -60,14 +60,28 @@ cargo run -p trade-server --bin trade -- agent --model-url http://127.0.0.1:1143
 
 ## 用真实数据
 
-`notebooks/yfinance_market.py` 从 yfinance 下载一组美股的价格、年报、公司简介和新闻,按「当时已经公开」的规则(年报在财年结束 75 天后才算公开等)写成和 `fixtures/` 同样格式的数据目录。所有命令加上 `--root` 就在这份数据上跑:
+`trade data` 建一个真实数据的目录:年报来自 SEC EDGAR(真实的申报日期、首次披露的数值、10-K 原文),价格来自 Yahoo。所有命令加上 `--root` 就在这份数据上跑。
+
+SEC 要求自动程序报上联系方式。先设置 `SEC_CONTACT`(姓名加邮箱),它只放进发给 sec.gov 的请求头,不打印、不缓存、不写进文件;没设置时不发请求:
 
 ```bash
-python3 notebooks/yfinance_market.py --root /tmp/yf
-cargo run -p trade-server --bin trade -- backtest --root /tmp/yf
+export SEC_CONTACT="Your Name you@example.com"
 ```
 
-缺的科目和用到的假设写在 `/tmp/yf/run.json` 里。
+```bash
+cargo run -p trade-server --bin trade -- data --root /tmp/edgar
+```
+
+```bash
+cargo run -p trade-server --bin trade -- backtest --root /tmp/edgar
+```
+
+- 默认 50 只非金融的大盘股、16 年历史,用 `--tickers A,B,C`、`--years N`、`--positions N` 改。
+- 两个来源的回答都缓存在 `/tmp/edgar/raw` 下,重跑不重复请求。
+- 调仓日期、每只股票缺了什么、每个数是怎么来的,写在 `/tmp/edgar/run.json` 里。
+- 股票池是今天还在上市的公司,有幸存者偏差;数据里照实写明,回测的陷阱清单会列出来。
+
+`notebooks/yfinance_market.py` 是更早的做法,只用 yfinance:申报日期按财年结束后 75 天估算,市值不随价格更新。Colab 笔记本的第 6 节现在还在用它。
 
 ## 失败场景
 

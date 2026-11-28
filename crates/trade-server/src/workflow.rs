@@ -541,10 +541,13 @@ impl Harness {
         );
         let snapshot_of: BTreeMap<&str, &PitSecuritySnapshot> =
             snapshots.iter().map(|s| (s.ticker.as_str(), s)).collect();
-        let view = self.market.view(
-            task.authorized_markets.clone(),
-            self.store.calibrations().await?,
-        );
+        let view = self
+            .market
+            .view(
+                task.authorized_markets.clone(),
+                self.store.calibrations().await?,
+            )
+            .official(&params.official_sources);
         let as_of = &contract.as_of_date;
 
         let mut decisions = Vec::with_capacity(quant.len());

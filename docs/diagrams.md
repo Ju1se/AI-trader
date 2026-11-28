@@ -423,7 +423,7 @@ flowchart TB
 flowchart LR
   subgraph CLIENT["调用方"]
     UI["前端、脚本或笔记本<br/>前端不在本仓库"]
-    CLI["命令行 trade<br/>serve、agent、backtest、research"]
+    CLI["命令行 trade<br/>serve、agent、backtest、research、data"]
   end
   subgraph SERVER["后端,Rust,一个进程"]
     API["api<br/>/v1 接口和事件流<br/>身份暂用 X-User-Id"]
@@ -437,11 +437,14 @@ flowchart LR
   end
   DB[("SQLite 或 PostgreSQL")]
   MODEL["模型服务,可选<br/>OpenAI 兼容接口"]
-  MD["时点行情<br/>fixtures/market.json"]
+  MD["时点行情<br/>fixtures/market.json<br/>或 trade data 建出的目录"]
+  SRC["数据来源<br/>SEC EDGAR 年报、Yahoo 价格"]
   BR["模拟券商<br/>进程内"]
 
   UI <-->|"HTTP 和 SSE"| API
   CLI --> WF
+  CLI -->|"data:取数并建目录"| SRC
+  SRC -->|"按申报日期整理"| MD
   API --> WF
   SWEEP --> WF
   WF --> AGENT

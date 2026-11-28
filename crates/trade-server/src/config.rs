@@ -30,6 +30,8 @@ pub struct Strategy {
 pub struct ResearchParams {
     /// The specialists examine this many of the best securities the quant screen kept...
     pub max_candidates: usize,
+    /// ...and read only texts from these sources. An empty list lets them read everything.
+    pub official_sources: Vec<String>,
     /// ...plus these, even when vetoed, to audit the veto.
     pub audit_tickers: Vec<String>,
     pub max_positions: usize,
@@ -42,6 +44,7 @@ impl Default for ResearchParams {
     fn default() -> Self {
         Self {
             max_candidates: 8,
+            official_sources: vec![trade_adapters::SOURCE_10K.into()],
             audit_tickers: vec![],
             max_positions: 3,
             portfolio_capital: UsdCents::from_dollars(1_000_000.0),

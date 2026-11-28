@@ -1,12 +1,17 @@
 #![forbid(unsafe_code)]
 //! Command line: `trade <serve|agent|backtest|research> [--db URL] [--root DIR]
 //! [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL --model NAME]
-//! [--approve-as NAME]`.
+//! [--approve-as NAME]`, and `trade data --root DIR [--tickers A,B,C] [--years N]
+//! [--positions N]`.
 //!
 //! `serve` and `agent` use a model behind an OpenAI-compatible API when `--model-url` and
 //! `--model` are given (or `AITRADER_MODEL_URL` and `AITRADER_MODEL`; `AITRADER_MODEL_API_KEY`
 //! is sent if set). Without one, ACT follows fixed rules. `backtest` and `research` never
 //! use a model.
+//!
+//! `data` builds a folder of real market data for `--root`: annual reports from SEC EDGAR
+//! and prices from Yahoo. The SEC asks who is calling, so `SEC_CONTACT` must be set to a name
+//! and an email address; it is sent to sec.gov and kept nowhere.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -18,10 +23,12 @@ use trade_core::TaskState;
 use trade_quant::{pitfalls, quant_schedule, settle};
 use trade_server::agent::{OBSERVATION, REPLY};
 use trade_server::api::step_view;
+use trade_server::data::{DEFAULT_TICKERS, DataArgs, build_root};
 use trade_server::{AgentModel, App, Harness, Step};
 
 const USAGE: &str = "usage: trade <serve|agent|backtest|research> [--db URL] [--root DIR] \
-    [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL --model NAME] [--approve-as NAME]";
+    [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL --model NAME] [--approve-as NAME]\n       \
+    trade data --root DIR [--tickers A,B,C] [--years N] [--positions N]";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -35,6 +42,11 @@ struct Args {
     model_url: Option<String>,
     model: Option<String>,
     approve_as: Option<String>,
+    /// `--root` as given; `data` writes there and nowhere by default.
+    out: Option<PathBuf>,
+    tickers: String,
+    years: u32,
+    positions: usize,
 }
 
 fn parse_args() -> Result<Args> {
@@ -50,6 +62,10 @@ fn parse_args() -> Result<Args> {
         model_url: env("AITRADER_MODEL_URL"),
         model: env("AITRADER_MODEL"),
         approve_as: None,
+        out: None,
+        tickers: DEFAULT_TICKERS.into(),
+        years: 16,
+        positions: 10,
     };
     let mut root = None;
     while let Some(flag) = args.next() {
@@ -57,7 +73,7 @@ fn parse_args() -> Result<Args> {
             parsed.dev = true;
             continue;
         }
-        const FLAGS: [&str; 7] = [
+        const FLAGS: [&str; 10] = [
             "--db",
             "--as-of",
             "--root",
@@ -65,6 +81,9 @@ fn parse_args() -> Result<Args> {
             "--model-url",
             "--model",
             "--approve-as",
+            "--tickers",
+            "--years",
+            "--positions",
         ];
         if !FLAGS.contains(&flag.as_str()) {
             return Err(format!("unknown flag {flag:?}; {USAGE}").into());
@@ -79,18 +98,49 @@ fn parse_args() -> Result<Args> {
             "--addr" => parsed.addr = value,
             "--model-url" => parsed.model_url = Some(value),
             "--model" => parsed.model = Some(value),
+            "--tickers" => parsed.tickers = value,
+            "--years" => parsed.years = value.parse().map_err(|_| "--years needs a number")?,
+            "--positions" => {
+                parsed.positions = value.parse().map_err(|_| "--positions needs a number")?
+            }
             _ => parsed.approve_as = Some(value),
         }
     }
+    parsed.out = root.clone();
     // The repository root: where config/ and fixtures/ are.
-    parsed.root = root.unwrap_or_else(|| {
-        if Path::new("config/strategy.toml").exists() {
-            PathBuf::from(".")
-        } else {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-        }
-    });
+    parsed.root = root.unwrap_or_else(repository);
     Ok(parsed)
+}
+
+/// Where the repository's config/ and fixtures/ are.
+fn repository() -> PathBuf {
+    if Path::new("config/strategy.toml").exists() {
+        PathBuf::from(".")
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+}
+
+/// `trade data`: build a folder of real data from the SEC and Yahoo.
+async fn data(args: &Args) -> Result<()> {
+    let root = args
+        .out
+        .clone()
+        .ok_or("data needs --root: the folder to write")?;
+    let tickers = args.tickers.split(',').map(|t| t.trim().to_uppercase());
+    let summary = build_root(&DataArgs {
+        root,
+        repo: repository(),
+        tickers: tickers.filter(|t| !t.is_empty()).collect(),
+        years: args.years,
+        positions: args.positions,
+        section_chars: 6_000,
+        benchmark: "SPY".into(),
+        sec_contact: std::env::var("SEC_CONTACT").ok(),
+    })
+    .await?;
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
 }
 
 /// The database address without its password, for the log.
@@ -176,6 +226,9 @@ async fn agent(h: &Harness, args: &Args) -> Result<()> {
 
 async fn run() -> Result<()> {
     let args = parse_args()?;
+    if args.command == "data" {
+        return data(&args).await;
+    }
     let mut h = Harness::open(&args.root, &args.db).await?;
     let uses_model = matches!(args.command.as_str(), "serve" | "agent");
     if let (true, Some(url), Some(model)) = (uses_model, &args.model_url, &args.model) {

@@ -113,9 +113,13 @@ impl AsOfDate {
     }
 }
 
-/// Days since 1970-01-01 of a validated `YYYY-MM-DD` date, in the Gregorian calendar.
-fn day_number(date: &str) -> i64 {
-    let part = |range: std::ops::Range<usize>| date[range].parse::<i64>().unwrap_or(0);
+/// Days since 1970-01-01 of a `YYYY-MM-DD` date, in the Gregorian calendar.
+pub fn day_number(date: &str) -> i64 {
+    let part = |range: std::ops::Range<usize>| {
+        date.get(range)
+            .and_then(|p| p.parse::<i64>().ok())
+            .unwrap_or(0)
+    };
     let (year, month, day) = (part(0..4), part(5..7), part(8..10));
     // Count years from March, so the leap day is the last day of the year.
     let year = if month <= 2 { year - 1 } else { year };
@@ -124,6 +128,21 @@ fn day_number(date: &str) -> i64 {
     let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
+}
+
+/// The `YYYY-MM-DD` date that many days after 1970-01-01: the inverse of `day_number`.
+pub fn date_of_day(day_number: i64) -> String {
+    let shifted = day_number + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = (month_from_march + 2) % 12 + 1;
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// Fixed-point portfolio weight in basis points: `0..=10_000` (`10_000 == 100.00%`).
@@ -232,6 +251,8 @@ pub struct UntrustedFiling {
     pub record_id: String,
     pub ticker: String,
     pub source: String,
+    /// The part of the document this text is, such as `mdna`; empty when not known.
+    pub section: String,
     pub period_end: PeriodEndDate,
     pub filing_date: FilingDate,
     content: String,
@@ -259,11 +280,17 @@ impl UntrustedFiling {
             record_id,
             ticker,
             source,
+            section: String::new(),
             period_end,
             filing_date,
             content,
             injection_flagged,
         })
+    }
+
+    pub fn in_section(mut self, section: impl Into<String>) -> Self {
+        self.section = section.into();
+        self
     }
 
     pub fn to_xml_envelope(&self) -> String {

@@ -8,6 +8,8 @@ rebalance_dates = ["2024-06-30", "2025-06-30", "2026-02-10", "2026-05-01"]
 [research]
 # The specialists examine this many of the best securities the quant screen kept,
 max_candidates = 8
+# and they read only texts from these sources. News is left to whoever reads everything.
+official_sources = ["SEC_EDGAR_10K"]
 # plus these, even when vetoed, to audit the veto.
 audit_tickers = ["TRAP_CO"]
 max_positions = 3
@@ -71,6 +73,7 @@ max_hits = 2
 [specialists.moat.filings]
 positive = ["pricing power", "switching cost", "network effect", "high retention", "installed base", "scale advantage"]
 negative = ["margin compression", "commoditized", "price war", "customer churn", "lost market share"]
+skip_sections = ["risk_factors"] # their words are about what might happen
 missing_without_filings = 0.25
 confidence_floor = 0.10
 
@@ -90,6 +93,7 @@ max_hits = 2
 [specialists.management_capalloc.filings]
 positive = ["roic-linked", "disciplined buyback", "insider purchase", "debt reduction", "dividend growth"]
 negative = ["overpaid acquisition", "goodwill impairment", "aggressive dilution", "insider selling", "related-party"]
+skip_sections = ["risk_factors"] # their words are about what might happen
 missing_without_filings = 0.20
 confidence_floor = 0.10
 
@@ -105,6 +109,7 @@ clean_bonus = 0.10
 [specialists.footnote_forensics.filings]
 positive = ["unqualified audit", "conservative accounting", "cash conversion"]
 negative = ["restatement", "material weakness", "sec investigation", "bill-and-hold", "going concern"]
+skip_sections = ["risk_factors"] # their words are about what might happen
 missing_without_filings = 0.25
 confidence_floor = 0.10
 

@@ -67,6 +67,8 @@ struct Filing {
     record_id: String,
     ticker: String,
     source: String,
+    #[serde(default)]
+    section: String,
     period_end: String,
     filing_date: String,
     content: String,
@@ -124,6 +126,7 @@ impl FixtureMarket {
             market: self.clone(),
             markets,
             calibrations,
+            sources: Vec::new(),
         }
     }
 
@@ -204,6 +207,7 @@ impl FixtureMarket {
                     filing_date,
                     &f.content,
                 )
+                .map(|filing| filing.in_section(&f.section))
                 .map_err(|e| e.0)
             })
             .collect()
@@ -281,6 +285,17 @@ pub struct ScopedView {
     market: FixtureMarket,
     markets: Vec<String>,
     calibrations: BTreeMap<String, f64>,
+    /// When not empty, only texts from these sources are shown.
+    sources: Vec<String>,
+}
+
+impl ScopedView {
+    /// The same view, showing only texts whose source is one of `sources`: the official
+    /// sources a specialist may rest a claim on. An empty list shows everything.
+    pub fn official(mut self, sources: &[String]) -> Self {
+        self.sources = sources.to_vec();
+        self
+    }
 }
 
 impl ReadOnlyPitView for ScopedView {
@@ -295,7 +310,11 @@ impl ReadOnlyPitView for ScopedView {
                 "permission_denied:{ticker} is in {m}, outside {:?}",
                 self.markets
             )),
-            Some(_) => self.market.filings(ticker, as_of),
+            Some(_) => {
+                let mut filings = self.market.filings(ticker, as_of)?;
+                filings.retain(|f| self.sources.is_empty() || self.sources.contains(&f.source));
+                Ok(filings)
+            }
         }
     }
 
@@ -418,5 +437,27 @@ mod tests {
         );
         assert!(us.get_pit_filings("NOPE", &as_of).is_err());
         assert_eq!(us.get_agent_calibration("moat"), 0.75);
+    }
+
+    /// A specialist's view shows official texts only; news is for whoever reads everything.
+    #[test]
+    fn a_view_can_be_limited_to_official_sources() {
+        let data = r#"{"securities": [{"ticker": "S", "market": "US", "list_date": "2020-01-01"}],
+            "financials": [], "prices": [], "filings": [
+              {"record_id": "K", "ticker": "S", "source": "SEC_EDGAR_10K", "section": "mdna",
+               "period_end": "2023-12-31", "filing_date": "2024-02-20", "content": "Sales rose."},
+              {"record_id": "N", "ticker": "S", "source": "Wire", "period_end": "2024-03-01",
+               "filing_date": "2024-03-01", "content": "Rumours."}]}"#;
+        let market = FixtureMarket::parse(data).unwrap();
+        let as_of = AsOfDate::new("2024-06-30").unwrap();
+        let all = market.view(vec!["US".into()], BTreeMap::new());
+        assert_eq!(all.get_pit_filings("S", &as_of).unwrap().len(), 2);
+        let official = all.official(&["SEC_EDGAR_10K".to_string()]);
+        let shown = official.get_pit_filings("S", &as_of).unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(
+            (shown[0].record_id.as_str(), shown[0].section.as_str()),
+            ("K", "mdna")
+        );
     }
 }
