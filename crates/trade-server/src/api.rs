@@ -408,6 +408,13 @@ fn task_type_view(t: &TaskTypeConfig) -> Value {
         "budget_limits": t.budget_limits,
         "done_criteria": t.done_criteria,
         "waits": t.waits,
+        // The template. Whether a task may skip a step is decided when its contract is
+        // pinned; the task's own plan says so.
+        "plan": t.plan.iter().map(|s| json!({
+            "id": s.id,
+            "tool": s.tool,
+            "depends_on": s.depends_on,
+        })).collect::<Vec<_>>(),
     })
 }
 

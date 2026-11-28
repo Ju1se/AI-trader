@@ -111,6 +111,28 @@ async fn health_needs_no_identity_but_tasks_do() {
     assert_eq!(body["error"]["code"], "missing_identity");
 }
 
+/// The task type as the frontend and the scenario script read it: limits, waits, tiers and
+/// the plan template, in stable codes.
+#[tokio::test]
+async fn the_task_type_shows_its_rules_and_plan() {
+    let (_, router) = app(false).await;
+    let (status, body) = call(&router, "GET", "/v1/task-types", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let t = &body[0];
+    assert_eq!(t["autonomy_level"], "PER_ACTION_APPROVAL");
+    assert_eq!(t["allowed_tools"]["submit_paper_orders"], "R3");
+    assert_eq!(t["waits"]["limit_ttl_s"], 14_400);
+    assert!(t["budget_limits"]["max_wall_ms"].as_u64().unwrap() > 0);
+    let plan: Vec<&str> = t["plan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(plan, ["research", "draft", "orders"]);
+    assert_eq!(t["plan"][2]["depends_on"], json!(["draft"]));
+}
+
 #[tokio::test]
 async fn the_state_table_lists_all_thirteen_and_their_moves() {
     let (_, router) = app(false).await;

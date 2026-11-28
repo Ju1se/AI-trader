@@ -186,7 +186,7 @@ M7 结束时在 Colab 的 L4 上用 qwen3.8:27b 跑了一遍:固定规则和模�
 | 迁移有没有改变行为 | Python 版的基准文件 `crates/trade-server/tests/golden/python-mvp.json` | 每次 `cargo test` 自动比对 |
 | 前端联调 | `/v1/dev` 下的载入演示任务、拨快时钟、券商故障 | 不需要真的 Agent |
 
-测试分四层,共 82 个:
+测试分四层,共 83 个:
 
 | 层 | 测什么 | 怎么测 |
 |---|---|---|

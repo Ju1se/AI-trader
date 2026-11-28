@@ -37,7 +37,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | 403 | `self_approval_forbidden` | 发起人或配置管理员想批准;发起人想给自己的任务加额度 |
 | 403 | `not_requester` | 不是发起人却去回答问题 |
 | 403 | `not_allowed` | 不是发起人却去验收、取消、重开;不是接手人却去交回;不是任务等的负责人却去处理触上限 |
-| 404 | `task_not_found` `approval_not_found` `contract_not_found` | 对象不存在 |
+| 404 | `task_not_found` `approval_not_found` `contract_not_found` `draft_not_found` `task_type_not_found` | 对象不存在。后两个只在数据不完整时出现 |
 | 409 | `invalid_transition` | 当前状态不允许这个操作 |
 | 409 | `state_conflict` | 任务被别人同时改了,重新取详情后再试 |
 | 409 | `unresolved_actions` | 还有已发出但结果未定的动作,不能取消或判失败 |
@@ -46,6 +46,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | 409 | `approval_expired` | 批准已过期,按否决处理,任务同时变化(见「批准」) |
 | 422 | `invalid_request` | 请求体不合法,或字段取值不认识 |
 | 502 | `model_unreachable` `model_error` `model_bad_response` `external_error` | 模型或行情数据出错;任务保持原样,可以再推进 |
+| 500 | `internal` | 数据库等内部错误,`message` 里有原因;任务保持原样,可以重试 |
 
 闸门拒绝一个动作不是接口错误,而是 `advance` 的结果之一(`step.kind = "denied"`,见下文)。
 
@@ -75,7 +76,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 |---|---|---|
 | `GET /health` | 健康检查,带数据库类型和当前模型(没有为 `null`) | 任何人 |
 | `GET /v1/meta/states` | 状态表 | 任何人 |
-| `GET /v1/task-types` | 当前任务类型配置:工具风险分级、上限、放权级别、等待期限 | 任何人 |
+| `GET /v1/task-types` | 当前任务类型配置:工具风险分级、计划模板、上限、放权级别、等待期限 | 任何人 |
 | `POST /v1/tasks` | 创建任务并定义合约,自动去重 | 已识别的用户,即发起人 |
 | `GET /v1/tasks` | 任务列表,可按 `state`、`requester` 过滤 | 已识别的用户 |
 | `GET /v1/tasks/{id}` | 任务详情 | 已识别的用户 |
@@ -252,6 +253,43 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 ```
 
 单位成本只算已经结束的任务(完成、失败、被否决、取消、转人工):它们的全部成本(接口和工具花费,加上人工时间按小时费率折算)除以完成的任务数。重开后再完成的任务只算一次,进行中的任务不计入。没有完成的任务时为 `null`。
+
+## 时间线、动作、委员会结论、任务类型
+
+`GET /v1/tasks/{id}/events` 是任务的时间线,只追加,按 `seq` 从 1 连续编号。每条有 `task_id`、`seq`、`kind`、`from_state`、`to_state`、`version`(这条事件之后任务的版本号)、`actor`、`ref_id`、`detail`、`created_epoch_s`,以及同一时间的 `at`(ISO 8601)。`from_state` 和 `to_state` 总是有值,事件不改状态时两者相同;`created` 没有 `from_state`。
+
+| `kind` | `actor` | `ref_id` | `detail` |
+|---|---|---|---|
+| `created` | 来源,如 `api` | 无 | 来源 |
+| `update` | 谁改的 | 无 | 原因,如 `contract_pinned`、`needs_input:missing_as_of_date`、`rework:…`、`limit_reached:max_turns`、`budget_granted:…` |
+| `denied` | `gate` | 无 | 拒绝原因 |
+| `approval_requested` | `gate` | 批准编号 | 工具名 |
+| `approval_decided` | 批准人;到期时为 `sweeper` | 批准编号 | `APPROVED`、`REJECTED`、`EXPIRED` |
+| `dispatched` | `gate` | 幂等键 | 工具名 |
+| `action_finished` | `gate` | 幂等键 | `verified`、`not_sent`、`unknown` |
+| `reconciled` | 对账的一方 | 幂等键 | 对账结果,取值同上 |
+| `cost` | 成本类别,如 `model`、`broker`、`human_review` | 成本编号 | 阶段,如 `ACT` |
+| `delivered` | `verifier` | 无 | `COMPLETE` 或 `PARTIAL` |
+| `handed_off` | 谁转的 | 无 | 原因 |
+| `agent.reply` | 模型名 | 无 | 模型的原话 |
+| `agent.observation` | `harness` | 无 | 告诉模型的结果 |
+
+`GET /v1/tasks/{id}/actions` 是这个任务的动作,读也算:`idempotency_key`、`task_id`、`tool_name`、`target`、`args`(参数,JSON 对象)、`payload_hash`、`status`(`DISPATCHED`、`VERIFIED`、`UNKNOWN`、`FAILED`)、`backend_receipt_id`(外部回执)、`readback_verified`(回读是否核对通过)。
+
+`GET /v1/tasks/{id}/evaluations` 是委员会对每只股票的结论:`ticker`、`as_of_date`、`quant_base_score`(量化分)、`consensus_score`(委员会共识分)、`dispersion`(专家分歧度)、`hard_veto` 和 `veto_reasons`、`escalate_review`(分歧大,需要人复核),以及 `worker_outputs`。`worker_outputs` 里每条是一个专家的意见:`agent`、`score`(-1 到 1)、`confidence`(0 到 1)、`hard_veto`、`evidence`、`cited_record_ids`(引用的记录,验收时核对它们在调仓日之前已公开)、`missingness`、`stale_data`、`assumptions`。
+
+`GET /v1/task-types` 返回任务类型的列表,现在只有一个。每个有:
+
+| 字段 | 内容 |
+|---|---|
+| `task_type`、`version` | 名字和版本。同一版本的内容不会变 |
+| `shape_level`、`shape_rationale` | 任务形态(如 `MULTI_AGENT`)和理由 |
+| `autonomy_level` | 放权级别:`SHADOW`、`DRAFT_ONLY`、`PER_ACTION_APPROVAL`、`BOUNDED_AUTO` |
+| `allowed_tools` | 工具到风险分级 `R0` 到 `R4`。不在表里的工具一律拒绝 |
+| `plan` | 计划模板:每一步的 `id`、`tool`、`depends_on`。一个任务能不能跳过某一步,在定合约时决定,见任务详情的 `plan` |
+| `budget_limits` | 上限:`max_turns`、`max_spend` 和 `reserved_close_spend`(分)、`max_wall_ms`(毫秒,每段运行时间)、`max_retries`、`max_consecutive_denials`、`max_reworks` |
+| `done_criteria` | 验收标准 |
+| `waits` | 各种等待的期限(秒):`input_ttl_s`、`approval_ttl_s`、`settle_window_s`、`handoff_ack_ttl_s`、`limit_ttl_s`;以及 `approver_role`、`escalation_owner_id`、`backup_owner_id` |
 
 ## 实时事件
 
