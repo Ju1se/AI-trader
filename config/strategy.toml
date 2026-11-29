@@ -8,10 +8,11 @@ rebalance_dates = ["2024-06-30", "2025-06-30", "2026-02-10", "2026-05-01"]
 [research]
 # The specialists examine this many of the best securities the quant screen kept,
 max_candidates = 8
-# and they read only texts from these sources. News is left to whoever reads everything.
-official_sources = ["SEC_EDGAR_10K"]
 # plus these, even when vetoed, to audit the veto.
 audit_tickers = ["TRAP_CO"]
+# They read only the latest report from these sources. News is left to whoever reads
+# everything.
+official_sources = ["SEC_EDGAR_10K"]
 max_positions = 3
 portfolio_capital = 100_000_000 # cents, i.e. $1,000,000
 worker_cost = 3                 # cents booked per security the specialists examine

@@ -285,13 +285,14 @@ pub struct ScopedView {
     market: FixtureMarket,
     markets: Vec<String>,
     calibrations: BTreeMap<String, f64>,
-    /// When not empty, only texts from these sources are shown.
+    /// When not empty, only the latest report from these sources is shown.
     sources: Vec<String>,
 }
 
 impl ScopedView {
-    /// The same view, showing only texts whose source is one of `sources`: the official
-    /// sources a specialist may rest a claim on. An empty list shows everything.
+    /// The same view, showing only the latest report from the official `sources`: what a
+    /// specialist may rest a claim on. Older reports are left out, so a red flag in a report
+    /// filed years ago does not veto a company for good. An empty list shows everything.
     pub fn official(mut self, sources: &[String]) -> Self {
         self.sources = sources.to_vec();
         self
@@ -312,7 +313,12 @@ impl ReadOnlyPitView for ScopedView {
             )),
             Some(_) => {
                 let mut filings = self.market.filings(ticker, as_of)?;
-                filings.retain(|f| self.sources.is_empty() || self.sources.contains(&f.source));
+                if !self.sources.is_empty() {
+                    // Newest first: keep the texts of the latest official report.
+                    filings.retain(|f| self.sources.contains(&f.source));
+                    let latest = filings.first().map(|f| f.filing_date.clone());
+                    filings.retain(|f| Some(&f.filing_date) == latest.as_ref());
+                }
                 Ok(filings)
             }
         }
@@ -459,5 +465,33 @@ mod tests {
             (shown[0].record_id.as_str(), shown[0].section.as_str()),
             ("K", "mdna")
         );
+    }
+
+    /// Of the official reports, only the latest one filed by the date is shown, with all
+    /// its sections: an old red flag does not follow a company forever.
+    #[test]
+    fn a_specialist_reads_only_the_latest_official_report() {
+        let data = r#"{"securities": [{"ticker": "S", "market": "US", "list_date": "2010-01-01"}],
+            "financials": [], "prices": [], "filings": [
+              {"record_id": "A12:mdna", "ticker": "S", "source": "SEC_EDGAR_10K", "section": "mdna",
+               "period_end": "2011-12-31", "filing_date": "2012-02-20", "content": "A restatement."},
+              {"record_id": "A24:mdna", "ticker": "S", "source": "SEC_EDGAR_10K", "section": "mdna",
+               "period_end": "2023-12-31", "filing_date": "2024-02-20", "content": "Sales rose."},
+              {"record_id": "A24:controls", "ticker": "S", "source": "SEC_EDGAR_10K",
+               "section": "controls", "period_end": "2023-12-31", "filing_date": "2024-02-20",
+               "content": "Effective."},
+              {"record_id": "N", "ticker": "S", "source": "Wire", "period_end": "2024-03-01",
+               "filing_date": "2024-03-01", "content": "Rumours."}]}"#;
+        let market = FixtureMarket::parse(data).unwrap();
+        let official = market
+            .view(vec!["US".into()], BTreeMap::new())
+            .official(&["SEC_EDGAR_10K".to_string()]);
+        let ids = |date: &str| -> Vec<String> {
+            let as_of = AsOfDate::new(date).unwrap();
+            let shown = official.get_pit_filings("S", &as_of).unwrap();
+            shown.into_iter().map(|f| f.record_id).collect()
+        };
+        assert_eq!(ids("2013-06-30"), ["A12:mdna"]);
+        assert_eq!(ids("2024-06-30"), ["A24:controls", "A24:mdna"]);
     }
 }

@@ -103,7 +103,8 @@ pub async fn fetch_prices(
         day_number(since) * 86_400,
         (day_number(until) + 1) * 86_400,
     );
-    let path = folder.join(format!("{ticker}-prices.json"));
+    // Named by the range asked for: another range, or another day, is fetched afresh.
+    let path = folder.join(format!("{ticker}-prices-{since}-{until}.json"));
     // Yahoo answers a browser's name and refuses an empty one.
     let body = cached(http, &url, path, "Mozilla/5.0", Duration::from_secs(1)).await?;
     let chart = serde_json::from_slice(&body).map_err(|e| format!("bad_chart:{ticker}:{e}"))?;

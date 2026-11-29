@@ -23,7 +23,7 @@
 | `fixtures/market.json` | 演示和测试用的时点数据 |
 | `prompts/agent.md` | 给模型的说明:可用的工具和规则。改了不用重新编译 |
 | `migrations/` | 数据库结构 |
-| `notebooks/` | Colab 笔记本 `colab.ipynb`;`yfinance_market.py` 整理真实数据;`scenarios.py` 跑失败场景 |
+| `notebooks/` | Colab 笔记本 `colab.ipynb`;`scenarios.py` 跑失败场景 |
 
 ## 常用命令
 
@@ -76,12 +76,13 @@ cargo run -p trade-server --bin trade -- data --root /tmp/edgar
 cargo run -p trade-server --bin trade -- backtest --root /tmp/edgar
 ```
 
-- 默认 50 只非金融的大盘股、16 年历史,用 `--tickers A,B,C`、`--years N`、`--positions N` 改。
-- 两个来源的回答都缓存在 `/tmp/edgar/raw` 下,重跑不重复请求。
-- 调仓日期、每只股票缺了什么、每个数是怎么来的,写在 `/tmp/edgar/run.json` 里。
+- 默认 50 只非金融的大盘股、16 年历史,用 `--tickers A,B,C`、`--years N`、`--positions N` 改。10-K 原文默认取同样的年数,`--text-years N` 可以少取。
+- 两个来源的回答都缓存在 `/tmp/edgar/raw` 下,重跑不重复请求。10-K 只存纯文本;公司数据、申报列表和价格会更新,加 `--refresh` 重新取。
+- 一只股票取不到时记下来,接着取别的;SEC 拒绝访问时整个停下。
+- 调仓日期、每只股票缺了什么、每个数是怎么来的、属于哪个行业组(Fama-French 5 大行业),写在 `/tmp/edgar/run.json` 里。
 - 股票池是今天还在上市的公司,有幸存者偏差;数据里照实写明,回测的陷阱清单会列出来。
 
-`notebooks/yfinance_market.py` 是更早的做法,只用 yfinance:申报日期按财年结束后 75 天估算,市值不随价格更新。Colab 笔记本的第 6 节现在还在用它。
+在 Colab 上:笔记本第 6 节从 Colab 密钥 `SEC_CONTACT` 读联系方式,数据放在你的 Google Drive 上,换运行时后缓存还在。
 
 ## 失败场景
 

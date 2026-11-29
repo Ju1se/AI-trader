@@ -25,6 +25,9 @@ const NO_CONTACT: &str = "SEC_CONTACT is not set. The SEC asks automated clients
 
 /// The body at `url`, from the cache file `path` if it is there, else fetched after `pause`
 /// and cached. Errors name the URL and never the headers.
+///
+/// "Too many requests", a server error or a timeout is tried again after waiting 2, 4 and
+/// 8 seconds. A refusal (403) is not: it starts with `refused:`, and the caller stops.
 pub(crate) async fn cached(
     http: &reqwest::Client,
     url: &str,
@@ -35,24 +38,42 @@ pub(crate) async fn cached(
     if let Ok(bytes) = std::fs::read(&path) {
         return Ok(bytes);
     }
-    tokio::time::sleep(pause).await;
     let failed = |what: &str| format!("fetch_failed:{what}:{url}");
-    let response = http
-        .get(url)
-        .header(reqwest::header::USER_AGENT, user_agent)
-        .send()
-        .await
-        .map_err(|e| {
-            failed(if e.is_timeout() {
-                "timeout"
-            } else {
-                "unreachable"
-            })
-        })?;
-    if !response.status().is_success() {
-        return Err(failed(response.status().as_str()));
-    }
-    let bytes = response.bytes().await.map_err(|_| failed("body"))?;
+    let mut wait = pause;
+    let mut attempt = 0;
+    let bytes = loop {
+        tokio::time::sleep(wait).await;
+        attempt += 1;
+        let last = attempt == 4;
+        wait = Duration::from_secs(1 << attempt);
+        let response = match http
+            .get(url)
+            .header(reqwest::header::USER_AGENT, user_agent)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(e) if e.is_timeout() && !last => continue,
+            Err(e) => {
+                return Err(failed(if e.is_timeout() {
+                    "timeout"
+                } else {
+                    "unreachable"
+                }));
+            }
+        };
+        let status = response.status();
+        if status == reqwest::StatusCode::FORBIDDEN {
+            return Err(format!("refused:{status}:{url}"));
+        }
+        if (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()) && !last {
+            continue;
+        }
+        if !status.is_success() {
+            return Err(failed(status.as_str()));
+        }
+        break response.bytes().await.map_err(|_| failed("body"))?;
+    };
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     }
@@ -96,19 +117,13 @@ impl SecClient {
             .map_err(|e| format!("bad_json:{url}:{e}"))
     }
 
-    /// The text sections of a 10-K, each cut to `limit` characters. Only the sections are
-    /// kept in the cache: the document itself is several megabytes of markup.
-    pub async fn report_sections(
-        &self,
-        cik: u64,
-        filing: &AnnualFiling,
-        limit: usize,
-    ) -> Result<BTreeMap<String, String>, String> {
-        let kept = self
-            .cache
-            .join(format!("{}-sections-{limit}.json", filing.accession));
-        if let Ok(bytes) = std::fs::read(&kept) {
-            return serde_json::from_slice(&bytes).map_err(|e| e.to_string());
+    /// A 10-K as plain text. The text is cached, not the document: the document is several
+    /// megabytes of markup, and with the text kept the sections can be cut again under new
+    /// rules without asking the SEC for anything.
+    pub async fn report_text(&self, cik: u64, filing: &AnnualFiling) -> Result<String, String> {
+        let kept = self.cache.join(format!("{}.txt", filing.accession));
+        if let Ok(text) = std::fs::read_to_string(&kept) {
+            return Ok(text);
         }
         let (folder, name) = (
             filing.accession.replace('-', ""),
@@ -119,11 +134,23 @@ impl SecClient {
             filing.document
         );
         let document = self.get(&url, &name).await?;
-        let found = sections(&String::from_utf8_lossy(&document), limit);
-        let json = serde_json::to_vec(&found).map_err(|e| e.to_string())?;
-        std::fs::write(&kept, json).map_err(|e| e.to_string())?;
+        let text = plain_text(&String::from_utf8_lossy(&document));
+        std::fs::write(&kept, &text).map_err(|e| e.to_string())?;
         std::fs::remove_file(self.cache.join(name)).map_err(|e| e.to_string())?;
-        Ok(found)
+        Ok(text)
+    }
+
+    /// The text sections of a 10-K, each cut to `limit` characters.
+    pub async fn report_sections(
+        &self,
+        cik: u64,
+        filing: &AnnualFiling,
+        limit: usize,
+    ) -> Result<BTreeMap<String, String>, String> {
+        Ok(sections_of_text(
+            &self.report_text(cik, filing).await?,
+            limit,
+        ))
     }
 }
 
@@ -234,7 +261,14 @@ const SHARE_TAGS: &[(&str, &str)] = &[
 /// The values one filing gives for a tag, by period end: whole years, and balances on a
 /// day. Quarters inside an annual report are left out.
 fn in_filing(facts: &Value, taxonomy: &str, tag: &str, accession: &str) -> BTreeMap<String, f64> {
-    let mut out = BTreeMap::new();
+    rows_in_filing(facts, taxonomy, tag, accession)
+        .into_iter()
+        .collect()
+}
+
+/// Every (period end, value) one filing gives for a tag, whole years and balances only.
+fn rows_in_filing(facts: &Value, taxonomy: &str, tag: &str, accession: &str) -> Vec<(String, f64)> {
+    let mut out = Vec::new();
     let units = facts.pointer(&format!("/facts/{taxonomy}/{tag}/units"));
     for rows in units.and_then(Value::as_object).into_iter().flatten() {
         for row in rows.1.as_array().into_iter().flatten() {
@@ -245,11 +279,32 @@ fn in_filing(facts: &Value, taxonomy: &str, tag: &str, accession: &str) -> BTree
                 .as_str()
                 .is_none_or(|start| (350..=380).contains(&(day_number(end) - day_number(start))));
             if row["accn"] == accession && a_year {
-                out.insert(end.to_string(), value);
+                out.push((end.to_string(), value));
             }
         }
     }
     out
+}
+
+/// The shares a filing reports under `tag` on the latest date it gives: (date, shares,
+/// how many different counts were added up). Different counts on one date are share
+/// classes, such as Alphabet's A, B and C, and together they are the company.
+fn shares_in_filing(
+    facts: &Value,
+    taxonomy: &str,
+    tag: &str,
+    accession: &str,
+) -> Option<(String, f64, usize)> {
+    let rows = rows_in_filing(facts, taxonomy, tag, accession);
+    let date = rows.iter().map(|(end, _)| end).max()?.clone();
+    let mut counts: Vec<f64> = rows
+        .iter()
+        .filter(|(end, _)| *end == date)
+        .map(|(_, value)| *value)
+        .collect();
+    counts.sort_by(f64::total_cmp);
+    counts.dedup();
+    Some((date, counts.iter().sum(), counts.len()))
 }
 
 /// (this year's value, last year's) from one filing's values for a tag. A 52- or 53-week
@@ -315,13 +370,18 @@ pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
         }
     }
     for (rank, (taxonomy, tag)) in SHARE_TAGS.iter().enumerate() {
-        let values = in_filing(facts, taxonomy, tag, &filing.accession);
-        if let Some((date, shares)) = values.iter().next_back() {
-            out.shares = Some(*shares);
-            out.share_date = date.clone();
+        if let Some((date, shares, classes)) =
+            shares_in_filing(facts, taxonomy, tag, &filing.accession)
+        {
+            out.shares = Some(shares);
+            out.share_date = date;
             if rank > 0 {
                 out.notes
                     .push(format!("shares: read from {tag}, not the cover page"));
+            }
+            if classes > 1 {
+                out.notes
+                    .push(format!("shares: {classes} share classes added up"));
             }
             break;
         }
@@ -330,10 +390,12 @@ pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
 }
 
 /// The parts of a 10-K the specialists read: our name, the item number, how its title starts.
-const SECTIONS: [(&str, &str, &str); 3] = [
+/// Controls and procedures (Item 9A) is where a material weakness is disclosed.
+const SECTIONS: [(&str, &str, &str); 4] = [
     ("business", "1", r"(?i)^\s*business"),
     ("risk_factors", "1a", r"(?i)^\s*risk\s+factors"),
     ("mdna", "7", r"(?i)^\s*management"),
+    ("controls", "9a", r"(?i)^\s*controls\s+and\s+procedures"),
 ];
 
 fn pattern(source: &str) -> Regex {
@@ -386,9 +448,13 @@ fn plain_text(document: &str) -> String {
 /// A section runs from its heading to the next item heading. The table of contents repeats
 /// every heading, so of several candidates the longest is the section itself.
 pub fn sections(document: &str, limit: usize) -> BTreeMap<String, String> {
-    let text = plain_text(document);
+    sections_of_text(&plain_text(document), limit)
+}
+
+/// `sections` on a 10-K already turned into plain text.
+fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
     let headings: Vec<(usize, usize, String)> = HEADING
-        .captures_iter(&text)
+        .captures_iter(text)
         .filter_map(|found| {
             let (whole, item) = (found.get(0)?, found.get(1)?);
             let before = &text[..whole.start()];
@@ -536,6 +602,32 @@ pub(crate) mod tests {
         );
     }
 
+    /// Several share counts on the cover's date are share classes: together they are the
+    /// company. The same count given twice is one count.
+    #[test]
+    fn share_classes_are_added_up() {
+        let mut facts = facts();
+        let cover = facts
+            .pointer_mut("/facts/dei/EntityCommonStockSharesOutstanding/units/shares")
+            .and_then(Value::as_array_mut)
+            .unwrap();
+        cover.push(fact("2024-02-09", 500.0, "A23", None)); // a second class
+        cover.push(fact("2024-02-09", 500.0, "A23", None)); // the same count again
+        let filings = annual_filings(&[submissions()]);
+        let (first, second) = (
+            statement(&facts, &filings[0]),
+            statement(&facts, &filings[1]),
+        );
+        assert_eq!(first.shares, Some(1000.0));
+        assert!(first.notes.iter().all(|n| !n.contains("share classes")));
+        assert_eq!(second.shares, Some(3500.0));
+        assert!(
+            second
+                .notes
+                .contains(&"shares: 2 share classes added up".to_string())
+        );
+    }
+
     #[test]
     fn an_amended_report_does_not_replace_the_first() {
         let older = json!({
@@ -564,6 +656,7 @@ pub(crate) mod tests {
             "Item 7. Management&#8217;s Discussion and Analysis 30",
             "Item 7A. Market Risk 48",
             "Item 8. Financial Statements 50",
+            "Item 9A. Controls and Procedures 90",
         ]
         .iter()
         .map(|line| format!("<p>{line}</p>"))
@@ -573,7 +666,8 @@ pub(crate) mod tests {
              <h2>Item 1A. Risk Factors</h2><p>{}</p>\
              <h2>Item 1B. Unresolved Staff Comments</h2><p>None.</p>\
              <h2>Item 7. Management&#8217;s Discussion and Analysis</h2><p>{}{}{}</p>\
-             <h2>Item 7A. Market Risk</h2><p>Little.</p><script>var x = 'Item 1. Business';</script>",
+             <h2>Item 7A. Market Risk</h2><p>Little.</p><script>var x = 'Item 1. Business';</script>\
+             <h2>Item 9A. Controls and Procedures</h2><p>{}</p><h2>Item 9B. Other Information</h2>",
             "We make widgets and sell them. ".repeat(40),
             // A mention inside a sentence is not where the next section starts.
             "Competition is described in Item 1A. Risk Factors below. ",
@@ -582,13 +676,15 @@ pub(crate) mod tests {
             "Sales rose. ".repeat(80),
             "For risks see Part I, Item 1A. Risk Factors. ",
             "Margins held. ".repeat(50),
+            "No material weakness was identified. ".repeat(20),
         );
         let document = format!("<html><body>{contents}{body}</body></html>");
         let found = sections(&document, 3000);
         assert_eq!(
             found.keys().collect::<Vec<_>>(),
-            ["business", "mdna", "risk_factors"]
+            ["business", "controls", "mdna", "risk_factors"]
         );
+        assert!(found["controls"].starts_with("Controls and Procedures No material weakness"));
         assert!(found["business"].starts_with("Business We make widgets"));
         assert!(found["business"].contains("We also repair them."));
         assert!(!found["business"].contains("Demand may fall"));

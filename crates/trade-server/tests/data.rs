@@ -127,6 +127,10 @@ fn scratch(name: &str) -> PathBuf {
 async fn a_data_folder_is_built_from_cached_answers_and_runs_like_any_other() {
     let root = scratch("built");
     let (raw, sec) = (root.join("raw"), root.join("raw/sec"));
+    // The data ends on a fixed day, six years long, so the cache names are known.
+    let until = "2024-12-31";
+    let since = date_of_day(day_number(until) - (6.0_f64 * 365.25) as i64);
+    let prices = |ticker: &str| format!("{ticker}-prices-{since}-{until}.json");
     let mut listed = serde_json::Map::new();
     let companies = [
         ("AAA", 1.0, 0.14, 40.0, 0.10),
@@ -141,31 +145,29 @@ async fn a_data_folder_is_built_from_cached_answers_and_runs_like_any_other() {
         let (facts, submissions, accessions) = company(ticker, size, margin);
         put(&sec, &format!("{ticker}-facts.json"), &facts);
         put(&sec, &format!("{ticker}-submissions.json"), &submissions);
-        put(
-            &raw,
-            &format!("{ticker}-prices.json"),
-            &chart(price, yearly),
-        );
+        put(&raw, &prices(ticker), &chart(price, yearly));
         // The text of the latest report only; the others would have to be fetched.
-        let text = json!({"mdna": "Sales rose on pricing power. ".repeat(30)});
-        put(
-            &sec,
-            &format!("{}-sections-6000.json", accessions[2]),
-            &text,
+        let text = format!(
+            "Item 7. Management's Discussion and Analysis {} Item 8. Financial Statements",
+            "Sales rose on pricing power. ".repeat(30)
         );
+        std::fs::write(sec.join(format!("{}.txt", accessions[2])), text).unwrap();
     }
     put(&sec, "company_tickers.json", &Value::Object(listed));
-    put(&raw, "SPY-prices.json", &chart(300.0, 0.08));
+    put(&raw, &prices("SPY"), &chart(300.0, 0.08));
 
     let summary = build_root(&DataArgs {
         root: root.clone(),
         repo: common::root(),
         tickers: ["AAA", "BBB", "CCC", "NOPE"].map(String::from).to_vec(),
-        years: 60, // far enough back that the reports above never age out of the test
+        years: 6,
+        text_years: 6,
         positions: 2,
         section_chars: 6_000,
         benchmark: "SPY".into(),
         sec_contact: None, // everything is in the cache, so nobody is asked
+        refresh: false,
+        until: Some(until.into()),
     })
     .await
     .unwrap();

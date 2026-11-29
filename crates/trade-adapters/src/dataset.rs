@@ -34,7 +34,11 @@ pub struct Report {
 pub struct Company {
     pub ticker: String,
     pub name: String,
+    /// The sector the factors are compared within; see [`sector`].
     pub industry: String,
+    /// The SEC's four-digit industry code and its description, kept for the record.
+    pub sic: u32,
+    pub sic_description: String,
     pub prices: PriceHistory,
     /// Oldest first.
     pub reports: Vec<Report>,
@@ -91,14 +95,14 @@ impl Sources {
         fetch_prices(&self.sec.http, &self.raw, ticker, since, until).await
     }
 
-    /// A company's prices and its 10-Ks from `since` to `until`. `section_chars` is the
-    /// length each text section is cut to.
+    /// A company's prices and its 10-Ks from `since` to `until`, with the text of the 10-Ks
+    /// for periods from `text_since`. `section_chars` is the length each text section is
+    /// cut to.
     pub async fn company(
         &self,
         ticker: &str,
         cik: u64,
-        since: &str,
-        until: &str,
+        (since, text_since, until): (&str, &str, &str),
         section_chars: usize,
     ) -> Result<Company, String> {
         let (sec, api) = (&self.sec, "https://data.sec.gov");
@@ -129,13 +133,16 @@ impl Sources {
                 pages.push(sec.json(&format!("{api}/submissions/{name}"), name).await?);
             }
         }
+        let sic = newest["sic"]
+            .as_str()
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
         let mut company = Company {
             ticker: ticker.into(),
             name: newest["name"].as_str().unwrap_or(ticker).into(),
-            industry: newest["sicDescription"]
-                .as_str()
-                .unwrap_or("Unknown")
-                .into(),
+            industry: sector(sic).into(),
+            sic,
+            sic_description: newest["sicDescription"].as_str().unwrap_or("").into(),
             prices,
             reports: Vec::new(),
             notes: Vec::new(),
@@ -144,8 +151,15 @@ impl Sources {
             if filing.period.as_str() < since {
                 continue;
             }
-            let texts = match sec.report_sections(cik, &filing, section_chars).await {
+            let texts = if filing.period.as_str() < text_since {
+                Ok(BTreeMap::new())
+            } else {
+                sec.report_sections(cik, &filing, section_chars).await
+            };
+            let texts = match texts {
                 Ok(texts) => texts,
+                // The SEC refusing us is not one report's problem: stop.
+                Err(why) if why.starts_with("refused:") => return Err(why),
                 Err(why) => {
                     let year = &filing.period[..4];
                     company
@@ -162,6 +176,38 @@ impl Sources {
         }
         Ok(company)
     }
+}
+
+/// Fama and French's five industries, by four-digit SIC code; a code in no range is
+/// "Other". Transcribed from the industry definitions of Kenneth French's data library
+/// (Siccodes5). The factors are standardized within these groups: with about 50 companies
+/// each holds about ten, while the SEC's own descriptions would split them into dozens of
+/// groups of one or two.
+#[rustfmt::skip]
+const FAMA_FRENCH_5: [(&str, &[(u32, u32)]); 4] = [
+    ("Consumer", &[(100, 999), (2000, 2399), (2700, 2749), (2770, 2799), (3100, 3199),
+                   (3940, 3989), (2500, 2519), (2590, 2599), (3630, 3659), (3710, 3711),
+                   (3714, 3714), (3716, 3716), (3750, 3751), (3792, 3792), (3900, 3939),
+                   (3990, 3999), (5000, 5999), (7200, 7299), (7600, 7699)]),
+    ("Manufacturing", &[(2520, 2589), (2600, 2699), (2750, 2769), (2800, 2829), (2840, 2899),
+                        (3000, 3099), (3200, 3569), (3580, 3621), (3623, 3629), (3700, 3709),
+                        (3712, 3713), (3715, 3715), (3717, 3749), (3752, 3791), (3793, 3799),
+                        (3860, 3899), (1200, 1399), (2900, 2999), (4900, 4949)]),
+    ("HighTech", &[(3570, 3579), (3622, 3622), (3660, 3692), (3694, 3699), (3810, 3839),
+                   (7370, 7379), (7391, 7391), (8730, 8734), (4800, 4899)]),
+    ("Health", &[(2830, 2839), (3693, 3693), (3840, 3859), (8000, 8099)]),
+];
+
+/// The Fama-French five-industry group of a SIC code.
+pub fn sector(sic: u32) -> &'static str {
+    FAMA_FRENCH_5
+        .iter()
+        .find(|(_, ranges)| {
+            ranges
+                .iter()
+                .any(|(low, high)| (*low..=*high).contains(&sic))
+        })
+        .map_or("Other", |(name, _)| *name)
 }
 
 fn mean(values: &[f64]) -> f64 {
@@ -289,6 +335,12 @@ fn record(
     let prev_shares = previous
         .and_then(|p| Some(p.shares? * prices.split_factor(&p.share_date)))
         .unwrap_or(shares);
+    // A count that jumps with no split to explain it is more likely misread than real.
+    if !(0.67..=1.5).contains(&(shares / prev_shares)) {
+        notes.insert(format!(
+            "FY{fiscal_year}: shares went from {prev_shares:.0} to {shares:.0} with no split"
+        ));
+    }
     let market_cap = prices.close_on(&filing.filed) * shares;
     let invested = equity + total_debt - cash;
     let roic = ebit * (1.0 - TAX_RATE)
@@ -418,8 +470,9 @@ pub fn build(
     let (mut securities, mut financials, mut prices, mut filings) =
         (vec![], vec![], vec![], vec![]);
     let mut notes_of: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-    // For each quarter end, the companies with a year of prices and a report on file.
-    let mut ready: BTreeMap<String, usize> = BTreeMap::new();
+    // For each quarter end, the companies with a year of prices and a report on file, by
+    // industry group.
+    let mut ready: BTreeMap<String, BTreeMap<&str, usize>> = BTreeMap::new();
     let mut latest = String::new();
 
     for company in companies {
@@ -473,7 +526,8 @@ pub fn build(
                 row["market_cap"] = json!(market_cap);
                 row["enterprise_value"] = json!(market_cap + on_file.debt - on_file.cash);
                 if i >= YEAR && ["03", "06", "09", "12"].contains(&&day.date[5..7]) {
-                    *ready.entry(day.date.clone()).or_default() += 1;
+                    let groups = ready.entry(day.date.clone()).or_default();
+                    *groups.entry(company.industry.as_str()).or_default() += 1;
                 }
             }
             prices.push(row);
@@ -492,12 +546,29 @@ pub fn build(
         financials.extend(records.into_iter().map(|r| r.row));
     }
 
+    // A rebalance date needs most of the universe on file, so the universe it ranks is
+    // about the same from the first date to the last.
+    let needed = ((securities.len() as f64) * 0.8).ceil().max(3.0) as usize;
     let mut dates: Vec<String> = ready
-        .into_iter()
-        .filter(|(_, companies)| *companies >= 3)
-        .map(|(date, _)| date)
+        .iter()
+        .filter(|(_, groups)| groups.values().sum::<usize>() >= needed)
+        .map(|(date, _)| date.clone())
         .collect();
     dates.drain(..dates.len().saturating_sub(quarters));
+    // How many companies each industry group holds on each date: a group of one or two
+    // is ranked together with the other small groups, not on its own.
+    let group_sizes: BTreeMap<String, BTreeMap<&str, usize>> = dates
+        .iter()
+        .filter_map(|d| Some((d.clone(), ready.get(d)?.clone())))
+        .collect();
+    let industries: BTreeMap<&str, Value> = companies
+        .iter()
+        .map(|c| {
+            let about =
+                json!({"sic": c.sic, "description": c.sic_description, "group": c.industry});
+            (c.ticker.as_str(), about)
+        })
+        .collect();
     if dates.last().is_some_and(|last| *last < latest) {
         dates.push(latest.clone());
     }
@@ -506,6 +577,8 @@ pub fn build(
         "latest_as_of": latest,
         "rebalance_dates": dates,
         "tickers": tickers,
+        "industries": industries,
+        "group_sizes": group_sizes,
         "notes": notes_of,
         "assumptions": {
             "statements": "each 10-K as first filed; the year before is the one printed in the same filing",
@@ -580,6 +653,8 @@ mod tests {
             ticker: "ACME".into(),
             name: "Acme Inc".into(),
             industry: "Widgets".into(),
+            sic: 0,
+            sic_description: String::new(),
             prices,
             reports,
             notes: vec![],
@@ -677,6 +752,48 @@ mod tests {
         assert!(built.market["securities"].as_array().unwrap().is_empty());
         let notes = built.run["notes"]["ACME"].to_string();
         assert!(notes.contains("FY2022: left out") && notes.contains("left out: under a year"));
+    }
+
+    /// Six times the shares a year later, with no split: noted, since a misread count would
+    /// make the company look six times as valuable.
+    #[test]
+    fn a_share_jump_without_a_split_is_noted() {
+        let mut company = acme(flat_prices(10.0, &[]));
+        company.reports[1].stated.shares = Some(6000.0);
+        let built = build(&[company], &PriceHistory::default(), &json!({}), 4);
+        let notes = built.run["notes"]["ACME"].to_string();
+        assert!(
+            notes.contains("FY2023: shares went from 1000 to 6000 with no split"),
+            "{notes}"
+        );
+        // With the three-for-one split of 2023 the same counts are no jump at all.
+        let split = acme(flat_prices(10.0, &[("2023-06-01", 3.0)]));
+        let built = build(&[split], &PriceHistory::default(), &json!({}), 4);
+        assert!(!built.run["notes"]["ACME"].to_string().contains("no split"));
+    }
+
+    /// Fama-French groups for a few SIC codes, at the edges of their ranges too.
+    #[test]
+    fn sic_codes_fall_into_five_industries() {
+        let groups = [
+            (3571, "HighTech"),      // computers
+            (7372, "HighTech"),      // software
+            (4813, "HighTech"),      // telephone
+            (3622, "HighTech"),      // industrial controls, between two manufacturing ranges
+            (2834, "Health"),        // drugs
+            (3841, "Health"),        // medical instruments
+            (2911, "Manufacturing"), // refining
+            (4911, "Manufacturing"), // electric utilities
+            (3531, "Manufacturing"), // construction machinery
+            (2080, "Consumer"),      // beverages
+            (5331, "Consumer"),      // variety stores
+            (4011, "Other"),         // railroads
+            (6022, "Other"),         // banks
+            (0, "Other"),            // no code
+        ];
+        for (sic, group) in groups {
+            assert_eq!(sector(sic), group, "SIC {sic}");
+        }
     }
 
     #[test]

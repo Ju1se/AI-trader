@@ -2,7 +2,7 @@
 //! Command line: `trade <serve|agent|backtest|research> [--db URL] [--root DIR]
 //! [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL --model NAME]
 //! [--approve-as NAME]`, and `trade data --root DIR [--tickers A,B,C] [--years N]
-//! [--positions N]`.
+//! [--text-years N] [--positions N] [--refresh]`.
 //!
 //! `serve` and `agent` use a model behind an OpenAI-compatible API when `--model-url` and
 //! `--model` are given (or `AITRADER_MODEL_URL` and `AITRADER_MODEL`; `AITRADER_MODEL_API_KEY`
@@ -28,7 +28,7 @@ use trade_server::{AgentModel, App, Harness, Step};
 
 const USAGE: &str = "usage: trade <serve|agent|backtest|research> [--db URL] [--root DIR] \
     [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL --model NAME] [--approve-as NAME]\n       \
-    trade data --root DIR [--tickers A,B,C] [--years N] [--positions N]";
+    trade data --root DIR [--tickers A,B,C] [--years N] [--text-years N] [--positions N] [--refresh]";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -46,7 +46,10 @@ struct Args {
     out: Option<PathBuf>,
     tickers: String,
     years: u32,
+    /// Years of 10-K text; `years` when not given.
+    text_years: Option<u32>,
     positions: usize,
+    refresh: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -65,7 +68,9 @@ fn parse_args() -> Result<Args> {
         out: None,
         tickers: DEFAULT_TICKERS.into(),
         years: 16,
+        text_years: None,
         positions: 10,
+        refresh: false,
     };
     let mut root = None;
     while let Some(flag) = args.next() {
@@ -73,7 +78,11 @@ fn parse_args() -> Result<Args> {
             parsed.dev = true;
             continue;
         }
-        const FLAGS: [&str; 10] = [
+        if flag == "--refresh" {
+            parsed.refresh = true;
+            continue;
+        }
+        const FLAGS: [&str; 11] = [
             "--db",
             "--as-of",
             "--root",
@@ -83,6 +92,7 @@ fn parse_args() -> Result<Args> {
             "--approve-as",
             "--tickers",
             "--years",
+            "--text-years",
             "--positions",
         ];
         if !FLAGS.contains(&flag.as_str()) {
@@ -100,6 +110,9 @@ fn parse_args() -> Result<Args> {
             "--model" => parsed.model = Some(value),
             "--tickers" => parsed.tickers = value,
             "--years" => parsed.years = value.parse().map_err(|_| "--years needs a number")?,
+            "--text-years" => {
+                parsed.text_years = Some(value.parse().map_err(|_| "--text-years needs a number")?)
+            }
             "--positions" => {
                 parsed.positions = value.parse().map_err(|_| "--positions needs a number")?
             }
@@ -133,10 +146,13 @@ async fn data(args: &Args) -> Result<()> {
         repo: repository(),
         tickers: tickers.filter(|t| !t.is_empty()).collect(),
         years: args.years,
+        text_years: args.text_years.unwrap_or(args.years),
         positions: args.positions,
         section_chars: 6_000,
         benchmark: "SPY".into(),
         sec_contact: std::env::var("SEC_CONTACT").ok(),
+        refresh: args.refresh,
+        until: None,
     })
     .await?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
