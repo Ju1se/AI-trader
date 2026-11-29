@@ -140,7 +140,8 @@ fn rankdata(xs: &[f64]) -> Vec<f64> {
     ranks
 }
 
-fn spearman_ic(scores: &[f64], returns: &[f64]) -> Option<f64> {
+/// The rank correlation of scores with what was earned; `None` under three securities.
+pub fn spearman_ic(scores: &[f64], returns: &[f64]) -> Option<f64> {
     if scores.len() < 3 {
         return None;
     }
@@ -437,6 +438,145 @@ fn summarize(periods: &[Period], config: &BacktestConfig) -> Summary {
     }
 }
 
+/// Two strategies settled on the same dates, compared period by period: is `b` better than
+/// `a`, and could this sample tell? Fundamentals change about once a year while prices move
+/// every quarter, so whether neighbouring periods move together is measured, not assumed:
+/// the headline interval comes from calendar-year sums, and the plain and Newey-West errors
+/// and the autocorrelations are shown beside it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Comparison {
+    pub periods: usize,
+    /// Net return of `b` minus `a`, per period.
+    pub mean_difference: f64,
+    pub plain_std_error: Option<f64>,
+    /// With four lags: a year of quarters.
+    pub newey_west_std_error: Option<f64>,
+    /// At lags 1 to 4.
+    pub autocorrelation: Vec<Option<f64>>,
+    /// The differences summed by the calendar year a period starts in.
+    pub yearly: BTreeMap<String, f64>,
+    pub mean_yearly_difference: f64,
+    pub yearly_std_error: Option<f64>,
+    pub yearly_interval_95: Option<[f64; 2]>,
+    /// The smallest yearly difference this sample would reliably show: 2.8 standard errors,
+    /// for a 5% test with 80% power.
+    pub min_detectable_yearly: Option<f64>,
+    pub periods_holdings_differ: usize,
+    pub stretches_holdings_differ: usize,
+    pub verdict: String,
+}
+
+/// Autocovariance at `lag` of values around their mean, divided by the count.
+fn autocovariance(xs: &[f64], mean: f64, lag: usize) -> f64 {
+    let n = xs.len() as f64;
+    xs.iter()
+        .skip(lag)
+        .zip(xs)
+        .map(|(now, before)| (now - mean) * (before - mean))
+        .sum::<f64>()
+        / n
+}
+
+/// The standard error of the mean with Newey and West's correction for `lags` lags.
+pub fn newey_west_std_error(xs: &[f64], lags: usize) -> Option<f64> {
+    if xs.len() <= lags + 1 {
+        return None;
+    }
+    let mean = xs.iter().sum::<f64>() / (xs.len() as f64);
+    let mut variance = autocovariance(xs, mean, 0);
+    for lag in 1..=lags {
+        let weight = 1.0 - (lag as f64) / ((lags + 1) as f64);
+        variance += 2.0 * weight * autocovariance(xs, mean, lag);
+    }
+    (variance > 0.0).then(|| (variance / (xs.len() as f64)).sqrt())
+}
+
+/// The correlation of the values with themselves `lag` places earlier.
+pub fn autocorrelation(xs: &[f64], lag: usize) -> Option<f64> {
+    if xs.len() <= lag + 2 {
+        return None;
+    }
+    let mean = xs.iter().sum::<f64>() / (xs.len() as f64);
+    let spread = autocovariance(xs, mean, 0);
+    (spread > 0.0).then(|| round4(autocovariance(xs, mean, lag) / spread))
+}
+
+/// `b` against `a`. Both must cover the same periods.
+pub fn compare(a: &BacktestResult, b: &BacktestResult) -> Result<Comparison, String> {
+    if a.periods.len() != b.periods.len()
+        || a.periods
+            .iter()
+            .zip(&b.periods)
+            .any(|(x, y)| x.start != y.start)
+    {
+        return Err("compare_needs_the_same_periods".into());
+    }
+    let differences: Vec<f64> = a
+        .periods
+        .iter()
+        .zip(&b.periods)
+        .map(|(x, y)| y.net_return - x.net_return)
+        .collect();
+    let (mean, plain) = mean_and_error(&differences);
+    let mut yearly: BTreeMap<String, f64> = BTreeMap::new();
+    for (period, difference) in a.periods.iter().zip(&differences) {
+        *yearly
+            .entry(period.start.as_str()[..4].to_string())
+            .or_default() += difference;
+    }
+    let sums: Vec<f64> = yearly.values().copied().collect();
+    let (yearly_mean, yearly_error) = mean_and_error(&sums);
+    let interval = yearly_error.map(|se| {
+        let half = t_95(sums.len() - 1) * se;
+        [round6(yearly_mean - half), round6(yearly_mean + half)]
+    });
+    let differ: Vec<bool> = a
+        .periods
+        .iter()
+        .zip(&b.periods)
+        .map(|(x, y)| !x.weights.keys().eq(y.weights.keys()))
+        .collect();
+    let periods_differ = differ.iter().filter(|d| **d).count();
+    let stretches = differ
+        .iter()
+        .enumerate()
+        .filter(|(k, d)| **d && (*k == 0 || !differ[k - 1]))
+        .count();
+    // With no variation at all there is no error to scale, and nothing to detect.
+    let detectable = yearly_error
+        .filter(|se| *se > 0.0)
+        .map(|se| round6(2.8 * se));
+    let verdict = match interval {
+        _ if periods_differ < 8 => format!(
+            "no verdict: the two hold different securities in only {periods_differ} periods"
+        ),
+        None => "no verdict: too few years".into(),
+        Some([low, _]) if low > 0.0 => "b is ahead by more than chance would explain".into(),
+        Some([_, high]) if high < 0.0 => "b is behind by more than chance would explain".into(),
+        Some(_) => format!(
+            "no difference detected; a yearly difference under {:.2}% could not be seen",
+            detectable.unwrap_or(0.0) * 100.0
+        ),
+    };
+    Ok(Comparison {
+        periods: differences.len(),
+        mean_difference: round6(mean),
+        plain_std_error: plain.map(round6),
+        newey_west_std_error: newey_west_std_error(&differences, 4).map(round6),
+        autocorrelation: (1..=4)
+            .map(|lag| autocorrelation(&differences, lag))
+            .collect(),
+        yearly: yearly.into_iter().map(|(y, d)| (y, round6(d))).collect(),
+        mean_yearly_difference: round6(yearly_mean),
+        yearly_std_error: yearly_error.map(round6),
+        yearly_interval_95: interval,
+        min_detectable_yearly: detectable,
+        periods_holdings_differ: periods_differ,
+        stretches_holdings_differ: stretches,
+        verdict,
+    })
+}
+
 /// The five pitfalls of the backtesting exercise, for one run. `assumptions` is what the
 /// data states about itself, each entry prefixed with the pitfall it bears on, such as
 /// `survivorship:universe_is_stocks_listed_today`.
@@ -696,6 +836,67 @@ mod tests {
         );
         assert_eq!(list[1].data, ["universe_is_stocks_listed_today"]);
         assert_eq!(list[0].data, ["not_stated"]);
+    }
+
+    /// Newey-West against a hand-worked case: with no lags it is the error of the mean with
+    /// n in the denominator; positive autocorrelation makes it larger.
+    #[test]
+    fn newey_west_and_autocorrelation_by_hand() {
+        let xs = [1.0, 2.0, 3.0, 4.0];
+        // Mean 2.5; squared deviations 2.25, 0.25, 0.25, 2.25 sum to 5, over n is 1.25.
+        let no_lags = newey_west_std_error(&xs, 0).unwrap();
+        assert!((no_lags - (1.25_f64 / 4.0).sqrt()).abs() < 1e-12);
+        // Lag-1 products: 0.75 - 0.25 + 0.75 = 1.25, over n is 0.3125; weight 1/2.
+        let one_lag = newey_west_std_error(&xs, 1).unwrap();
+        assert!((one_lag - ((1.25 + 2.0 * 0.5 * 0.3125) / 4.0_f64).sqrt()).abs() < 1e-12);
+        assert!(one_lag > no_lags);
+        let trend = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        assert!(autocorrelation(&trend, 1).unwrap() > 0.4);
+        let zigzag = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
+        assert!(autocorrelation(&zigzag, 1).unwrap() < -0.8);
+        assert_eq!(newey_west_std_error(&xs, 3), None);
+    }
+
+    /// Two strategies on the same dates: yearly sums, where they differ, and a verdict that
+    /// refuses to speak when they hold the same securities.
+    #[test]
+    fn two_strategies_are_compared_period_by_period() {
+        let market = Returns(vec![
+            ("2024-01-01", "A", 0.02),
+            ("2024-01-01", "B", 0.05),
+            ("2024-04-01", "A", 0.01),
+            ("2024-04-01", "B", -0.01),
+            ("2025-01-01", "A", 0.03),
+            ("2025-01-01", "B", 0.04),
+        ]);
+        let dates = ["2024-01-01", "2024-04-01", "2025-01-01", "2025-04-01"];
+        let all = |ticker: &str| -> Vec<Rebalance> {
+            dates.iter().map(|d| hold(d, &[(ticker, 1.0)])).collect()
+        };
+        let config = config(0, 2);
+        let (a, b) = (
+            settle(&market, &all("A"), &config).unwrap(),
+            settle(&market, &all("B"), &config).unwrap(),
+        );
+        let c = compare(&a, &b).unwrap();
+        assert_eq!(c.periods, 3);
+        assert_eq!(c.yearly.keys().collect::<Vec<_>>(), ["2024", "2025"]);
+        // 2024: (0.05 - 0.02) + (-0.01 - 0.01) = 0.01; 2025: 0.04 - 0.03 = 0.01.
+        assert!((c.yearly["2024"] - 0.01).abs() < 1e-9 && (c.yearly["2025"] - 0.01).abs() < 1e-9);
+        assert_eq!(
+            (c.periods_holdings_differ, c.stretches_holdings_differ),
+            (3, 1)
+        );
+        assert!(c.verdict.starts_with("no verdict"), "{}", c.verdict);
+        // The same strategy twice differs nowhere.
+        let same = compare(&a, &a).unwrap();
+        assert_eq!(
+            (same.periods_holdings_differ, same.mean_difference),
+            (0, 0.0)
+        );
+        // Different dates cannot be compared.
+        let short = settle(&market, &all("A")[..3], &config).unwrap();
+        assert!(compare(&a, &short).is_err());
     }
 
     #[test]

@@ -36,6 +36,8 @@ cargo run -p trade-server --bin trade -- agent --approve-as approver_bob
 
 # 回测:每个调仓日持有到下一个,和「全部股票等权」的基准比;输出汇总、五个陷阱的清单和逐期明细
 cargo run -p trade-server --bin trade -- backtest
+# 研究有没有用:只有量化筛选和量化加专家、委员会,在同样的日期上比较,并说明这个样本能看出多大的差别
+cargo run -p trade-server --bin trade -- evaluate
 # 单日研究和委员会建议的权重。都输出 JSON
 cargo run -p trade-server --bin trade -- research --as-of 2026-02-10
 
@@ -81,6 +83,7 @@ cargo run -p trade-server --bin trade -- backtest --root /tmp/edgar
 - 一只股票取不到时记下来,接着取别的;SEC 拒绝访问时整个停下。
 - 调仓日期、每只股票缺了什么、每个数是怎么来的、属于哪个行业组(Fama-French 5 大行业),写在 `/tmp/edgar/run.json` 里。
 - 股票池是今天还在上市的公司,有幸存者偏差;数据里照实写明,回测的陷阱清单会列出来。
+- 在数据目录上跑的每次 `backtest` 和 `evaluate` 都记进 `experiments.jsonl`,带数据和策略的哈希,输出里写明这是同一份数据上的第几次试验。
 
 在 Colab 上:笔记本第 6 节从 Colab 密钥 `SEC_CONTACT` 读联系方式,数据放在你的 Google Drive 上,换运行时后缓存还在。
 

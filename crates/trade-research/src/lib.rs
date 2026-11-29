@@ -8,11 +8,61 @@
 pub mod committee;
 pub use committee::{InvestmentCommittee, TargetPortfolio};
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 use trade_core::{
-    AgentEvidenceOutput, AsOfDate, PitSecuritySnapshot, ReadOnlyPitView, SchemaError,
-    UntrustedFiling, day_number, round4,
+    AgentEvidenceOutput, AsOfDate, CommitteeDecision, PitSecuritySnapshot, ReadOnlyPitView,
+    SchemaError, UntrustedFiling, day_number, round4,
 };
+
+/// Who the specialists examine: the best `max_candidates` securities the quant screen kept
+/// (`quant` ranks them best first), plus `audit` even when vetoed.
+pub fn candidates<'a>(
+    quant: &'a [QuantSecurityResult],
+    max_candidates: usize,
+    audit: &[String],
+) -> BTreeSet<&'a str> {
+    let mut examine: BTreeSet<&str> = quant
+        .iter()
+        .filter(|q| !q.hard_veto)
+        .take(max_candidates)
+        .map(|q| q.ticker.as_str())
+        .collect();
+    examine.extend(
+        quant
+            .iter()
+            .map(|q| q.ticker.as_str())
+            .filter(|t| audit.iter().any(|a| a == t)),
+    );
+    examine
+}
+
+/// The committee's decision on every security of one date. Those in `examine` are judged
+/// by the specialists through `view`; the others keep the quant score alone, and so may not
+/// be held. The task and the evaluation both call this, so what is evaluated is what runs.
+pub fn review(
+    (quant, snapshots): (&[QuantSecurityResult], &[PitSecuritySnapshot]),
+    examine: &BTreeSet<&str>,
+    view: &dyn ReadOnlyPitView,
+    as_of: &AsOfDate,
+    (specialists, committee): (&Specialists, &InvestmentCommittee),
+) -> Result<Vec<CommitteeDecision>, SchemaError> {
+    let snapshot_of: BTreeMap<&str, &PitSecuritySnapshot> =
+        snapshots.iter().map(|s| (s.ticker.as_str(), s)).collect();
+    quant
+        .iter()
+        .map(|q| {
+            let outputs = match snapshot_of.get(q.ticker.as_str()) {
+                Some(snap) if examine.contains(q.ticker.as_str()) => {
+                    specialists.evaluate((view, snap, q, as_of))?
+                }
+                _ => Vec::new(),
+            };
+            Ok(committee.evaluate_security(q, outputs, view))
+        })
+        .collect()
+}
 use trade_quant::QuantSecurityResult;
 
 fn clamp_unit(v: f64) -> f64 {

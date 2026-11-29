@@ -7,9 +7,10 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use trade_core::{TaskState, date_of_day, day_number};
+use trade_core::{PitMarketSource, TaskState, date_of_day, day_number};
 use trade_quant::{quant_schedule, settle};
 use trade_server::data::{DataArgs, build_root};
+use trade_server::evaluate::{evaluate, record};
 use trade_server::{Harness, Step};
 
 /// Weekdays from 2019 to 2024, as Unix seconds at the market's open.
@@ -204,7 +205,7 @@ async fn a_data_folder_is_built_from_cached_answers_and_runs_like_any_other() {
     // ...the day's market value is the day's price times the shares on file...
     let last_day = date_of_day(day_number("2024-12-31"));
     let snapshot = {
-        use trade_core::{AsOfDate, PitMarketSource};
+        use trade_core::AsOfDate;
         let as_of = AsOfDate::new(last_day).unwrap();
         h.market.get_pit_snapshot(&as_of, &s.markets).unwrap()
     };
@@ -228,5 +229,48 @@ async fn a_data_folder_is_built_from_cached_answers_and_runs_like_any_other() {
         cited.iter().any(|id| id.as_str() == "AAA-2023:mdna"),
         "{cited:?}"
     );
+
+    // The task's research and the evaluation's are the same code on the same inputs.
+    let stored = h.store.evaluations(&task.task_id).await.unwrap();
+    let as_of = trade_core::AsOfDate::new("2024-12-31").unwrap();
+    let snapshots = h.market.get_pit_snapshot(&as_of, &s.markets).unwrap();
+    let scored = trade_quant::score_pit_universe(&snapshots, &as_of, &s.factors);
+    let examine = trade_research::candidates(&scored, s.research.max_candidates, &[]);
+    let view = h
+        .market
+        .view(s.markets.clone(), h.market.seed_calibrations().clone())
+        .official(&s.research.official_sources);
+    let mut again = trade_research::review(
+        (&scored, &snapshots),
+        &examine,
+        &view,
+        &as_of,
+        (&s.specialists, &s.committee),
+    )
+    .unwrap();
+    again.sort_by(|a, b| a.ticker.cmp(&b.ticker)); // the store keeps them by ticker
+    assert_eq!(
+        serde_json::to_value(&stored).unwrap(),
+        serde_json::to_value(&again).unwrap()
+    );
+
+    // The evaluation compares the two on every date, and the ledger counts the trials.
+    let evaluated = evaluate(&h.market, s).unwrap();
+    assert_eq!(evaluated["committee_vs_quant"]["periods"], 11);
+    assert!(evaluated["refused"].as_array().unwrap().len() >= 5);
+    let headline = json!({"verdict": evaluated["committee_vs_quant"]["verdict"]});
+    let repo = common::root();
+    assert_eq!(
+        record(&root, &repo, "evaluate", headline.clone()).unwrap(),
+        1
+    );
+    assert_eq!(
+        record(&root, &repo, "evaluate", headline.clone()).unwrap(),
+        2
+    );
+    assert_eq!(record(&root, &repo, "backtest", headline).unwrap(), 1);
+    let ledger = std::fs::read_to_string(root.join("experiments.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(ledger.lines().last().unwrap()).unwrap();
+    assert_eq!(last["data_sha256"].as_str().unwrap().len(), 64);
     std::fs::remove_dir_all(&root).unwrap();
 }

@@ -6,6 +6,7 @@ pub mod agent;
 pub mod api;
 pub mod config;
 pub mod data;
+pub mod evaluate;
 pub mod tools;
 pub mod workflow;
 

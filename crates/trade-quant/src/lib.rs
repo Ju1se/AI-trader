@@ -5,8 +5,9 @@ pub mod backtest;
 pub mod factors;
 
 pub use backtest::{
-    BacktestConfig, BacktestResult, Candidate, Period, Pitfall, Rebalance, Summary,
-    equal_weight_top, mean_and_error, pitfalls, quant_schedule, settle, t_95,
+    BacktestConfig, BacktestResult, Candidate, Comparison, Period, Pitfall, Rebalance, Summary,
+    autocorrelation, compare, equal_weight_top, mean_and_error, newey_west_std_error, pitfalls,
+    quant_schedule, settle, spearman_ic, t_95,
 };
 pub use factors::{
     BucketWeights, FACTOR_NAMES, FactorParams, PenaltyParams, QuantSecurityResult, VetoParams,

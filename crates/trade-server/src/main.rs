@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Command line: `trade <serve|agent|backtest|research> [--db URL] [--root DIR]
+//! Command line: `trade <serve|agent|backtest|evaluate|research> [--db URL] [--root DIR]
 //! [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL --model NAME]
 //! [--approve-as NAME]`, and `trade data --root DIR [--tickers A,B,C] [--years N]
 //! [--text-years N] [--positions N] [--refresh]`.
@@ -8,6 +8,10 @@
 //! `--model` are given (or `AITRADER_MODEL_URL` and `AITRADER_MODEL`; `AITRADER_MODEL_API_KEY`
 //! is sent if set). Without one, ACT follows fixed rules. `backtest` and `research` never
 //! use a model.
+//!
+//! `evaluate` compares the quant screen alone with the committee on the strategy's dates
+//! and says what this sample can and cannot show; with `--root` it also writes the run to
+//! that folder's ledger (`experiments.jsonl`), as `backtest` does.
 //!
 //! `data` builds a folder of real market data for `--root`: annual reports from SEC EDGAR
 //! and prices from Yahoo. The SEC asks who is calling, so `SEC_CONTACT` must be set to a name
@@ -24,9 +28,10 @@ use trade_quant::{pitfalls, quant_schedule, settle};
 use trade_server::agent::{OBSERVATION, REPLY};
 use trade_server::api::step_view;
 use trade_server::data::{DEFAULT_TICKERS, DataArgs, build_root};
+use trade_server::evaluate::{evaluate, record};
 use trade_server::{AgentModel, App, Harness, Step};
 
-const USAGE: &str = "usage: trade <serve|agent|backtest|research> [--db URL] [--root DIR] \
+const USAGE: &str = "usage: trade <serve|agent|backtest|evaluate|research> [--db URL] [--root DIR] \
     [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL --model NAME] [--approve-as NAME]\n       \
     trade data --root DIR [--tickers A,B,C] [--years N] [--text-years N] [--positions N] [--refresh]";
 
@@ -131,6 +136,17 @@ fn repository() -> PathBuf {
         PathBuf::from(".")
     } else {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+}
+
+/// Write the run to the data folder's ledger and return which trial it is. Runs on the
+/// repository's own demo data are not recorded, so the repository gains no files.
+fn ledger(args: &Args, kind: &str, headline: serde_json::Value) -> Result<serde_json::Value> {
+    match &args.out {
+        Some(root) if !root.join("Cargo.toml").exists() => {
+            Ok(json!(record(root, &repository(), kind, headline)?))
+        }
+        _ => Ok(serde_json::Value::Null),
     }
 }
 
@@ -258,11 +274,23 @@ async fn run() -> Result<()> {
         "backtest" => {
             let schedule = quant_schedule(&h.market, &s.rebalance_dates, &s.backtest, &s.factors)?;
             let bt = settle(&h.market, &schedule, &s.backtest)?;
-            json!({
+            let mut out = json!({
                 "summary": bt.summary,
                 "pitfalls": pitfalls(&bt, &s.backtest, &h.market.assumptions()),
                 "periods": bt.periods,
-            })
+            });
+            out["trial"] = ledger(&args, "backtest", json!(bt.summary))?;
+            out
+        }
+        "evaluate" => {
+            let mut out = evaluate(&h.market, s)?;
+            let headline = json!({
+                "committee_vs_quant": out["committee_vs_quant"]["yearly_interval_95"],
+                "verdict": out["committee_vs_quant"]["verdict"],
+                "dates": out["dates"],
+            });
+            out["trial"] = ledger(&args, "evaluate", headline)?;
+            out
         }
         "research" => {
             let mut request = h.rebalance_request(&args.as_of);

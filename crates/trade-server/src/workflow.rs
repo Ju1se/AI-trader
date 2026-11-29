@@ -10,15 +10,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use trade_adapters::{FixtureMarket, PaperBroker};
 use trade_core::{
-    ActionIntentRecord, ActionIntentStatus, AgentEvidenceOutput, ApprovalId, ApprovalRecord,
-    ApprovalStatus, AsOfDate, Completeness, CostEntry, DeliveryManifest, GateError, HandoffPackage,
-    IdempotencyKey, PitMarketSource, PitSecuritySnapshot, Plan, PortfolioActionPayload,
-    PreDispatchError, RiskTier, TaskContract, TaskId, TaskRecord, TaskState, TaskTypeConfig,
-    TimeoutAction, TransitionError, UsdCents, WaitMetadata, sha256_hex,
+    ActionIntentRecord, ActionIntentStatus, ApprovalId, ApprovalRecord, ApprovalStatus, AsOfDate,
+    Completeness, CostEntry, DeliveryManifest, GateError, HandoffPackage, IdempotencyKey,
+    PitMarketSource, PitSecuritySnapshot, Plan, PortfolioActionPayload, PreDispatchError, RiskTier,
+    TaskContract, TaskId, TaskRecord, TaskState, TaskTypeConfig, TimeoutAction, TransitionError,
+    UsdCents, WaitMetadata, sha256_hex,
 };
 use trade_gate::{DispatchResult, GRANTABLE_LIMITS, GateOutcome, GateRequest, run};
 use trade_quant::{QuantSecurityResult, score_pit_universe};
-use trade_research::TargetPortfolio;
+use trade_research::{TargetPortfolio, candidates, review};
 use trade_store::{MemoryItem, Store};
 
 use crate::agent::AgentModel;
@@ -524,23 +524,9 @@ impl Harness {
         task: &mut TaskRecord,
         contract: &TaskContract,
     ) -> Result<(), GateError> {
-        let params = &self.strategy.research;
+        let (params, strategy) = (&self.strategy.research, &self.strategy);
         let (snapshots, quant) = self.screen(contract)?;
-        let mut examine: BTreeSet<&str> = quant
-            .iter()
-            .filter(|q| !q.hard_veto)
-            .take(params.max_candidates)
-            .map(|q| q.ticker.as_str())
-            .collect();
-        examine.extend(
-            params
-                .audit_tickers
-                .iter()
-                .map(String::as_str)
-                .filter(|t| quant.iter().any(|q| q.ticker == *t)),
-        );
-        let snapshot_of: BTreeMap<&str, &PitSecuritySnapshot> =
-            snapshots.iter().map(|s| (s.ticker.as_str(), s)).collect();
+        let examine = candidates(&quant, params.max_candidates, &params.audit_tickers);
         let view = self
             .market
             .view(
@@ -548,19 +534,16 @@ impl Harness {
                 self.store.calibrations().await?,
             )
             .official(&params.official_sources);
-        let as_of = &contract.as_of_date;
-
-        let mut decisions = Vec::with_capacity(quant.len());
-        for q in &quant {
-            let mut outputs: Vec<AgentEvidenceOutput> = Vec::new();
-            if examine.contains(q.ticker.as_str()) {
-                let snap = snapshot_of[q.ticker.as_str()];
-                let specialists = &self.strategy.specialists;
-                outputs = specialists.evaluate((&view, snap, q, as_of))?;
-                let cost = CostEntry::new("FRAME", "specialists", params.worker_cost, &q.ticker);
-                self.store.record_cost(&task.task_id, &cost).await?;
-            }
-            decisions.push(self.strategy.committee.evaluate_security(q, outputs, &view));
+        let decisions = review(
+            (&quant, &snapshots),
+            &examine,
+            &view,
+            &contract.as_of_date,
+            (&strategy.specialists, &strategy.committee),
+        )?;
+        for &ticker in &examine {
+            let cost = CostEntry::new("FRAME", "specialists", params.worker_cost, ticker);
+            self.store.record_cost(&task.task_id, &cost).await?;
         }
         self.store
             .save_evaluations(&task.task_id, &decisions)
