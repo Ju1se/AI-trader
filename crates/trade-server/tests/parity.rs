@@ -268,9 +268,18 @@ fn the_survivorship_exercise_runs_on_the_engine() {
 }
 
 /// The specialists' values in `config/strategy.toml` are the Python MVP's, which are also
-/// the defaults, so the comparisons above cover the file and the defaults alike.
+/// the defaults, so the comparisons above cover the file and the defaults alike. What the
+/// items mean is new, written for a model that reads; every item has a meaning and no
+/// meaning is for an item that does not exist.
 #[test]
 fn the_strategy_file_holds_the_specialists_defaults() {
     let strategy = Strategy::load(common::root().join("config/strategy.toml")).unwrap();
-    assert_eq!(strategy.specialists, Specialists::default());
+    let mut specialists = strategy.specialists;
+    let meanings = std::mem::take(&mut specialists.meanings);
+    assert_eq!(specialists, Specialists::default());
+    let mut items: Vec<&String> = (specialists.readers().iter())
+        .flat_map(|(_, rules)| rules.positive.iter().chain(&rules.negative))
+        .collect();
+    items.sort();
+    assert_eq!(items, meanings.keys().collect::<Vec<_>>());
 }

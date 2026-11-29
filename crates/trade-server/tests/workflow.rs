@@ -421,11 +421,27 @@ async fn verification_fails_without_any_evidence() {
     assert!(check.gaps.contains(&"no_specialist_evidence".to_string()));
 }
 
+/// A round of research is not counted in turns, however many companies it examines: with
+/// three turns a company, the seven examined here took 21, and the 20 of the default real
+/// data took 60, past every task type's limit before a draft could be written. Four turns
+/// (two approvals asked, two actions sent) are enough for the whole task.
+#[tokio::test]
+async fn a_round_of_research_does_not_use_up_the_turns() {
+    let h = common::harness_with(|t| t.budget_limits.max_turns = 5).await;
+    let (task, step) = common::delivered(&h).await;
+    let Step::Delivered(manifest) = step else {
+        panic!("{step:?}")
+    };
+    assert_eq!(manifest.completeness, Completeness::Complete);
+    assert!(h.store.evaluations(&task).await.unwrap().len() >= 7);
+    assert_eq!(h.task(&task).await.unwrap().turns_used, 4);
+}
+
 /// A used-up limit stops the work; what was finished is verified and delivered as partial.
 #[tokio::test]
 async fn a_used_up_limit_waits_for_the_owner_then_delivers_what_was_finished() {
-    // Research takes 21 turns, asking for the draft's approval one, writing it one more.
-    let h = common::harness_with(|t| t.budget_limits.max_turns = 23).await;
+    // Asking for the draft's approval takes one turn, writing it one more.
+    let h = common::harness_with(|t| t.budget_limits.max_turns = 2).await;
     let task = common::start(&h, "2026-02-10").await;
     let step = h.advance(&task).await.unwrap();
     assert_eq!(
@@ -456,7 +472,7 @@ async fn a_used_up_limit_waits_for_the_owner_then_delivers_what_was_finished() {
 /// Diagram 4a: the owner grants more turns and the task runs to the end, orders included.
 #[tokio::test]
 async fn the_owner_grants_more_budget_and_the_task_finishes() {
-    let h = common::harness_with(|t| t.budget_limits.max_turns = 23).await;
+    let h = common::harness_with(|t| t.budget_limits.max_turns = 2).await;
     let task = common::start(&h, "2026-02-10").await;
     let step = h.advance(&task).await.unwrap();
     assert_eq!(

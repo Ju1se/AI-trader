@@ -13,12 +13,13 @@ use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
-use trade_adapters::ChatModel;
-use trade_core::{DeliveryManifest, ReaderKind, TaskId};
+use trade_adapters::{ChatModel, FixtureMarket, PaperBroker};
+use trade_core::{DeliveryManifest, ReaderKind, TaskId, UsdCents};
 use trade_server::agent::ModelPrice;
 use trade_server::readcheck::read_check;
 use trade_server::reader::{ReaderModel, ReadingCache};
-use trade_server::{Harness, REBALANCE, RESEARCH, Step, load_task_types};
+use trade_server::{Harness, PAPER_BROKER_KEY, REBALANCE, RESEARCH, Step, load_task_types};
+use trade_store::Store;
 
 /// A sentence of CAT_IND's filing, where the keywords find nothing wrong.
 const CAT_SENTENCE: &str =
@@ -129,6 +130,10 @@ async fn a_model_reads_for_the_specialists_beside_the_keywords() {
         f["type"] == "json_schema" && f["json_schema"]["schema"]["required"] == json!(["findings"])
     };
     assert!(formats.len() == prompts.len() && formats.iter().all(schema));
+    // Each item is listed with what it means and what does not count.
+    let footnotes = prompts.iter().find(|p| p.contains("footnote_forensics"));
+    let meaning = "- restatement: previously issued financial statements corrected for an error";
+    assert!(footnotes.unwrap().contains(meaning));
     let decisions = h.store.evaluations(&first).await.unwrap();
     let disp = decisions.iter().find(|d| d.ticker == "DISP_CORP").unwrap();
     let note = "read_by:keywords:instructions_in_the_text".to_string();
@@ -152,6 +157,42 @@ async fn a_model_reads_for_the_specialists_beside_the_keywords() {
         ),
         (1, 0)
     );
+}
+
+/// Diagram 4: the limits hold inside a round of reading. With room for two cents of
+/// replies, the model is asked twice; the keywords read the rest and the notes say why.
+#[tokio::test]
+async fn reading_stops_when_the_task_runs_out_of_budget() {
+    let (reader, script) = scripted_reader().await;
+    let root = common::root();
+    let strategy = trade_server::Strategy::load(root.join("config/strategy.toml")).unwrap();
+    let mut types = load_task_types(root.join("config/task_types")).unwrap();
+    let research_type = types.iter_mut().find(|t| t.task_type == RESEARCH).unwrap();
+    let limits = &mut research_type.budget_limits;
+    limits.max_spend = UsdCents::from_cents(limits.reserved_close_spend.cents() + 2);
+    research_type.version.push_str("-test");
+    let market = FixtureMarket::load(root.join("fixtures/market.json")).unwrap();
+    let store = Store::connect(":memory:").await.unwrap();
+    let broker = PaperBroker::new(PAPER_BROKER_KEY);
+    let key = Some(PAPER_BROKER_KEY.to_string());
+    let h = Harness::new(store, market, broker, key, strategy, types)
+        .await
+        .unwrap()
+        .with_reader(reader);
+
+    let (task, manifest) = research(&h, "read-budget").await;
+    assert_eq!(script.prompts.lock().unwrap().len(), 2);
+    let report = manifest.report.unwrap();
+    let fell_back = |gap: &String| gap.starts_with("model_reading_fell_back_to_keywords:");
+    assert!(
+        report.data_gaps.iter().any(fell_back),
+        "{:?}",
+        report.data_gaps
+    );
+    let decisions = h.store.evaluations(&task).await.unwrap();
+    let stopped = "read_by:keywords:stopped_by_limit:max_spend".to_string();
+    let outputs = decisions.iter().flat_map(|d| &d.worker_outputs);
+    assert!(outputs.filter(|o| o.assumptions.contains(&stopped)).count() > 2);
 }
 
 /// The rebalance never reads with a model: a task type that writes cannot ask for it.

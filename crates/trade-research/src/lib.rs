@@ -13,9 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use trade_core::{
     AgentEvidenceOutput, AsOfDate, CommitteeDecision, Conclusion, PitSecuritySnapshot,
-    ReadOnlyPitView, ResearchReport, SchemaError, UntrustedFiling, day_number, round4,
+    ReadOnlyPitView, ResearchReport, SchemaError, UntrustedFiling, day_number, letters_and_digits,
+    round4,
 };
-use trade_quant::QuantSecurityResult;
+use trade_quant::{QuantSecurityResult, unknown_factors};
 
 /// Who the specialists examine: the best `max_candidates` securities the quant screen kept
 /// (`quant` ranks them best first), plus `audit` even when vetoed.
@@ -283,9 +284,11 @@ pub enum Reading {
 }
 
 /// Diagram 5 "verify citations": a model finding counts only if its item is one of the
-/// specialist's, and its quote, 20 to 600 characters, is in one of the records sent to it.
-/// The code finds which; the model is not asked. Each item counts once per record, as with
-/// the keywords.
+/// specialist's, and its quote, 20 to 600 characters with at least 12 letters or digits, is
+/// in one of the records sent to it. Items and quotes are compared by their letters and
+/// digits, so "related party" is "related-party" and a tidied sentence is still the
+/// sentence. The code finds which record; the model is not asked. Each item counts once per
+/// record, as with the keywords.
 pub fn check_findings(
     raw: &[RawFinding],
     rules: &FilingRules,
@@ -301,12 +304,12 @@ pub fn check_findings(
                 continue;
             }
         };
-        let term = terms
-            .iter()
-            .find(|t| t.eq_ignore_ascii_case(finding.item.trim()));
+        let item = letters_and_digits(&finding.item);
+        let term = terms.iter().find(|t| letters_and_digits(t) == item);
         let quote = finding.quote.trim();
-        let record = (20..=600)
-            .contains(&quote.chars().count())
+        let long_enough = (20..=600).contains(&quote.chars().count())
+            && letters_and_digits(quote).chars().count() >= 12;
+        let record = long_enough
             .then(|| sent.iter().find(|r| r.contains_quote(quote)))
             .flatten();
         let (Some(term), Some(record)) = (term, record) else {
@@ -567,8 +570,11 @@ impl MoatWorker {
         readings: Option<&ModelReadings>,
     ) -> Result<AgentEvidenceOutput, SchemaError> {
         let (_, snap, quant, _) = inputs;
-        let spread = snap.roic - snap.wacc;
-        let gp_assets = quant.raw_factors["gp_assets"];
+        // What the report does not state gives no opinion: the term counts as nothing.
+        let unknown = unknown_factors(snap);
+        let stated = |factor: &str, value: f64| (!unknown.contains(factor)).then_some(value);
+        let spread = stated("roic", snap.roic - snap.wacc);
+        let gp_assets = stated("gp_assets", quant.raw_factors["gp_assets"]);
         let cagr = quant.raw_factors["sales_cagr_3y"];
         report(
             Self::NAME,
@@ -577,7 +583,7 @@ impl MoatWorker {
             readings,
             |scan, no_filings| {
                 let mut score = self.roic_spread_weight
-                    * clamp_unit(spread / self.roic_spread_full)
+                    * clamp_unit(spread.unwrap_or(0.0) / self.roic_spread_full)
                     + self.gp_assets_weight * quant.std_factors["gp_assets"]
                     + self.sales_cagr_weight * clamp_unit(cagr / self.sales_cagr_full);
                 score += keyword_adjustment(
@@ -586,9 +592,13 @@ impl MoatWorker {
                     self.per_negative_hit,
                     self.max_hits,
                 );
+                let shown = |value: Option<f64>, scale: f64, unit: &str| match value {
+                    Some(value) => format!("{:.2}{unit}", value * scale),
+                    None => "not stated".to_string(),
+                };
                 let mut evidence = vec![
-                    format!("ROIC-WACC={:.2}%", spread * 100.0),
-                    format!("GP/Assets={gp_assets:.2}"),
+                    format!("ROIC-WACC={}", shown(spread, 100.0, "%")),
+                    format!("GP/Assets={}", shown(gp_assets, 1.0, "")),
                     format!("SalesCAGR3Y={:.2}%", cagr * 100.0),
                 ];
                 evidence.extend(listed("MoatSignals", &scan.positive));
@@ -808,6 +818,9 @@ pub struct Specialists {
     pub moat: MoatWorker,
     pub management_capalloc: ManagementCapAllocWorker,
     pub footnote_forensics: FootnoteForensicsWorker,
+    /// What each item means, by its name, for a model that reads for the specialists: when
+    /// the text states it and when it does not. The keywords match the names alone.
+    pub meanings: BTreeMap<String, String>,
 }
 
 impl Default for Specialists {
@@ -817,6 +830,7 @@ impl Default for Specialists {
             moat: MoatWorker::default(),
             management_capalloc: ManagementCapAllocWorker::default(),
             footnote_forensics: FootnoteForensicsWorker::default(),
+            meanings: BTreeMap::new(),
         }
     }
 }
@@ -934,6 +948,7 @@ mod tests {
             momentum_12_1: 0.05,
             is_halted: false,
             is_st: false,
+            not_stated: Vec::new(),
         }
     }
 
@@ -1007,6 +1022,14 @@ mod tests {
             found("negative", "fraud", quote), // not an item of this specialist
             found("concern", "restatement", quote), // not a kind
             found("positive", "cash conversion", "R&amp;D rose."), // too short
+            // Twenty characters, but almost none of them letters: it would match anywhere.
+            found("positive", "cash conversion", "R & D . . . . . . . . . . ."),
+            // The item as a model writes it, and the sentence tidied as it copies.
+            found(
+                "negative",
+                "Bill and Hold",
+                "Internal control over financial reporting was not effective",
+            ),
         ];
         let Reading::Read {
             positive,
@@ -1017,10 +1040,10 @@ mod tests {
             panic!("checked findings are a reading")
         };
         assert!(positive.is_empty());
-        assert_eq!(negative.len(), 1);
-        assert_eq!(negative[0].term, "material weakness");
+        let terms: Vec<&str> = negative.iter().map(|q| q.term.as_str()).collect();
+        assert_eq!(terms, ["material weakness", "bill-and-hold"]);
         assert_eq!(negative[0].record_id, "FIL-DISP");
-        assert_eq!(rejected, 4);
+        assert_eq!(rejected, 5);
     }
 
     /// The model's reading is used where there is one: it can veto where the keywords would

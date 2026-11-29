@@ -94,6 +94,8 @@ cargo run -p trade-server --bin trade -- backtest --root /tmp/edgar
 - 在数据目录上跑的每次 `backtest` 和 `evaluate` 都记进 `experiments.jsonl`,带数据和策略的哈希,输出里写明这是同一份数据上的第几次试验。
 - `research` 不给 `--as-of` 时研究数据里的最后一个交易日,并把当天的选股和分数记进同一个文件(`kind` 是 `research`)。这些记录写在结果出来之前,以后和实际走势对账,是往前走的记录。
 
+年报里没有标签的项目(毛利、营业利润、债务、利息等)不猜:这一行的 `not_stated` 会列出来,依赖它的因子对这家公司记在中间,不扣分也不否决。
+
 在 Colab 上:笔记本第 6 节从 Colab 密钥 `SEC_CONTACT` 读联系方式,数据放在你的 Google Drive 上,换运行时后缓存还在。
 
 ## 模型来当专家
@@ -106,6 +108,8 @@ cargo run -p trade-server --bin trade -- research --root /tmp/edgar --model-url 
 
 - 报告里同时有模型读的和关键词读的两份结论(`baseline`),台账里两份选股并排;关键词报了、模型没报的负面事项列在未决假设里。
 - 读过的回答存在数据目录的 `readings.jsonl`,同一份年报每个模型只读一次。
+- 每个事项是什么意思、什么不算,写在 `config/strategy.toml` 的 `[specialists.meanings]` 里,提示词会带上;原句和事项名只比字母和数字,空格、标点和引号的写法不影响。
+- 任务的花费或运行时间用完时,模型不再被问,剩下的由关键词读,报告里写明。
 - 换模型之前先量:`trade read-check --root /tmp/edgar [--model-url ... --reader-model M]` 用关键词和模型各读 40 份年报,和 `fixtures/reading_labels.jsonl` 的人工标注比准确率和召回,并列出没标过的。
 
 ## 失败场景

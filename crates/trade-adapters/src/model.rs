@@ -92,6 +92,11 @@ impl ChatModel {
         &self.model
     }
 
+    /// The most tokens a reply may take, thinking included.
+    pub fn max_tokens(&self) -> u32 {
+        self.max_tokens
+    }
+
     /// The reply format sent with every request: part of what a reply depends on.
     pub fn response_format(&self) -> &Value {
         &self.response_format

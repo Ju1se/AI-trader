@@ -16,14 +16,14 @@ use trade_core::{
     PreDispatchError, ReaderKind, ResearchReport, RiskTier, TaskContract, TaskId, TaskRecord,
     TaskState, TaskTypeConfig, TimeoutAction, TransitionError, UsdCents, WaitMetadata, sha256_hex,
 };
-use trade_gate::{DispatchResult, GRANTABLE_LIMITS, GateOutcome, GateRequest, run};
+use trade_gate::{DispatchResult, GRANTABLE_LIMITS, GateOutcome, GateRequest, run, used_up_limit};
 use trade_quant::{QuantSecurityResult, score_pit_universe};
 use trade_research::{TargetPortfolio, candidates, omissions, research_report, review};
 use trade_store::{MemoryItem, Store};
 
 use crate::agent::{AgentModel, cents_up};
 use crate::config::Strategy;
-use crate::reader::ReaderModel;
+use crate::reader::{ReadStats, ReaderModel};
 use crate::tools::{
     CreateDraft, DRAFT_TOOL, ORDER_TOOL, READ_FILINGS, READ_MARKET, ReadPit, SubmitOrders,
     action_key, done_steps, invalid_citations, limit_breaches, unofficial_citations,
@@ -583,22 +583,33 @@ impl Harness {
         let as_of = &contract.as_of_date;
         // Diagram 2 ROUTE: a task type that reads with a model has it read first; the
         // formulas then run on what the code checked.
-        let reader = match (self.config_of(task).await?.reader, &self.reader) {
+        let config = self.config_of(task).await?;
+        let reader = match (config.reader, &self.reader) {
             (ReaderKind::Keywords, _) | (_, None) => None,
             (kind, Some(reader)) => Some((kind == ReaderKind::ModelNegatives, reader)),
         };
         let read = match reader {
-            Some((negatives_only, reader)) => Some(
-                (reader.read_all(
-                    &strategy.specialists,
+            Some((negatives_only, reader)) => {
+                // Diagram 4: the task's limits hold inside the round too. A round is up to
+                // three replies a company, each of which may take minutes or cost money;
+                // once the spend or the running time is used up, the keywords read the rest.
+                let limit_reached = |stats: &ReadStats| {
+                    let mut so_far = task.clone();
+                    let spent = so_far.spend.cents() + cents_up(stats.usd).cents();
+                    so_far.spend = UsdCents::from_cents(spent);
+                    used_up_limit(&so_far, &config, self.store.now(), false).map(str::to_string)
+                };
+                let specialists = &strategy.specialists;
+                let round = reader.read_all(
+                    specialists,
                     &view,
                     as_of,
                     &examine,
                     negatives_only,
-                ))
-                .await
-                .map_err(GateError::External)?,
-            ),
+                    &limit_reached,
+                );
+                Some(round.await.map_err(GateError::External)?)
+            }
             None => None,
         };
         let panel = (&strategy.specialists, &strategy.committee);
@@ -637,9 +648,13 @@ impl Harness {
         self.store
             .save_evaluations(&task.task_id, &decisions)
             .await?;
-        // Recording costs updated the task; read it again before counting the turns.
+        // Recording costs updated the task; read it again before saving. A round of research
+        // is not counted in turns: a turn is one action through the gate, and how many
+        // companies a round examines is set by `max_candidates`, not by whoever drives the
+        // task. Its size is paid for in spend and running time, which the limits hold.
+        // (Three turns a company once made the default real-data round, 20 companies, use
+        // 60 turns against limits of 50 and 30.)
         *task = self.task(&task.task_id).await?;
-        task.turns_used += 3 * examine.len() as u32;
         self.store.save(task, "committee_scored", "research").await
     }
 

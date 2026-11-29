@@ -342,9 +342,12 @@ fn rule(tier: Option<RiskTier>) -> &'static str {
     }
 }
 
-fn approval_view(h: &Harness, a: &ApprovalRecord) -> Value {
-    let tier = h.task_type.lookup_tool_risk(&a.tool_name);
-    json!({
+/// An approval as the API shows it. The tier and its rule are those of the task type and
+/// version the approval's task runs under, which need not be today's default.
+async fn approval_view(h: &Harness, a: &ApprovalRecord) -> ApiResult<Value> {
+    let task = h.task(&a.task_id).await?;
+    let tier = (h.config_of(&task).await?).lookup_tool_risk(&a.tool_name);
+    Ok(json!({
         "id": a.approval_id,
         "task_id": a.task_id,
         "tool": a.tool_name,
@@ -359,7 +362,15 @@ fn approval_view(h: &Harness, a: &ApprovalRecord) -> Value {
         "approver": a.approver_id,
         "note": a.decision_note,
         "expires_at": iso(a.expires_at_epoch_s),
-    })
+    }))
+}
+
+async fn approval_views(h: &Harness, approvals: &[ApprovalRecord]) -> ApiResult<Vec<Value>> {
+    let mut views = Vec::with_capacity(approvals.len());
+    for approval in approvals {
+        views.push(approval_view(h, approval).await?);
+    }
+    Ok(views)
 }
 
 /// Where `advance` stopped, as the API and the command line report it.
@@ -423,13 +434,7 @@ fn task_type_view(t: &TaskTypeConfig) -> Value {
 
 async fn detail(h: &Harness, id: &TaskId) -> ApiResult<Value> {
     let task = h.task(id).await?;
-    let approvals: Vec<Value> = h
-        .store
-        .task_approvals(id)
-        .await?
-        .iter()
-        .map(|a| approval_view(h, a))
-        .collect();
+    let approvals = approval_views(h, &h.store.task_approvals(id).await?).await?;
     // What FRAME asked, from the event that put the task in AWAITING_INPUT.
     let mut questions: Vec<String> = Vec::new();
     if matches!(task.state(), TaskState::AwaitingInput(_)) {
@@ -890,12 +895,11 @@ async fn list_approvals(
         .map_err(|e| invalid(e.0))?;
     let all = h.store.approvals(status).await?;
     let (limit, offset) = q.window();
-    let items = all
-        .iter()
-        .skip(offset as usize)
+    let shown: Vec<ApprovalRecord> = (all.iter().skip(offset as usize))
         .take(limit as usize)
-        .map(|a| approval_view(h, a))
+        .cloned()
         .collect();
+    let items = approval_views(h, &shown).await?;
     Ok(page::<Value>(items, all.len() as i64))
 }
 
@@ -913,7 +917,7 @@ async fn approval_detail(
 ) -> ApiResult<Json<Value>> {
     let h = app.harness();
     let approval = load_approval(h, &ApprovalId::new(id)).await?;
-    Ok(Json(approval_view(h, &approval)))
+    Ok(Json(approval_view(h, &approval).await?))
 }
 
 async fn decide(
@@ -940,7 +944,7 @@ async fn decide(
     // An expired approval still changed the task.
     app.announce("task.updated", &task_id).await;
     result?;
-    Ok(Json(approval_view(h, &load_approval(h, &id).await?)))
+    Ok(Json(approval_view(h, &load_approval(h, &id).await?).await?))
 }
 
 async fn scorecard(State(app): State<App>, _: User) -> ApiResult<Json<Value>> {

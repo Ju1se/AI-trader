@@ -321,8 +321,10 @@ async fn run() -> Result<()> {
         }
         let url = (args.model_url.as_deref()).ok_or("--reader-model needs --model-url")?;
         let key = std::env::var("AITRADER_MODEL_API_KEY").ok();
-        // Room for a reasoning model's thinking before a list of findings.
-        let model = ChatModel::new(url, name, key)?.with_max_tokens(8_192);
+        // Room for a reasoning model's thinking before a list of findings: twice the
+        // longest reply seen in 240 readings (2,100 tokens). The one reply in those that ran
+        // to 8,192 never ended, and took four minutes to say nothing.
+        let model = ChatModel::new(url, name, key)?.with_max_tokens(4_096);
         let cache = match &args.out {
             Some(root) if !root.join("Cargo.toml").exists() => {
                 ReadingCache::file(root.join("readings.jsonl"))?

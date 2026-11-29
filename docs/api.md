@@ -149,14 +149,14 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
   "acting_principal": "quant_research_svc",
   "markets": ["US"],
   "wait": {"owner": "portfolio_approver", "deadline": "2026-11-28T09:07:10Z", "on_timeout": "DECLINE"},
-  "usage": {"turns": 22, "spend_usd": 0.21, "retries": 0, "consecutive_denials": 0, "reworks": 0, "reopened": 0, "granted_turns": 0, "granted_spend_usd": 0.0},
+  "usage": {"turns": 1, "spend_usd": 0.21, "retries": 0, "consecutive_denials": 0, "reworks": 0, "reopened": 0, "granted_turns": 0, "granted_spend_usd": 0.0},
   "allowed_next_states": ["RUNNING", "HANDED_OFF", "DECLINED", "CANCELLED"]
 }
 ```
 
 - `wait` 只在等待状态出现:等谁(`owner`)、到什么时候(`deadline`)、到期怎么办(`on_timeout`)。到期动作有五种:`HAND_OFF`(转人工)、`DECLINE`(按否决处理)、`COMPLETE`(按验收通过结案)、`ESCALATE`(交给下一个负责人)、`DELIVER`(验收并交付已完成的部分)。到期永远不会当成批准。
 - `state_detail` 是 `LIMIT_REACHED`、`FAILED`、`DECLINED`、`CANCELLED` 的原因,或 `OUTCOME_UNKNOWN` 冻结的动作的幂等键。
-- `usage` 对应任务类型配置里的上限。`granted_turns` 和 `granted_spend_usd` 是负责人另加的额度,只对这个任务有效,加在配置的上限之上。
+- `usage` 对应任务类型配置里的上限。`turns` 只数过闸门的动作(一次批准请求、一次写入各算一轮);一轮研究审多少只股票不计轮。`granted_turns` 和 `granted_spend_usd` 是负责人另加的额度,只对这个任务有效,加在配置的上限之上。
 
 `GET /v1/tasks/{id}` 另外带:
 
