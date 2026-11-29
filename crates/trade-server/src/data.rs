@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 use trade_adapters::{Sources, build_dataset};
 use trade_core::{AsOfDate, date_of_day, day_number};
@@ -244,9 +245,106 @@ pub async fn build_root(args: &DataArgs) -> Result<Value, String> {
     }))
 }
 
+pub struct TextArgs {
+    /// The folder to write. Never the repository itself.
+    pub root: PathBuf,
+    /// The repository: its strategy, task types and prompts are used.
+    pub repo: PathBuf,
+    /// The reports wanted, one JSON object a line.
+    pub list: PathBuf,
+    pub section_chars: usize,
+    pub sec_contact: Option<String>,
+}
+
+/// One line of the list: a 10-K by its company's SEC number and its accession number. What
+/// else the line holds (a name, why the report was chosen) is for people.
+#[derive(Debug, Deserialize)]
+struct Wanted {
+    cik: u64,
+    accession: String,
+}
+
+/// `trade texts`: a folder holding the text of the 10-Ks a list names and nothing else, for
+/// `read-check --root`. Each listed report comes with a report of the same company some
+/// years away to hold against it. There are no prices and no figures, so nothing but
+/// `read-check` can run on the folder.
+pub async fn build_texts(args: &TextArgs) -> Result<Value, String> {
+    if args.root.join("Cargo.toml").exists() {
+        return Err("refusing to write data into the repository; give --root a new folder".into());
+    }
+    let named = |e: &dyn std::fmt::Display| format!("{}: {e}", args.list.display());
+    let list = std::fs::read_to_string(&args.list).map_err(|e| named(&e))?;
+    let wanted: Vec<Wanted> = (list.lines().filter(|line| !line.trim().is_empty()))
+        .map(|line| serde_json::from_str(line).map_err(|e| named(&e)))
+        .collect::<Result<_, _>>()?;
+    let sources = Sources::new(args.root.join("raw"), args.sec_contact.clone())?;
+    let (mut companies, mut rows) = (Vec::new(), Vec::new());
+    let mut failed = serde_json::Map::new();
+    for want in &wanted {
+        eprintln!("reading {}", want.accession);
+        let read = sources.texts(want.cik, &want.accession, args.section_chars);
+        match read.await {
+            Ok((about, texts)) => {
+                companies.push(about);
+                rows.extend(texts);
+            }
+            // Refused, or nobody to say who is asking: not one report's problem. Stop.
+            Err(why) if why.starts_with("refused:") || why.starts_with("SEC_CONTACT") => {
+                return Err(why);
+            }
+            Err(why) => {
+                failed.insert(want.accession.clone(), json!(why));
+            }
+        }
+    }
+    let reports = |role: &str| -> usize {
+        let of = |c: &Value| {
+            c["reports"].as_array().map_or(0, |r| {
+                r.iter().filter(|report| report["role"] == role).count()
+            })
+        };
+        companies.iter().map(of).sum()
+    };
+    let summary = json!({
+        "root": args.root,
+        "listed": wanted.len(),
+        "reports": reports("event"),
+        "held_against_them": reports("control"),
+        "texts": rows.len(),
+        "failed": failed,
+    });
+    for folder in ["fixtures", "config"] {
+        let path = args.root.join(folder);
+        std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let market = json!({
+        "securities": [], "financials": [], "prices": [], "filings": rows,
+        "assumptions": [
+            "texts_only:no_prices_and_no_figures",
+            "selection:reports_listed_for_what_went_wrong_each_with_one_of_the_same_company_years_away",
+        ],
+    });
+    write(&args.root.join("fixtures/market.json"), &market.to_string())?;
+    let run = json!({"companies": companies, "failed": summary["failed"]});
+    let pretty = serde_json::to_string_pretty(&run).map_err(|e| e.to_string())?;
+    write(&args.root.join("run.json"), &pretty)?;
+    let strategy = args.repo.join("config/strategy.toml");
+    std::fs::copy(&strategy, args.root.join("config/strategy.toml"))
+        .map_err(|e| format!("{}: {e}", strategy.display()))?;
+    for shared in ["config/task_types", "prompts"] {
+        let target = args.repo.join(shared);
+        let target = target
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", target.display()))?;
+        share(&target, &args.root.join(shared))?;
+    }
+    Ok(summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use trade_adapters::FixtureMarket;
 
     #[test]
     fn the_strategy_for_a_data_folder_keeps_everything_but_dates_and_size() {
@@ -293,6 +391,117 @@ mod tests {
         share(&target, &fresh).unwrap();
         assert!(fresh.is_symlink());
         std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    /// A folder of texts is built from a list: each listed report and one of the same
+    /// company three years away, with no prices and no figures. It loads as a market file
+    /// whose reports `read-check` can read. From the cache nobody is asked; with nothing
+    /// cached and nobody to say who is asking, it stops.
+    #[tokio::test]
+    async fn a_folder_of_texts_holds_the_listed_reports_and_ones_to_hold_against_them() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = std::env::temp_dir().join(format!("texts-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sec = root.join("raw/sec");
+        std::fs::create_dir_all(&sec).unwrap();
+        let list = root.join("list.jsonl");
+        let line = r#"{"cik": 7, "accession": "0000000007-20-000001", "name": "Widget Co"}"#;
+        std::fs::write(&list, format!("{line}\n\n")).unwrap();
+        let args = TextArgs {
+            root: root.clone(),
+            repo: repo.clone(),
+            list,
+            section_chars: 3_000,
+            sec_contact: None,
+        };
+        let err = build_texts(&args).await.unwrap_err();
+        assert!(err.starts_with("SEC_CONTACT is not set"), "{err}");
+
+        let filed = json!({"name": "Widget Co", "tickers": [], "filings": {"recent": {
+            "form": ["10-K", "10-K", "10-K"],
+            "accessionNumber": [
+                "0000000007-20-000001", "0000000007-18-000001", "0000000007-17-000001",
+            ],
+            "filingDate": ["2020-02-20", "2018-02-20", "2017-02-20"],
+            "reportDate": ["2019-12-31", "2017-12-31", "2016-12-31"],
+            "primaryDocument": ["a19.htm", "a17.htm", "a16.htm"],
+        }}});
+        std::fs::write(sec.join("filer-7-submissions.json"), filed.to_string()).unwrap();
+        let report = |controls: &str| {
+            format!(
+                "PART I Item 1. Business {}Item 1A. Risk Factors {}Item 1B. Unresolved Staff \
+                 Comments None. Item 7. Management\u{2019}s Discussion and Analysis {}Item 7A. \
+                 Market Risk Little. Item 9A. Controls and Procedures {}Item 9B. Other Information",
+                "We make widgets and sell them. ".repeat(40),
+                "Demand may fall. ".repeat(60),
+                "Sales rose. ".repeat(80),
+                controls.repeat(20),
+            )
+        };
+        let weak = report("We identified a material weakness in internal control. ");
+        std::fs::write(sec.join("0000000007-20-000001.txt"), weak).unwrap();
+        let sound = report("Internal control was effective. ");
+        std::fs::write(sec.join("0000000007-17-000001.txt"), sound).unwrap();
+
+        let summary = build_texts(&args).await.unwrap();
+        assert_eq!(
+            (
+                &summary["listed"],
+                &summary["reports"],
+                &summary["held_against_them"]
+            ),
+            (&json!(1), &json!(1), &json!(1))
+        );
+        assert_eq!(summary["failed"], json!({}));
+        let market = FixtureMarket::load(root.join("fixtures/market.json")).unwrap();
+        let reports = market.reports(&["SEC_EDGAR_10K".to_string()]).unwrap();
+        // Oldest first: the report of FY2016 is held against the listed one of FY2019.
+        let ids =
+            |k: usize| -> Vec<&str> { reports[k].iter().map(|f| f.record_id.as_str()).collect() };
+        assert_eq!(reports.len(), 2);
+        assert!(
+            ids(0).contains(&"0000000007-17-000001:controls"),
+            "{:?}",
+            ids(0)
+        );
+        assert!(
+            ids(1).contains(&"0000000007-20-000001:controls"),
+            "{:?}",
+            ids(1)
+        );
+        let weak = reports[1].iter().find(|f| f.section == "controls").unwrap();
+        assert!(weak.says("material weakness") && weak.ticker == "CIK7");
+        let run: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("run.json")).unwrap()).unwrap();
+        assert_eq!(run["companies"][0]["reports"][1]["role"], "control");
+        assert!(root.join("config/strategy.toml").exists() && root.join("prompts").exists());
+
+        // A report that is not one of the company's 10-Ks is said, not fatal; the repository
+        // is never written into.
+        std::fs::write(
+            &args.list,
+            r#"{"cik": 7, "accession": "0000000007-21-000009"}"#,
+        )
+        .unwrap();
+        let missing = build_texts(&args).await.unwrap();
+        assert!(
+            missing["failed"]["0000000007-21-000009"]
+                .as_str()
+                .unwrap()
+                .starts_with("not_an_annual_report_of_this_company"),
+            "{missing}"
+        );
+        let inside = TextArgs {
+            root: repo.clone(),
+            ..args
+        };
+        assert!(
+            build_texts(&inside)
+                .await
+                .unwrap_err()
+                .starts_with("refusing")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]

@@ -47,12 +47,31 @@ fn labels(path: &Path) -> Result<BTreeMap<(String, String), bool>, String> {
     .collect()
 }
 
+/// What to read. By default the sample every reader so far was measured on.
+#[derive(Debug, Clone, Copy)]
+pub struct Scope<'a> {
+    /// How many reports: every one a rule flags, then a fixed sample up to this.
+    pub reports: usize,
+    /// Read for this specialist alone, and score its items alone; all three when none.
+    pub specialist: Option<&'a str>,
+}
+
+impl Default for Scope<'_> {
+    fn default() -> Self {
+        Self {
+            reports: REPORTS,
+            specialist: None,
+        }
+    }
+}
+
 /// The reports to read: those whose sections state anything that went wrong by the
 /// keywords, or say internal control was "not effective", then others in a fixed order
-/// until there are `REPORTS`.
+/// until there are `limit`.
 fn choose<'a>(
     reports: &'a [Vec<UntrustedFiling>],
     specialists: &Specialists,
+    limit: usize,
 ) -> (Vec<&'a Vec<UntrustedFiling>>, usize) {
     let flagged = |report: &Vec<UntrustedFiling>| {
         let negative = specialists.readers().into_iter().any(|(_, rules)| {
@@ -75,16 +94,22 @@ fn choose<'a>(
         .map(|r| (sha256_hex(format!("r5:{}", r[0].record_id).as_bytes()), r))
         .collect();
     others.sort_by(|a, b| a.0.cmp(&b.0));
-    let room = REPORTS.saturating_sub(chosen.len());
+    let room = limit.saturating_sub(chosen.len());
     chosen.extend(others.into_iter().take(room).map(|(_, r)| r));
     (chosen, flagged_count)
 }
 
 /// Each item's class: what went wrong by the footnotes (it vetoes), anything else that went
-/// wrong, and good signs.
-fn classes(specialists: &Specialists) -> BTreeMap<String, &'static str> {
+/// wrong, and good signs. Only the items of the specialists `wanted`.
+fn classes(
+    specialists: &Specialists,
+    wanted: impl Fn(&str) -> bool,
+) -> BTreeMap<String, &'static str> {
     let mut out = BTreeMap::new();
     for (name, rules) in specialists.readers() {
+        if !wanted(name) {
+            continue;
+        }
         for item in &rules.negative {
             let vetoes = name == FootnoteForensicsWorker::NAME;
             let class = if vetoes {
@@ -152,25 +177,31 @@ fn score(
 }
 
 /// Read the chosen reports with the keywords and, given one, the model; score both against
-/// the labels in `labels_path`; and list what nobody has labelled yet.
+/// the labels in `labels_path`; and list every pair with who reported it, and what nobody
+/// has labelled yet.
 pub async fn read_check(
     market: &FixtureMarket,
     specialists: &Specialists,
     official: &[String],
     labels_path: &Path,
     reader: Option<&ReaderModel>,
+    scope: Scope<'_>,
 ) -> Result<Value, String> {
+    let wanted = |name: &str| scope.specialist.is_none_or(|only| only == name);
+    if !specialists.readers().iter().any(|(name, _)| wanted(name)) {
+        return Err(format!("no specialist is called {:?}", scope.specialist));
+    }
     let reports = market.reports(official)?;
-    let (chosen, flagged) = choose(&reports, specialists);
+    let (chosen, flagged) = choose(&reports, specialists, scope.reports);
     let labelled = labels(labels_path)?;
-    let class_of = classes(specialists);
+    let class_of = classes(specialists, wanted);
     let (mut keywords, mut model) = (Pairs::new(), Pairs::new());
     let (mut stats, mut readings) = (ReadStats::default(), 0);
     let mut failed_by: BTreeMap<String, usize> = BTreeMap::new();
     for report in &chosen {
         for (name, rules) in specialists.readers() {
             let read = rules.counted(report);
-            if read.is_empty() {
+            if read.is_empty() || !wanted(name) {
                 continue;
             }
             for f in &read {
@@ -246,11 +277,27 @@ pub async fn read_check(
         }
     }
 
+    // Every pair a reader reported or a label calls true: who reported it, and the label.
+    let known = truth.values().flatten();
+    let all: BTreeSet<&(String, String)> =
+        (keywords.keys().chain(model.keys())).chain(known).collect();
+    let pairs: Vec<Value> = (all.into_iter())
+        .map(|key| {
+            let by: Vec<&str> = [("keywords", &keywords), ("model", &model)]
+                .into_iter()
+                .filter_map(|(who, pairs)| pairs.contains_key(key).then_some(who))
+                .collect();
+            json!({"record_id": key.0, "item": key.1, "class": class_of.get(&key.1),
+                   "stated": labelled.get(key), "by": by})
+        })
+        .collect();
+
     let mut readers = json!({"keywords": score(&keywords, &labelled, &truth, &class_of)});
     let mut out = json!({
         "reports": chosen.len(),
         "flagged_reports": flagged,
         "labels": labelled.len(),
+        "pairs": pairs,
         "unlabelled": unlabelled.into_values().collect::<Vec<_>>(),
     });
     if let Some(reader) = reader {
