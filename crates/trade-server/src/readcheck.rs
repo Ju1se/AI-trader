@@ -163,7 +163,8 @@ pub async fn read_check(
     let labelled = labels(labels_path)?;
     let class_of = classes(specialists);
     let (mut keywords, mut model) = (Pairs::new(), Pairs::new());
-    let (mut stats, mut readings, mut failed) = (ReadStats::default(), 0, 0);
+    let (mut stats, mut readings) = (ReadStats::default(), 0);
+    let mut failed_by: BTreeMap<String, usize> = BTreeMap::new();
     for report in &chosen {
         for (name, rules) in specialists.readers() {
             let read = rules.counted(report);
@@ -184,7 +185,9 @@ pub async fn read_check(
             readings += 1;
             // A section that tries to give orders is never sent: a miss, like a failure.
             if read.iter().any(|f| f.injection_flagged) {
-                failed += 1;
+                *failed_by
+                    .entry("instructions_in_the_text".into())
+                    .or_default() += 1;
                 continue;
             }
             match reader.read_one(name, rules, &read, false, &mut stats).await {
@@ -195,7 +198,7 @@ pub async fn read_check(
                         model.insert((q.record_id, q.term), q.quote);
                     }
                 }
-                Reading::NotRead(_) => failed += 1,
+                Reading::NotRead(why) => *failed_by.entry(why).or_default() += 1,
             }
         }
     }
@@ -256,14 +259,15 @@ pub async fn read_check(
             (Some(theirs), Some(keywords)) => theirs >= keywords,
             _ => true, // too few true cases to compare: precision decides, and says so
         };
-        // The fastest reply is a warm-up: the model was being loaded.
+        // The first reply is a warm-up: the model was being loaded.
         let mut seconds: Vec<f64> = stats.seconds.iter().skip(1).copied().collect();
         seconds.sort_by(f64::total_cmp);
         out["model"] = json!({
             "name": name,
             "template_sha256": reader.template_sha256(),
             "readings": readings,
-            "failed": failed,
+            "failed": failed_by.values().sum::<usize>(),
+            "failed_by": failed_by,
             "replies": stats.replies,
             "kept_from_before": stats.cached,
             "median_seconds": seconds.get(seconds.len() / 2),

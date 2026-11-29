@@ -1,9 +1,10 @@
 //! The specialists' reader (R5; Diagram 2 ROUTE and DELEGATE): a model reads the filings a
 //! specialist would read and reports what they state, each with a sentence copied from them.
 //! The code checks every quote before any formula uses it (`trade_research::check_findings`),
-//! and the numbers stay with the code. Replies are cached by the exact prompt, so one model
-//! reads one filing for one specialist once, and changing the text, the items or the
-//! template reads it again.
+//! and the numbers stay with the code. The model server holds every reply to one JSON shape
+//! (`findings_schema`). Replies are cached by the exact request, so one model reads one
+//! filing for one specialist once, and changing the text, the items, the template or the
+//! reply format reads it again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -12,6 +13,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use trade_adapters::{ChatMessage, ChatModel};
 use trade_core::{AsOfDate, ReadOnlyPitView, UntrustedFiling, sha256_hex};
 use trade_research::{
@@ -23,14 +25,42 @@ use crate::agent::{ModelPrice, json_object};
 /// The instructions, filled in per specialist.
 pub const TEMPLATE: &str = "prompts/reader.md";
 
+/// The shape every reply must take, held by the model server: a list of findings, each with
+/// its kind, item and quote. Whether the item is on the specialist's list, and the quote in
+/// the filing, is checked afterwards.
+pub fn findings_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {"type": "string", "enum": ["negative", "positive"]},
+                        "item": {"type": "string"},
+                        "quote": {"type": "string"},
+                    },
+                    "required": ["kind", "item", "quote"],
+                    "additionalProperties": false,
+                },
+            },
+        },
+        "required": ["findings"],
+        "additionalProperties": false,
+    })
+}
+
 /// One reply as kept: what the model said to one prompt, and what it took. `findings` is
 /// `None` when the reply was not the JSON asked for; at temperature 0 asking again gives the
-/// same, so that is kept too.
+/// same, so that is kept too, with the start of the reply for whoever looks into why.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Cached {
     key: String,
     model: String,
     findings: Option<Vec<RawFinding>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unreadable: Option<String>,
     prompt_tokens: u64,
     completion_tokens: u64,
     seconds: f64,
@@ -110,7 +140,8 @@ pub struct ReaderModel {
 }
 
 impl ReaderModel {
-    /// The instructions are read from `prompts/reader.md` under `root`.
+    /// The instructions are read from `prompts/reader.md` under `root`; replies are held to
+    /// `findings_schema`.
     pub fn load(
         root: &Path,
         model: ChatModel,
@@ -121,7 +152,7 @@ impl ReaderModel {
         let template =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Self {
-            model,
+            model: model.with_json_schema("findings", findings_schema()),
             price,
             template,
             cache,
@@ -173,8 +204,9 @@ impl ReaderModel {
         stats: &mut ReadStats,
     ) -> Reading {
         let messages = self.messages(specialist, rules, read, negatives_only);
-        let prompt = serde_json::to_string(&(self.model.name(), &messages)).unwrap_or_default();
-        let key = sha256_hex(prompt.as_bytes());
+        let format = self.model.response_format();
+        let request = serde_json::to_string(&(self.model.name(), format, &messages));
+        let key = sha256_hex(request.unwrap_or_default().as_bytes());
         let cached = match self.cache.get(&key) {
             Some(cached) => {
                 stats.cached += 1;
@@ -200,10 +232,18 @@ impl ReaderModel {
                 stats.replies += 1;
                 stats.seconds.push(seconds);
                 stats.usd += self.price.usd(prompt_tokens, completion_tokens, seconds);
+                let (findings, unreadable) = match findings_in(&reply.content) {
+                    Ok(findings) => (Some(findings), None),
+                    Err(why) => {
+                        let start: String = reply.content.chars().take(300).collect();
+                        (None, Some(format!("{why}: {start}")))
+                    }
+                };
                 let cached = Cached {
                     key,
                     model: self.model.name().into(),
-                    findings: findings_in(&reply.content).ok(),
+                    findings,
+                    unreadable,
                     prompt_tokens,
                     completion_tokens,
                     seconds,
@@ -274,6 +314,8 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[1].quote, "");
         assert!(findings_in("no findings here").is_err());
+        // What qwen3:8b answered when only asked for JSON and it found nothing: not a reading.
+        assert!(findings_in("{\n\n}").is_err());
 
         let path = std::env::temp_dir().join(format!("readings-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -281,6 +323,7 @@ mod tests {
             key: key.into(),
             model: "m".into(),
             findings: Some(Vec::new()),
+            unreadable: None,
             prompt_tokens: 1,
             completion_tokens: 1,
             seconds,

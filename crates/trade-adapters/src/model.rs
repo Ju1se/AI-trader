@@ -48,6 +48,8 @@ pub struct ChatModel {
     model: String,
     api_key: Option<String>,
     max_tokens: u32,
+    /// The shape a reply must take: any JSON object, unless a schema is set.
+    response_format: Value,
 }
 
 impl ChatModel {
@@ -65,6 +67,7 @@ impl ChatModel {
             api_key,
             // Reasoning models think before they answer: leave room for both.
             max_tokens: 4096,
+            response_format: json!({"type": "json_object"}),
         })
     }
 
@@ -74,18 +77,35 @@ impl ChatModel {
         self
     }
 
+    /// The same model with its replies held to `schema` by the server, not only asked for in
+    /// the prompt. Told only "JSON", qwen3:8b on Ollama answered `{}` for half the readings
+    /// where it found nothing to report.
+    pub fn with_json_schema(mut self, name: &str, schema: Value) -> Self {
+        self.response_format = json!({
+            "type": "json_schema",
+            "json_schema": {"name": name, "schema": schema, "strict": true},
+        });
+        self
+    }
+
     pub fn name(&self) -> &str {
         &self.model
     }
 
-    /// One reply, requested as a single JSON object at temperature 0.
+    /// The reply format sent with every request: part of what a reply depends on.
+    pub fn response_format(&self) -> &Value {
+        &self.response_format
+    }
+
+    /// One reply, requested as a single JSON object (held to the schema, if one is set) at
+    /// temperature 0.
     pub async fn complete_json(&self, messages: &[ChatMessage]) -> Result<Reply, String> {
         let body = json!({
             "model": self.model,
             "messages": messages,
             "temperature": 0,
             "max_tokens": self.max_tokens,
-            "response_format": {"type": "json_object"},
+            "response_format": self.response_format,
         });
         let mut request = self.http.post(&self.endpoint).json(&body);
         if let Some(key) = &self.api_key {

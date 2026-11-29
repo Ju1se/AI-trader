@@ -1,8 +1,9 @@
 //! The specialists' reader end to end (R5): a scripted model behind a real HTTP endpoint
 //! reads the demo filings for the research-only task type. Checked: a finding the keywords
 //! cannot make changes the verdict, beside the keywords' own reading; the filing that tries
-//! to give orders is never sent; the same research again reads nothing and costs nothing
-//! but verification; and `read-check` scores both readers against labels.
+//! to give orders is never sent; every request holds the reply to the findings schema; the
+//! same research again reads nothing and costs nothing but verification; and `read-check`
+//! scores both readers against labels and counts failed readings by why.
 
 mod common;
 
@@ -23,24 +24,36 @@ use trade_server::{Harness, REBALANCE, RESEARCH, Step, load_task_types};
 const CAT_SENTENCE: &str =
     "Dealer network scale advantage supported resilient aftermarket revenue and debt reduction.";
 
-/// Every prompt the model was sent.
+/// Every prompt the model was sent, and the reply format each asked for.
 #[derive(Clone, Default)]
 struct Script {
     prompts: Arc<Mutex<Vec<String>>>,
+    formats: Arc<Mutex<Vec<Value>>>,
 }
 
 /// The footnote specialist reading CAT_IND reports a material weakness, quoting a real
-/// sentence; every other reading states nothing.
+/// sentence; the moat specialist reading BRK_VAL answers `{}`, as a model told only "JSON"
+/// did; every other reading states nothing.
 async fn reply(State(script): State<Script>, Json(body): Json<Value>) -> Json<Value> {
     let messages = body["messages"].to_string();
     script.prompts.lock().unwrap().push(messages.clone());
+    script
+        .formats
+        .lock()
+        .unwrap()
+        .push(body["response_format"].clone());
     let cat = messages.contains("footnote_forensics") && messages.contains("Company CAT_IND");
+    let brk = messages.contains("the moat specialist") && messages.contains("Company BRK_VAL");
     let findings = if cat {
         json!([{"kind": "negative", "item": "material weakness", "quote": CAT_SENTENCE}])
     } else {
         json!([])
     };
-    let content = json!({ "findings": findings }).to_string();
+    let content = if brk {
+        "{\n\n}".to_string()
+    } else {
+        json!({ "findings": findings }).to_string()
+    };
     Json(json!({
         "choices": [{"message": {"role": "assistant", "content": content}}],
         "usage": {"prompt_tokens": 1000, "completion_tokens": 50},
@@ -110,6 +123,12 @@ async fn a_model_reads_for_the_specialists_beside_the_keywords() {
     // The filing that tries to give orders was never sent; the keywords read it.
     let prompts = script.prompts.lock().unwrap().clone();
     assert!(!prompts.is_empty() && prompts.iter().all(|p| !p.contains("DISP_CORP")));
+    // Every reply was held to the findings schema, not only asked for in the prompt.
+    let formats = script.formats.lock().unwrap().clone();
+    let schema = |f: &Value| {
+        f["type"] == "json_schema" && f["json_schema"]["schema"]["required"] == json!(["findings"])
+    };
+    assert!(formats.len() == prompts.len() && formats.iter().all(schema));
     let decisions = h.store.evaluations(&first).await.unwrap();
     let disp = decisions.iter().find(|d| d.ticker == "DISP_CORP").unwrap();
     let note = "read_by:keywords:instructions_in_the_text".to_string();
@@ -169,12 +188,15 @@ async fn read_check_scores_both_readers_against_the_labels() {
     assert_eq!(vetoing("scripted-reader")["precision"], 0.0);
     assert_eq!(vetoing("keywords")["recall_insufficient_sample"], true);
     assert_eq!(out["model"]["meets_the_bar"]["vetoing_negative"], false);
-    // Eight reports, three specialists each; DISP_CORP's three readings are never sent.
+    // Eight reports, three specialists each; DISP_CORP's three readings are never sent, and
+    // the `{}` for BRK_VAL's moat is no reading.
     assert_eq!(
         (&out["reports"], &out["model"]["readings"]),
         (&json!(8), &json!(24))
     );
-    assert_eq!(out["model"]["failed"], 3);
+    assert_eq!(out["model"]["failed"], 4);
+    let why = json!({"instructions_in_the_text": 3, "unreadable_reply": 1});
+    assert_eq!(out["model"]["failed_by"], why);
     // What nobody has labelled is listed, with the sentence that shows it.
     let unlabelled = out["unlabelled"].as_array().unwrap();
     let insider = unlabelled
