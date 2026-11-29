@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use trade_adapters::{ChatMessage, ChatModel};
+use trade_adapters::{ChatMessage, ChatModel, Reply};
 use trade_core::{AsOfDate, ReadOnlyPitView, UntrustedFiling, sha256_hex};
 use trade_research::{
     FilingRules, ModelReadings, RawFinding, Reading, Specialists, check_findings,
@@ -63,11 +63,32 @@ struct Cached {
     unreadable: Option<String>,
     prompt_tokens: u64,
     completion_tokens: u64,
+    /// How many tokens the reply was allowed; replies kept before this was recorded had 8,192.
+    #[serde(default = "first_limit")]
+    max_tokens: u32,
     seconds: f64,
 }
 
+fn first_limit() -> u32 {
+    8_192
+}
+
+impl Cached {
+    fn readable(&self) -> bool {
+        self.findings.is_some()
+    }
+
+    /// An unreadable reply that used every token it was allowed, when more are allowed now:
+    /// the one case where asking again can give a different answer.
+    fn cut_off_below(&self, limit: u32) -> bool {
+        let used_all = self.completion_tokens >= u64::from(self.max_tokens);
+        self.findings.is_none() && used_all && limit > self.max_tokens
+    }
+}
+
 /// Replies by key, in memory and, for a data folder, appended to a file one line at a time,
-/// under a lock, so tasks running side by side lose none. The first reply for a key stands.
+/// under a lock, so tasks running side by side lose none. The first readable reply for a key
+/// stands; an unreadable one gives way to a later reply.
 pub struct ReadingCache {
     file: Option<PathBuf>,
     replies: Mutex<BTreeMap<String, Cached>>,
@@ -88,7 +109,9 @@ impl ReadingCache {
             for line in text.lines().filter(|l| !l.trim().is_empty()) {
                 let cached: Cached =
                     serde_json::from_str(line).map_err(|e| format!("{}: {e}", path.display()))?;
-                replies.entry(cached.key.clone()).or_insert(cached);
+                if !replies.get(&cached.key).is_some_and(Cached::readable) {
+                    replies.insert(cached.key.clone(), cached);
+                }
             }
         }
         Ok(Self {
@@ -103,7 +126,7 @@ impl ReadingCache {
 
     fn put(&self, cached: Cached) -> Result<(), String> {
         let mut replies = self.replies.lock().map_err(|e| e.to_string())?;
-        if replies.contains_key(&cached.key) {
+        if replies.get(&cached.key).is_some_and(Cached::readable) {
             return Ok(());
         }
         if let Some(path) = &self.file {
@@ -131,12 +154,25 @@ pub struct ReadStats {
     pub usd: f64,
 }
 
+/// One specialist's question: its name, its items, what they mean, and whether to report
+/// only what went wrong.
+#[derive(Clone, Copy)]
+pub struct Ask<'a> {
+    pub specialist: &'a str,
+    pub rules: &'a FilingRules,
+    pub meanings: &'a BTreeMap<String, String>,
+    pub negatives_only: bool,
+}
+
 /// The model that reads for the specialists, its price, its instructions and its cache.
 pub struct ReaderModel {
     pub model: ChatModel,
     pub price: ModelPrice,
     template: String,
     cache: ReadingCache,
+    /// Set when the reader is not a server to call: prompts are left in this folder and the
+    /// replies are read from it (see [`ReaderModel::answered_from`]).
+    replies: Option<PathBuf>,
 }
 
 impl ReaderModel {
@@ -156,7 +192,18 @@ impl ReaderModel {
             price,
             template,
             cache,
+            replies: None,
         })
+    }
+
+    /// The same reader, answered out of band: by a person, or by a model that cannot be
+    /// called as a server. Each prompt without a reply is written to `folder` as
+    /// `<key>.prompt.txt`, and the reading waits; once `<key>.reply.json` is there it is
+    /// read as the model's reply, checked and kept like any other. The model is never
+    /// called, and such replies are not metered.
+    pub fn answered_from(mut self, folder: PathBuf) -> Self {
+        self.replies = Some(folder);
+        self
     }
 
     /// Which instructions these are, for the record.
@@ -164,24 +211,22 @@ impl ReaderModel {
         sha256_hex(self.template.as_bytes())
     }
 
-    fn messages(
-        &self,
-        specialist: &str,
-        rules: &FilingRules,
-        read: &[&UntrustedFiling],
-        negatives_only: bool,
-    ) -> Vec<ChatMessage> {
+    fn messages(&self, ask: Ask<'_>, read: &[&UntrustedFiling]) -> Vec<ChatMessage> {
+        // An item with a meaning is listed with it: what states it, and what does not count.
         let items = |terms: &[String]| -> String {
-            let lines: Vec<String> = terms.iter().map(|t| format!("- {t}")).collect();
-            lines.join("\n")
+            let line = |t: &String| match ask.meanings.get(t) {
+                Some(meaning) => format!("- {t}: {meaning}"),
+                None => format!("- {t}"),
+            };
+            terms.iter().map(line).collect::<Vec<_>>().join("\n")
         };
-        let positive = if negatives_only {
+        let positive = if ask.negatives_only {
             "(none: report only what went wrong)".to_string()
         } else {
-            items(&rules.positive)
+            items(&ask.rules.positive)
         };
-        let instructions = (self.template.replace("{specialist}", specialist))
-            .replace("{negative_items}", &items(&rules.negative))
+        let instructions = (self.template.replace("{specialist}", ask.specialist))
+            .replace("{negative_items}", &items(&ask.rules.negative))
             .replace("{positive_items}", &positive);
         let ticker = read.first().map_or("", |f| f.ticker.as_str());
         let sections: Vec<String> = read.iter().map(|f| f.to_xml_envelope()).collect();
@@ -194,30 +239,50 @@ impl ReaderModel {
     }
 
     /// One specialist's reading of one company's filings: from the cache, or one reply,
-    /// asked again once only if the model could not be reached.
+    /// asked again once only if the model could not be reached. With `stop` set, a limit is
+    /// used up: what the cache holds is still read, and nothing new is asked.
     pub async fn read_one(
         &self,
-        specialist: &str,
-        rules: &FilingRules,
+        ask: Ask<'_>,
         read: &[&UntrustedFiling],
-        negatives_only: bool,
+        stop: Option<&str>,
         stats: &mut ReadStats,
     ) -> Reading {
-        let messages = self.messages(specialist, rules, read, negatives_only);
+        let messages = self.messages(ask, read);
         let format = self.model.response_format();
         let request = serde_json::to_string(&(self.model.name(), format, &messages));
         let key = sha256_hex(request.unwrap_or_default().as_bytes());
-        let cached = match self.cache.get(&key) {
+        let max_tokens = self.model.max_tokens();
+        let kept = (self.cache.get(&key)).filter(|c| !c.cut_off_below(max_tokens));
+        let cached = match kept {
             Some(cached) => {
                 stats.cached += 1;
                 cached
             }
             None => {
                 let started = Instant::now();
-                let mut reply = self.model.complete_json(&messages).await;
-                if matches!(&reply, Err(e) if e.starts_with("model_unreachable")) {
-                    reply = self.model.complete_json(&messages).await;
-                }
+                let reply = match &self.replies {
+                    Some(folder) => match left_reply(folder, &key, &messages) {
+                        Some(content) => Ok(Reply {
+                            content,
+                            prompt_tokens: 0,
+                            completion_tokens: 0,
+                        }),
+                        None => return Reading::NotRead("waiting_for_a_reply".into()),
+                    },
+                    None => {
+                        if let Some(limit) = stop {
+                            return Reading::NotRead(format!("stopped_by_limit:{limit}"));
+                        }
+                        let first = self.model.complete_json(&messages).await;
+                        match first {
+                            Err(e) if e.starts_with("model_unreachable") => {
+                                self.model.complete_json(&messages).await
+                            }
+                            reply => reply,
+                        }
+                    }
+                };
                 let reply = match reply {
                     Ok(reply) => reply,
                     // Not kept: the model may answer next time.
@@ -246,6 +311,7 @@ impl ReaderModel {
                     unreadable,
                     prompt_tokens,
                     completion_tokens,
+                    max_tokens,
                     seconds,
                 };
                 if let Err(why) = self.cache.put(cached.clone()) {
@@ -255,13 +321,15 @@ impl ReaderModel {
             }
         };
         match cached.findings {
-            Some(raw) => check_findings(&raw, rules, read),
+            Some(raw) => check_findings(&raw, ask.rules, read),
             None => Reading::NotRead("unreadable_reply".into()),
         }
     }
 
     /// Every examined company's latest official filings, read for every specialist. A
     /// report with any section that tries to give instructions goes to the keywords whole.
+    /// `limit_reached` is asked before each reading, with what the round has taken so far:
+    /// once it names a limit, the model is asked nothing more and the keywords read the rest.
     pub async fn read_all(
         &self,
         specialists: &Specialists,
@@ -269,27 +337,80 @@ impl ReaderModel {
         as_of: &AsOfDate,
         examine: &BTreeSet<&str>,
         negatives_only: bool,
+        limit_reached: &(dyn Fn(&ReadStats) -> Option<String> + Sync),
     ) -> Result<(ModelReadings, ReadStats), String> {
         let mut readings = ModelReadings::new(self.model.name(), negatives_only);
         let mut stats = ReadStats::default();
         for ticker in examine {
             let filings = view.get_pit_filings(ticker, as_of)?;
-            for (name, rules) in specialists.readers() {
+            for (specialist, rules) in specialists.readers() {
                 let read = rules.counted(&filings);
                 if read.is_empty() {
                     continue;
                 }
+                let ask = Ask {
+                    specialist,
+                    rules,
+                    meanings: &specialists.meanings,
+                    negatives_only,
+                };
                 let reading = if read.iter().any(|f| f.injection_flagged) {
                     Reading::NotRead("instructions_in_the_text".into())
                 } else {
-                    (self.read_one(name, rules, &read, negatives_only, &mut stats)).await
+                    let stop = limit_reached(&stats);
+                    (self.read_one(ask, &read, stop.as_deref(), &mut stats)).await
                 };
                 stats.not_read += usize::from(matches!(reading, Reading::NotRead(_)));
-                readings.insert(name, &read, reading);
+                readings.insert(specialist, &read, reading);
             }
         }
         Ok((readings, stats))
     }
+}
+
+/// The reply to `key` that was left in `folder`, as `<key>.reply.json`. Without one, the
+/// prompt is written there as `<key>.prompt.txt` for whoever answers: the instructions, then
+/// the filing, in lines short enough to read.
+fn left_reply(folder: &Path, key: &str, messages: &[ChatMessage]) -> Option<String> {
+    if let Ok(reply) = std::fs::read_to_string(folder.join(format!("{key}.reply.json"))) {
+        return Some(reply);
+    }
+    let prompt = folder.join(format!("{key}.prompt.txt"));
+    if !prompt.exists() {
+        let parts: Vec<String> = (messages.iter())
+            .map(|m| format!("===== {} =====\n{}", m.role, wrapped(&m.content, 160)))
+            .collect();
+        let written = std::fs::create_dir_all(folder)
+            .and_then(|()| std::fs::write(&prompt, parts.join("\n")));
+        if let Err(why) = written {
+            eprintln!("prompt not written: {}: {why}", prompt.display());
+        }
+    }
+    None
+}
+
+/// `text` in lines of at most `width` characters, broken at spaces. A filing section is one
+/// line of thousands of characters, which nothing that reads by lines can take in. Quotes
+/// are compared by letters and digits, so where a line breaks does not matter.
+fn wrapped(text: &str, width: usize) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let mut length = 0;
+        for word in line.split(' ') {
+            let size = word.chars().count();
+            if length > 0 && length + 1 + size > width {
+                out.push('\n');
+                length = 0;
+            } else if length > 0 {
+                out.push(' ');
+                length += 1;
+            }
+            out.push_str(word);
+            length += size;
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// The findings in a reply: `{"findings": [{"kind", "item", "quote"}, ...]}`.
@@ -326,6 +447,7 @@ mod tests {
             unreadable: None,
             prompt_tokens: 1,
             completion_tokens: 1,
+            max_tokens: 8_192,
             seconds,
         };
         let cache = ReadingCache::file(path.clone()).unwrap();
@@ -337,6 +459,34 @@ mod tests {
         assert!(again.get("b").is_some() && again.get("c").is_none());
         let lines = std::fs::read_to_string(&path).unwrap().lines().count();
         assert_eq!(lines, 2);
+
+        // An unreadable reply gives way to a later one, in memory and when read back. It is
+        // asked again only if it used every token it had and more are allowed now.
+        let cut_off = Cached {
+            findings: None,
+            completion_tokens: 8_192,
+            ..entry("c", 4.0)
+        };
+        assert!(cut_off.cut_off_below(16_384) && !cut_off.cut_off_below(8_192));
+        let garbled = Cached {
+            completion_tokens: 700,
+            ..cut_off.clone()
+        };
+        assert!(!garbled.cut_off_below(16_384));
+        assert!(!entry("a", 1.0).cut_off_below(16_384));
+        cache.put(cut_off).unwrap();
+        cache.put(entry("c", 5.0)).unwrap();
+        cache.put(entry("c", 6.0)).unwrap(); // readable now: this one stands
+        assert_eq!(cache.get("c").unwrap().seconds, 5.0);
+        let again = ReadingCache::file(path.clone()).unwrap();
+        assert_eq!(again.get("c").unwrap().seconds, 5.0);
+        // A line kept before the limit was recorded reads as 8,192.
+        let old = r#"{"key":"k","model":"m","findings":null,"prompt_tokens":1,"completion_tokens":8192,"seconds":1.0}"#;
+        assert!(
+            serde_json::from_str::<Cached>(old)
+                .unwrap()
+                .cut_off_below(9_000)
+        );
         std::fs::remove_file(&path).unwrap();
     }
 }

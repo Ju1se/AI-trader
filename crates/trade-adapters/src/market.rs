@@ -247,10 +247,24 @@ fn untrusted(f: &Filing) -> Result<UntrustedFiling, String> {
 
 /// One snapshot row: the security's name and delisting, the financials' market, industry
 /// and figures, and the price as of that date.
+///
+/// A price row that carries a market value makes valuation follow the price. That value was
+/// worked out with the report on file on the row's own day, which between a new report and
+/// the next price row is the report before. So the snapshot values its own report at the
+/// row's close: this year's earnings are never set against last year's debt and shares.
 fn snapshot_of(s: &Security, f: &Financial, p: &Price) -> Result<PitSecuritySnapshot, String> {
     let mut row = s.rest.clone();
     row.extend(f.rest.clone());
     row.extend(p.rest.clone());
+    let number = |from: &Map<String, Value>, key: &str| from.get(key).and_then(Value::as_f64);
+    let close_and_shares = number(&p.rest, "close_price").zip(number(&f.rest, "shares_out"));
+    if let (true, Some((close, shares))) = (p.rest.contains_key("market_cap"), close_and_shares) {
+        let market_cap = close * shares;
+        let net_debt =
+            number(&f.rest, "total_debt").unwrap_or(0.0) - number(&f.rest, "cash").unwrap_or(0.0);
+        row.insert("market_cap".into(), market_cap.into());
+        row.insert("enterprise_value".into(), (market_cap + net_debt).into());
+    }
     for (key, value) in [
         ("ticker", Value::from(s.ticker.as_str())),
         ("list_date", Value::from(s.list_date.as_str())),

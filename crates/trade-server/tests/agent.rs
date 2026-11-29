@@ -148,10 +148,10 @@ async fn the_model_drives_the_task_to_delivery_and_learns_from_refusals() {
     let draft = h.store.latest_draft(&task).await.unwrap().unwrap();
     assert_eq!(draft.weights["CAT_IND"].bps(), 3500);
 
-    // Turns: research's three per examined security, one per model reply, and one per
-    // approved action sent, since every gate decision counts.
+    // Turns: one per model reply and one per approved action sent, since every gate
+    // decision counts. The round of research is one of the replies, whatever its size.
     let done = h.task(&task).await.unwrap();
-    assert_eq!(done.turns_used, 21 + 6 + 2);
+    assert_eq!(done.turns_used, 6 + 2);
     assert_eq!(done.consecutive_denials, 0);
 }
 
@@ -207,7 +207,7 @@ async fn reads_go_through_the_gate() {
     // Refusals count; a read that goes through clears the run of them.
     let now = h.task(&task).await.unwrap();
     assert_eq!(now.consecutive_denials, 0);
-    assert_eq!(now.turns_used, 21 + 5);
+    assert_eq!(now.turns_used, 5);
     // The status the model sees lists what was written, not each read.
     assert!(!script.last_prompt().contains("read_pit_"));
 }

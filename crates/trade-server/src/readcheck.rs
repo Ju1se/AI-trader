@@ -17,7 +17,7 @@ use trade_adapters::FixtureMarket;
 use trade_core::{UntrustedFiling, sha256_hex};
 use trade_research::{FootnoteForensicsWorker, Reading, Specialists};
 
-use crate::reader::{ReadStats, ReaderModel};
+use crate::reader::{Ask, ReadStats, ReaderModel};
 
 /// How many reports are read: every one a rule flags, then a fixed sample up to this.
 const REPORTS: usize = 40;
@@ -60,9 +60,11 @@ fn choose<'a>(
             read.iter()
                 .any(|f| rules.negative.iter().any(|t| f.states_term_ci(t)))
         });
+        // As written, not by letters alone as quotes are compared: the reports this picks
+        // must stay the ones already read.
         let ineffective = report
             .iter()
-            .any(|f| f.section == "controls" && f.contains_quote("not effective"));
+            .any(|f| f.section == "controls" && f.says("not effective"));
         negative || ineffective
     };
     let (mut chosen, others): (Vec<_>, Vec<_>) = reports.iter().partition(|r| flagged(r));
@@ -190,7 +192,13 @@ pub async fn read_check(
                     .or_default() += 1;
                 continue;
             }
-            match reader.read_one(name, rules, &read, false, &mut stats).await {
+            let ask = Ask {
+                specialist: name,
+                rules,
+                meanings: &specialists.meanings,
+                negatives_only: false,
+            };
+            match reader.read_one(ask, &read, None, &mut stats).await {
                 Reading::Read {
                     positive, negative, ..
                 } => {

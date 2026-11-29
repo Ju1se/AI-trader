@@ -37,10 +37,11 @@ impl PriceHistory {
             .product()
     }
 
-    /// The close on `date`, or the last one before it, or the first one there is.
+    /// The close on `date` or the last one before it; zero when the prices start later. A
+    /// later close is never given for an earlier day.
     pub fn close_on(&self, date: &str) -> f64 {
         let before = self.days.partition_point(|d| d.date.as_str() <= date);
-        let day = self.days.get(before.saturating_sub(1));
+        let day = before.checked_sub(1).and_then(|at| self.days.get(at));
         day.map_or(0.0, |d| d.close)
     }
 }
@@ -147,6 +148,8 @@ mod tests {
         assert_eq!(history.split_factor("2024-01-31"), 3.0);
         assert_eq!(history.split_factor("2024-02-26"), 1.0);
         assert_eq!(history.close_on("2024-02-25"), 58.52);
+        // Before the first day there is no price, not a later one.
+        assert_eq!(history.close_on("2024-02-01"), 0.0);
         assert!(parse_chart(&json!({"chart": {"error": "nope", "result": null}})).is_err());
     }
 }

@@ -117,6 +117,40 @@ skip_sections = ["risk_factors"] # their words are about what might happen
 missing_without_filings = 0.25
 confidence_floor = 0.10
 
+# What each item means, for a model that reads for the specialists (R5): when a report
+# states it, and what does not count. The keywords match the names alone. These are the
+# rules the reading labels in fixtures/reading_labels.jsonl were made by.
+[specialists.meanings]
+"pricing power" = "the company raised or held its prices without losing volume, as a reported fact (for example favorable price realization). Low prices, or 'price leadership' meaning cheapness, do not count"
+"switching cost" = "customers face a stated cost or lock-in if they leave (long contracts, integration, their data). Selling by subscription alone does not count"
+"network effect" = "the product is stated to become more valuable as more users or participants join. A distribution, store or logistics network does not count"
+"high retention" = "a stated renewal, retention or repeat rate, or churn reported as low. An aim to build loyalty does not count"
+"installed base" = "products already in use at customers that the company says bring it service, parts or upgrade revenue. A count of customers or stores does not count"
+"scale advantage" = "a cost or bargaining advantage the company attributes to its size. Being large, the largest or 'at scale' does not count by itself"
+"margin compression" = "a gross or operating margin lower than the year before by a percentage point or more, or one the company itself describes as having declined. A warning that margins may come under pressure does not count"
+"commoditized" = "the company describes its own current products as commoditized or undifferentiated. Products it has exited do not count"
+"price war" = "price cutting by the company or its competitors that it reports hurt its results. Competition on price described in general does not count"
+"customer churn" = "customers or subscribers lost, reported as a number or as a cause of lower revenue"
+"lost market share" = "market share the company reports as having declined"
+"roic-linked" = "executive pay or capital decisions stated to be tied to return on invested capital. A return figure alone does not count"
+"disciplined buyback" = "a stated rule for repurchases (only to offset dilution, only when the price is attractive, only after other needs). An amount repurchased does not count by itself"
+"insider purchase" = "officers or directors bought the company's shares, as reported"
+"debt reduction" = "debt repaid, or total debt lower than the year before, as reported. An expense from retiring debt early, mentioned alone, does not count"
+"dividend growth" = "the dividend per share was raised. Dividends paid, without an increase, do not count"
+"overpaid acquisition" = "an acquisition the company wrote down, or says it paid too much for. Closing or selling a business does not count by itself"
+"goodwill impairment" = "a goodwill impairment charge recorded in the fiscal year the report is for. A charge of an earlier year shown for comparison, and the accounting policy for testing goodwill, do not count"
+"aggressive dilution" = "the share count rose materially through issuance or stock pay, as reported"
+"insider selling" = "officers or directors sold the company's shares, as reported"
+"related-party" = "transactions with related parties (officers, directors, their firms or families) that took place. Having a policy on them does not count"
+"unqualified audit" = "the auditor's opinion is stated as unqualified, or as presenting fairly in all material respects, on the financial statements or on internal control. That an audit took place does not count"
+"conservative accounting" = "a stated choice of the more cautious accounting treatment where there was a choice"
+"cash conversion" = "operating cash flow at or above net income, or a cash conversion rate, as reported. Cash flow covering capital spending or dividends does not count"
+"restatement" = "previously issued financial statements corrected for an error. Recasting segments or reclassifying prior periods to a new presentation does not count"
+"material weakness" = "a material weakness in internal control over financial reporting that existed during the fiscal year the report is for, whether or not remediated by its end. The auditor's description of what an audit looks for does not count"
+"sec investigation" = "an investigation or enforcement action by the U.S. Securities and Exchange Commission. Other regulators and other countries' authorities do not count"
+"bill-and-hold" = "revenue recognized on goods billed to a customer but not yet shipped"
+"going concern" = "substantial doubt, stated by management or the auditor, about the company's ability to continue as a going concern"
+
 # The backtest uses the markets and factor settings above. Each rebalance date is held until
 # the next one, so N dates give N-1 periods and the last date only settles the last period.
 [backtest]

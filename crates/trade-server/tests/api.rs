@@ -9,7 +9,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use trade_server::App;
+use trade_adapters::PaperBroker;
+use trade_core::RiskTier;
+use trade_server::{App, DRAFT_TOOL, PAPER_BROKER_KEY};
 
 async fn app(dev: bool) -> (App, Router) {
     let app = App::new(common::harness().await, dev);
@@ -814,4 +816,43 @@ async fn only_the_person_who_took_over_settles_an_action() {
         (status, code(&body).as_deref()),
         (StatusCode::CONFLICT, Some("not_handed_off"))
     );
+}
+
+/// An approval shows the tier of the task type version its own task runs under. The draft
+/// is R2 when the task starts; a later version, today's default, makes it R3. The approval
+/// asked for under the first still reads R2.
+#[tokio::test]
+async fn an_approval_shows_the_tier_of_its_own_task_type_version() {
+    let path = std::env::temp_dir().join(format!("trade-tier-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let db = path.to_string_lossy().to_string();
+    let (broker, key) = (PaperBroker::new(PAPER_BROKER_KEY), Some(PAPER_BROKER_KEY));
+    let origins = ["http://localhost:3000".to_string()];
+
+    let first = common::harness_on(&db, broker.clone(), key, |_| {}).await;
+    let router = App::new(first, false).router(&origins);
+    let id = create(&router, Some("2026-02-10")).await;
+    let step = advance(&router, &id).await;
+    let approval = step["step"]["approval_id"].as_str().unwrap().to_string();
+
+    let later = common::harness_on(&db, broker, key, |t| {
+        t.allowed_tools.insert(DRAFT_TOOL.into(), RiskTier::R3);
+        t.version.push_str("-next");
+    })
+    .await;
+    let router = App::new(later, false).router(&origins);
+    let path_of = format!("/v1/approvals/{approval}");
+    let (status, view) = call(&router, "GET", &path_of, Some("bob"), None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["tier"], "R2", "{view}");
+    let (_, detail) = call(
+        &router,
+        "GET",
+        &format!("/v1/tasks/{id}"),
+        Some("bob"),
+        None,
+    )
+    .await;
+    assert_eq!(detail["approvals"][0]["tier"], "R2", "{detail}");
+    std::fs::remove_file(&path).unwrap();
 }

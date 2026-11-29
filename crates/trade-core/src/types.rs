@@ -321,12 +321,23 @@ impl UntrustedFiling {
         self.sentence_stating(term).is_some()
     }
 
-    /// Whether `quote` is in the text, compared the way a person compares two passages:
-    /// case, runs of white space, curly quotes and the escapes of [`Self::to_xml_envelope`]
-    /// do not matter. A model quotes from the envelope; this checks it read what it says.
+    /// Whether the text holds `phrase` with its words and marks as written, whatever the case
+    /// and the spacing: "not effective" is in "was NOT  effective", and "noteffective" is not.
+    pub fn says(&self, phrase: &str) -> bool {
+        let words: Vec<String> = (self.content.split_whitespace())
+            .map(str::to_lowercase)
+            .collect();
+        words.join(" ").contains(&phrase.to_lowercase())
+    }
+
+    /// Whether `quote` is in the text, compared by letters and digits alone: case, spacing,
+    /// punctuation, the variants of quotes and dashes, and the escapes of
+    /// [`Self::to_xml_envelope`] do not matter. A model quotes from the envelope and tidies
+    /// as it copies ("volume , the" becomes "volume, the", a curly apostrophe a straight
+    /// one); this checks it read what it says, not how it typed it.
     pub fn contains_quote(&self, quote: &str) -> bool {
-        let quote = normalized(quote);
-        !quote.is_empty() && normalized(&self.content).contains(&quote)
+        let quote = letters_and_digits(quote);
+        !quote.is_empty() && letters_and_digits(&self.content).contains(&quote)
     }
 
     /// The first sentence that states `term` (see [`Self::states_term_ci`]), as written.
@@ -369,19 +380,20 @@ impl UntrustedFiling {
     }
 }
 
-/// Lower case, straight quotes, the envelope's escapes undone, white space collapsed.
-fn normalized(text: &str) -> String {
-    let unescaped = (text.replace("&lt;", "<").replace("&gt;", ">")).replace("&amp;", "&");
-    let straight: String = unescaped
+/// The letters and digits of `text` in lower case, with the envelope's escapes undone first
+/// (twice over, for a text that already held one). Every escape stands for a mark that is
+/// neither, so it is simply dropped. Two passages, or two names such as "related-party" and
+/// "related party", are the same when these are.
+pub fn letters_and_digits(text: &str) -> String {
+    let mut plain = text.replace("&amp;", "&").replace("&amp;", "&");
+    for escape in ["&lt;", "&gt;", "&quot;", "&apos;", "&#39;"] {
+        plain = plain.replace(escape, " ");
+    }
+    plain
         .chars()
-        .map(|c| match c {
-            '\u{2018}' | '\u{2019}' => '\'',
-            '\u{201C}' | '\u{201D}' => '"',
-            c => c,
-        })
-        .collect();
-    let words: Vec<&str> = straight.split_whitespace().collect();
-    words.join(" ").to_lowercase()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// Rounded to four decimals, the precision every score and weight is reported in.
@@ -408,6 +420,28 @@ mod tests {
         assert!(f.contains_quote("R&amp;D &lt;rose&gt;."));
         assert!(!f.contains_quote("controls were effective"));
         assert!(!f.contains_quote("   "));
+        assert!(!f.contains_quote("\u{2014} . , ;"));
+        assert!(f.says("Not Effective") && !filing("It is noteffective.").says("not effective"));
+
+        // What the model does to real 10-K text as it copies: closes the gap a removed tag
+        // left before a comma, straightens or drops an odd apostrophe, swaps a dash, and
+        // escapes or unescapes an ampersand. Each is still the sentence in the filing.
+        let f = filing(
+            "The decline was due to lower sales volume , mostly in Construction Industries . \
+             AT&T is the world\u{92}s largest carrier \u{2014} by revenue \u{2014} (\u{201c}the \
+             Company\u{201d}). Costs were $ 98 and ( 20 ) %.",
+        );
+        for quote in [
+            "The decline was due to lower sales volume, mostly in Construction Industries.",
+            "AT&amp;T is the world's largest carrier - by revenue - (\"the Company\").",
+            "AT&T is the worlds largest carrier -- by revenue",
+            "Costs were $98 and (20)%.",
+        ] {
+            assert!(f.contains_quote(quote), "{quote}");
+        }
+        // A changed word or number is not a quote.
+        assert!(!f.contains_quote("due to higher sales volume, mostly in Construction"));
+        assert!(!f.contains_quote("Costs were $99 and (20)%."));
     }
 
     #[test]

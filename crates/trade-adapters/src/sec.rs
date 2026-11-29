@@ -220,10 +220,19 @@ const TAGS: &[(&str, &[&str])] = &[
                   "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueGoodsNet"]),
     // Target, for one, tags its net earnings only as what is available to common holders.
     ("net_income", &["NetIncomeLoss", "ProfitLoss", "NetIncomeLossAvailableToCommonStockholdersBasic"]),
-    ("cost_of_revenue", &["CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfGoodsSold"]),
+    ("cost_of_revenue", &["CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfGoodsSold",
+                          "CostOfGoodsAndServiceExcludingDepreciationDepletionAndAmortization"]),
     ("gross_profit", &["GrossProfit"]),
     ("operating_income", &["OperatingIncomeLoss"]),
-    ("interest_expense", &["InterestExpense", "InterestExpenseNonoperating", "InterestExpenseDebt"]),
+    // Where operating income is not tagged, it is this plus interest expense.
+    ("pretax_income", &[
+        "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+        "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
+    ]),
+    // The last two are interest paid in cash, close to the expense.
+    ("interest_expense", &["InterestExpense", "InterestExpenseNonoperating", "InterestExpenseDebt",
+                           "InterestAndDebtExpense", "InterestExpenseLongTermDebt",
+                           "InterestPaidNet", "InterestPaid"]),
     ("sga", &["SellingGeneralAndAdministrativeExpense"]),
     ("total_assets", &["Assets"]),
     ("equity", &["StockholdersEquity",
@@ -240,17 +249,27 @@ const TAGS: &[(&str, &[&str])] = &[
     ("total_debt", &["DebtLongtermAndShorttermCombinedAmount"]),
     ("cfo", &["NetCashProvidedByUsedInOperatingActivities",
               "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"]),
-    ("capex", &["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets"]),
+    ("capex", &["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets",
+                "PaymentsToAcquireOilAndGasPropertyAndEquipment", "PaymentsForCapitalImprovements"]),
     ("sbc", &["ShareBasedCompensation", "AllocatedShareBasedCompensationExpense"]),
     ("depreciation", &["DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
                        "Depreciation"]),
 ];
 /// Without one tag for all debt, it is the sum of these, where tagged.
 const DEBT_PARTS: &[&[&str]] = &[
-    &["LongTermDebtNoncurrent", "LongTermDebt"],
+    &[
+        "LongTermDebtNoncurrent",
+        "LongTermDebt",
+        "LongTermDebtAndCapitalLeaseObligations",
+    ],
     &["LongTermDebtCurrent"],
     &["ShortTermBorrowings"],
     &["CommercialPaper"],
+];
+/// Without any of the parts either: debt together with finance leases, under one tag.
+const DEBT_WITH_LEASES: &[&str] = &[
+    "DebtAndCapitalLeaseObligations",
+    "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
 ];
 /// Shares: the cover page first, then the balance sheet, then the year's average.
 const SHARE_TAGS: &[(&str, &str)] = &[
@@ -368,6 +387,14 @@ pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
             }
             out.notes
                 .push("total_debt: summed from its tagged parts".into());
+        } else if let Some((this, last, rank)) = read(DEBT_WITH_LEASES) {
+            out.this.insert("total_debt", this);
+            if let Some(last) = last {
+                out.last.insert("total_debt", last);
+            }
+            let tag = DEBT_WITH_LEASES[rank];
+            out.notes
+                .push(format!("total_debt: read from the tag {tag}"));
         }
     }
     // The cover page first. Net income over basic earnings per share is the count the
@@ -431,8 +458,15 @@ fn pattern(source: &str) -> Regex {
 static HIDDEN: LazyLock<Regex> = LazyLock::new(|| {
     pattern(r"(?is)<script\b.*?</script>|<style\b.*?</style>|<ix:header\b.*?</ix:header>")
 });
+/// Tags that sit inside a line of text: taking one out leaves no gap, as on the page.
+/// "sales volume</font>, the" is "sales volume, the", not "sales volume , the".
+static INLINE_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(
+        r"(?is)</?(?:a|abbr|b|big|cite|code|em|font|i|nobr|s|small|span|strike|strong|sub|sup|tt|u|ix:[a-z]+)\b[^>]*>",
+    )
+});
 static TAG: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?s)<[^>]+>"));
-static ENTITY: LazyLock<Regex> = LazyLock::new(|| pattern(r"&(#x?[0-9a-fA-F]+|[a-zA-Z]+);"));
+static ENTITY: LazyLock<Regex> = LazyLock::new(|| pattern(r"&(#x?[0-9a-fA-F]+|[a-zA-Z0-9]+);"));
 static SPACE: LazyLock<Regex> = LazyLock::new(|| pattern(r"\s+"));
 static HEADING: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"(?i)item\s*(\d{1,2}\s*[abc]?)\s*[.:\u{2014}\u{2013}-]"));
@@ -443,33 +477,78 @@ static MENTION: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
-/// A 10-K's markup as plain text with single spaces.
+/// The characters the named references in 10-Ks stand for: marks, symbols and the accented
+/// letters of company and place names. A name not listed becomes a space.
+#[rustfmt::skip]
+const NAMED: &[(&str, char)] = &[
+    ("amp", '&'), ("lt", '<'), ("gt", '>'), ("quot", '"'), ("apos", '\''), ("lsquo", '\''),
+    ("rsquo", '\''), ("sbquo", '\u{201A}'), ("ldquo", '\u{201C}'), ("rdquo", '\u{201D}'),
+    ("bdquo", '\u{201E}'), ("ndash", '\u{2013}'), ("mdash", '\u{2014}'), ("minus", '\u{2212}'),
+    ("hellip", '\u{2026}'), ("bull", '\u{2022}'), ("middot", '\u{B7}'), ("prime", '\u{2032}'),
+    ("Prime", '\u{2033}'), ("laquo", '\u{AB}'), ("raquo", '\u{BB}'), ("dagger", '\u{2020}'),
+    ("Dagger", '\u{2021}'), ("reg", '\u{AE}'), ("copy", '\u{A9}'), ("trade", '\u{2122}'),
+    ("deg", '\u{B0}'), ("sect", '\u{A7}'), ("para", '\u{B6}'), ("cent", '\u{A2}'),
+    ("pound", '\u{A3}'), ("euro", '\u{20AC}'), ("yen", '\u{A5}'), ("frac12", '\u{BD}'),
+    ("frac14", '\u{BC}'), ("frac34", '\u{BE}'), ("times", '\u{D7}'), ("divide", '\u{F7}'),
+    ("plusmn", '\u{B1}'), ("le", '\u{2264}'), ("ge", '\u{2265}'), ("ne", '\u{2260}'),
+    ("shy", '\u{AD}'), ("zwnj", '\u{200C}'), ("zwj", '\u{200D}'),
+    ("aacute", 'á'), ("agrave", 'à'), ("acirc", 'â'), ("auml", 'ä'), ("atilde", 'ã'),
+    ("aring", 'å'), ("ccedil", 'ç'), ("eacute", 'é'), ("egrave", 'è'), ("ecirc", 'ê'),
+    ("euml", 'ë'), ("iacute", 'í'), ("icirc", 'î'), ("iuml", 'ï'), ("ntilde", 'ñ'),
+    ("oacute", 'ó'), ("ocirc", 'ô'), ("ouml", 'ö'), ("otilde", 'õ'), ("oslash", 'ø'),
+    ("uacute", 'ú'), ("ucirc", 'û'), ("uuml", 'ü'), ("szlig", 'ß'), ("Aacute", 'Á'),
+    ("Auml", 'Ä'), ("Aring", 'Å'), ("Ccedil", 'Ç'), ("Eacute", 'É'), ("Ntilde", 'Ñ'),
+    ("Oacute", 'Ó'), ("Ouml", 'Ö'), ("Oslash", 'Ø'), ("Uuml", 'Ü'),
+];
+
+/// Codes 128 to 159 as browsers read them: Windows-1252, not the control characters
+/// Unicode has there. Older filings write `&#146;` for an apostrophe and `&#151;` for a
+/// dash. The five codes Windows-1252 leaves empty stay as they are.
+#[rustfmt::skip]
+const WINDOWS_1252: [char; 32] = [
+    '\u{20AC}', '\u{81}', '\u{201A}', '\u{192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{2C6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8D}', '\u{17D}', '\u{8F}',
+    '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{2DC}', '\u{2122}', '\u{161}', '\u{203A}', '\u{153}', '\u{9D}', '\u{17E}', '\u{178}',
+];
+
+/// The character a reference stands for: `#146`, `#x2019` or a name.
+fn referenced(name: &str) -> Option<char> {
+    let Some(number) = name.strip_prefix('#') else {
+        return (NAMED.iter().find(|(known, _)| *known == name)).map(|(_, c)| *c);
+    };
+    let code = match number.strip_prefix(['x', 'X']) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+        None => number.parse().ok()?,
+    };
+    char::from_u32(code)
+}
+
+/// A 10-K's markup as plain text with single spaces: inline tags leave no gap, other tags
+/// and unknown references leave a space, and characters that do not print are dropped.
 fn plain_text(document: &str) -> String {
     let text = HIDDEN.replace_all(document, " ");
+    let text = INLINE_TAG.replace_all(&text, "");
     let text = TAG.replace_all(&text, " ");
     let text = ENTITY.replace_all(&text, |found: &regex::Captures| {
-        let name = &found[1];
-        let code = match name.strip_prefix('#') {
-            Some(number) => match number.strip_prefix(['x', 'X']) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok(),
-                None => number.parse().ok(),
-            },
-            None => match name {
-                "amp" => Some(0x26),
-                "lt" => Some(0x3c),
-                "gt" => Some(0x3e),
-                "quot" => Some(0x22),
-                "rsquo" | "lsquo" | "apos" => Some(0x27),
-                _ => Some(0x20),
-            },
-        };
-        code.and_then(char::from_u32).unwrap_or(' ').to_string()
+        referenced(&found[1]).unwrap_or(' ').to_string()
     });
+    // A reference, or a page read in the wrong encoding, can leave a code from 128 to 159.
+    let text: String = text
+        .chars()
+        .map(|c| match c as u32 {
+            code @ 0x80..=0x9F => WINDOWS_1252[(code - 0x80) as usize],
+            _ => c,
+        })
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .filter(|c| !matches!(c, '\u{AD}' | '\u{200B}'..='\u{200D}' | '\u{FEFF}'))
+        .collect();
     SPACE.replace_all(&text, " ").into_owned()
 }
 
-/// The business, risk-factor and management-discussion sections of a 10-K as plain text,
-/// each cut to `limit` characters. A section that cannot be found is left out.
+/// The business, risk-factor, management-discussion and controls sections of a 10-K as plain
+/// text, each cut to `limit` characters (controls to twice that). A section that cannot be
+/// found is left out.
 ///
 /// A section runs from its heading to the next item heading. The table of contents repeats
 /// every heading, so of several candidates the longest is the section itself.
@@ -505,11 +584,26 @@ fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
             .max_by_key(|body| body.len())
             .unwrap_or_default();
         if best.len() > 500 {
-            let cut: String = best.trim().chars().take(limit).collect();
-            found.insert(name.to_string(), cut);
+            // Item 9A ends with the auditor's opinion on internal control: at the others'
+            // length it stopped inside that opinion ("expressed an unqualified opin").
+            let limit = if name == "controls" { 2 * limit } else { limit };
+            found.insert(name.to_string(), cut_to(best.trim(), limit));
         }
     }
     found
+}
+
+/// `text` within `limit` characters. A longer text stops at the end of the last sentence
+/// that fits, when one ends in the final fifth, and not in the middle of a word.
+fn cut_to(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(limit).collect();
+    match cut.rfind(". ") {
+        Some(end) if end * 5 >= cut.len() * 4 => cut[..=end].to_string(),
+        _ => cut,
+    }
 }
 
 #[cfg(test)]
@@ -782,9 +876,36 @@ pub(crate) mod tests {
         assert!(found["risk_factors"].starts_with("Risk Factors Demand may fall"));
         assert!(found["mdna"].starts_with("Management\u{2019}s Discussion"));
         assert!(found["mdna"].contains("Sales rose.") && found["mdna"].contains("Margins held."));
-        assert_eq!(sections(&document, 200)["mdna"].chars().count(), 200);
+        // A cut ends with a whole sentence; the controls section gets twice the length.
+        let short = sections(&document, 200);
+        assert!(short["mdna"].ends_with("Sales rose.") && short["mdna"].chars().count() > 160);
+        assert!(short["controls"].chars().count() > 360);
+        assert!(short["controls"].ends_with("No material weakness was identified."));
         // A document without the headings yields nothing rather than a guess.
         assert!(sections("<p>Annual report. See exhibit 13.</p>", 200).is_empty());
+    }
+
+    /// The text reads as the page does: a tag inside a line leaves no gap, a block does,
+    /// and references become the characters they stand for, the Windows-1252 codes of older
+    /// filings included.
+    #[test]
+    fn markup_becomes_the_text_a_reader_sees() {
+        let page = "<p>The decline was due to lower <font style=\"x\">sales volume</font>, \
+                    mostly in <b>Construction Industries</b>.</p>\
+                    <p>ConocoPhillips is the world&#146;s largest E&amp;P company &#151; by \
+                    reserves &#150; (&#147;the Company&#148;). Nestl&eacute; and \
+                    LISTERINE<sup>&reg;</sup> grew&nbsp;5%&mdash;&ldquo;strong&rdquo;.</p>\
+                    <table><tr><td>Goodwill</td><td>$</td><td>&#8212;</td><td>925</td></tr></table>\
+                    <p>inter<span>&shy;</span>company and <ix:nonFraction name=\"a\">952</ix:nonFraction> \
+                    million &bogus; end</p>";
+        assert_eq!(
+            plain_text(page),
+            " The decline was due to lower sales volume, mostly in Construction Industries. \
+             ConocoPhillips is the world\u{2019}s largest E&P company \u{2014} by reserves \
+             \u{2013} (\u{201c}the Company\u{201d}). Nestl\u{e9} and LISTERINE\u{ae} grew \
+             5%\u{2014}\u{201c}strong\u{201d}. Goodwill $ \u{2014} 925 intercompany and 952 \
+             million end "
+        );
     }
 
     #[tokio::test]

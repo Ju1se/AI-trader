@@ -11,5 +11,5 @@ pub use backtest::{
 };
 pub use factors::{
     BucketWeights, FACTOR_NAMES, FactorParams, PenaltyParams, QuantSecurityResult, VetoParams,
-    score_pit_universe,
+    score_pit_universe, unknown_factors,
 };

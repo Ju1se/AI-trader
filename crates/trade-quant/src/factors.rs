@@ -1,6 +1,6 @@
 //! Deterministic 15-factor cross-sectional engine + Hard Veto risk overlay.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use trade_core::{AsOfDate, FilingDate, PeriodEndDate, PitSecuritySnapshot, round4};
@@ -124,6 +124,45 @@ pub const FACTOR_NAMES: [&str; 15] = [
     "asset_growth_inv",
     "net_share_issuance_inv",
 ];
+
+/// The factors that rest on each statement item. When a report does not state the item
+/// ([`PitSecuritySnapshot::not_stated`]), they are unknown for the company: it ranks in the
+/// middle on them, and no penalty or veto is taken from them. A placeholder is not a figure:
+/// gross profit set to revenue, or interest set to zero, once ranked such companies first.
+const RESTS_ON: [(&str, &[&str]); 9] = [
+    ("gross_profit", &["gp_assets"]),
+    (
+        "operating_income",
+        &[
+            "ebit_ev",
+            "roic",
+            "net_debt_ebitda_inv",
+            "interest_cov",
+            "altman_z",
+        ],
+    ),
+    ("interest_expense", &["interest_cov"]),
+    (
+        "total_debt",
+        &["ebit_ev", "fcf_ev", "roic", "net_debt_ebitda_inv"],
+    ),
+    (
+        "cash",
+        &["ebit_ev", "fcf_ev", "roic", "net_debt_ebitda_inv"],
+    ),
+    ("capex", &["fcf_ev"]),
+    ("current_assets", &["altman_z"]),
+    ("current_liabilities", &["altman_z"]),
+    ("retained_earnings", &["altman_z"]),
+];
+
+/// The factors unknown for `row`, because its report does not state what they rest on.
+pub fn unknown_factors(row: &PitSecuritySnapshot) -> BTreeSet<&'static str> {
+    let missing = |item: &str| row.not_stated.iter().any(|n| n == item);
+    let rest = RESTS_ON.iter().filter(|(item, _)| missing(item));
+    rest.flat_map(|(_, factors)| factors.iter().copied())
+        .collect()
+}
 
 #[derive(Debug, Clone)]
 pub struct QuantSecurityResult {
@@ -340,12 +379,28 @@ pub fn score_pit_universe(
     all_keys.push("momentum_12_1");
     all_keys.push("amihud_illiq");
 
+    // A factor a company's report cannot support is left out of the ranking and counts as
+    // the middle (0) for that company.
+    let unknown: Vec<BTreeSet<&str>> = snapshots.iter().map(unknown_factors).collect();
+    for (idx, row) in snapshots.iter().enumerate() {
+        let notes = row
+            .not_stated
+            .iter()
+            .map(|item| format!("not_stated:{item}"));
+        assumptions[idx].extend(notes);
+    }
     let mut std_rows: Vec<BTreeMap<String, f64>> = vec![BTreeMap::new(); n];
     for idxs in effective_groups.values() {
         for &fk in &all_keys {
-            let vals: Vec<f64> = idxs.iter().map(|&i| raw_list[i][fk]).collect();
+            let known: Vec<usize> = (idxs.iter().copied())
+                .filter(|&i| !unknown[i].contains(fk))
+                .collect();
+            let vals: Vec<f64> = known.iter().map(|&i| raw_list[i][fk]).collect();
             let ranked = winsorize_and_rank_to_signed(&vals);
-            for (pos, &i) in idxs.iter().enumerate() {
+            for &i in idxs {
+                std_rows[i].insert(fk.to_string(), 0.0);
+            }
+            for (pos, &i) in known.iter().enumerate() {
                 std_rows[i].insert(fk.to_string(), ranked[pos]);
             }
         }
@@ -386,11 +441,12 @@ pub fn score_pit_universe(
         bucket_scores.insert("capital_allocation".into(), round4(cap_b));
         bucket_scores.insert("momentum_tiebreak".into(), round4(mom_b));
 
+        let known = |factor: &str| !unknown[idx].contains(factor);
         let mut d_pen = 0.0;
-        if rf["altman_z"] < pen.altman_z_below {
+        if known("altman_z") && rf["altman_z"] < pen.altman_z_below {
             d_pen += 0.5;
         }
-        if rf["interest_cov"] < pen.interest_cov_below {
+        if known("interest_cov") && rf["interest_cov"] < pen.interest_cov_below {
             d_pen += 0.5;
         }
         let mut m_pen = 0.0;
@@ -408,13 +464,13 @@ pub fn score_pit_universe(
             (alpha_score + params.momentum_tiebreak * mom_b - risk_penalty).clamp(-1.0, 1.0);
 
         let mut veto_reasons = Vec::new();
-        if rf["altman_z"] < veto.altman_z_below {
+        if known("altman_z") && rf["altman_z"] < veto.altman_z_below {
             veto_reasons.push(format!(
                 "distress_zscore(Z={:.2}<{:.2})",
                 rf["altman_z"], veto.altman_z_below
             ));
         }
-        if rf["interest_cov"] < veto.interest_cov_below {
+        if known("interest_cov") && rf["interest_cov"] < veto.interest_cov_below {
             veto_reasons.push(format!(
                 "low_interest_coverage(IC={:.2}<{:.2})",
                 rf["interest_cov"], veto.interest_cov_below
@@ -515,11 +571,60 @@ mod tests {
             momentum_12_1: 0.10,
             is_halted: false,
             is_st: false,
+            not_stated: Vec::new(),
         }
     }
 
     fn factor(row: &PitSecuritySnapshot, name: &str) -> f64 {
         compute_raw_factors(row).0[name]
+    }
+
+    /// A report that does not state an item gives no opinion on what rests on it. With
+    /// placeholders ranked as figures, a company with no tagged gross profit or interest
+    /// came first on quality and on financial health; now it is in the middle on those, is
+    /// not penalised or vetoed on them, and the others rank among themselves.
+    #[test]
+    fn what_a_report_does_not_state_ranks_in_the_middle() {
+        let as_of = AsOfDate::new("2026-02-10").unwrap();
+        let small = PitSecuritySnapshot {
+            gross_profit: 100.0,
+            ..company("LOW")
+        };
+        let placeholders = PitSecuritySnapshot {
+            gross_profit: 1_000.0, // all of revenue, for want of a figure
+            interest_expense: 0.0,
+            ebit: -5.0,
+            ..company("GAP")
+        };
+        let rank = |rows: &[PitSecuritySnapshot], ticker: &str, factor: &str| {
+            let scored = score_pit_universe(rows, &as_of, &FactorParams::default());
+            let row = scored.into_iter().find(|r| r.ticker == ticker).unwrap();
+            (row.std_factors[factor], row.veto_reasons, row.assumptions)
+        };
+        // Taken at face value: best gross profitability, and vetoed on a coverage of zero.
+        let believed = [company("MID"), small.clone(), placeholders.clone()];
+        assert_eq!(rank(&believed, "GAP", "gp_assets").0, 1.0);
+        assert!(rank(&believed, "GAP", "interest_cov").1[0].starts_with("low_interest_coverage"));
+
+        let honest = PitSecuritySnapshot {
+            not_stated: vec!["gross_profit".into(), "operating_income".into()],
+            ..placeholders
+        };
+        let rows = [company("MID"), small, honest];
+        let (gp, vetoes, notes) = rank(&rows, "GAP", "gp_assets");
+        assert_eq!((gp, rank(&rows, "GAP", "interest_cov").0), (0.0, 0.0));
+        assert!(vetoes.is_empty(), "{vetoes:?}");
+        assert!(notes.contains(&"not_stated:gross_profit".to_string()));
+        // The two that state it are ranked against each other alone.
+        assert_eq!(
+            (
+                rank(&rows, "LOW", "gp_assets").0,
+                rank(&rows, "MID", "gp_assets").0
+            ),
+            (-1.0, 1.0)
+        );
+        // What rests on stated items is untouched.
+        assert_eq!(rank(&rows, "GAP", "bm").0, rank(&believed, "GAP", "bm").0);
     }
 
     #[test]

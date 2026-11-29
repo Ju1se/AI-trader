@@ -355,26 +355,48 @@ fn record(
         return None;
     };
     notes.extend(stated.notes.iter().cloned());
-    let mut defaulted = Vec::new();
-    let mut or = |item: &'static str, default: f64| {
+    // An item the report does not tag gets a placeholder so the row is complete, and is
+    // listed in `not_stated`: whatever rests on it is then unknown for this company, ranked
+    // in the middle and never vetoed on. A placeholder ranked as a figure once put companies
+    // without a tagged gross profit (taken as all of revenue) or interest (taken as none)
+    // first on quality and on financial health.
+    let mut not_stated: Vec<&'static str> = Vec::new();
+    let mut or = |item: &'static str, placeholder: f64| {
         this(item).unwrap_or_else(|| {
-            defaulted.push(item);
-            default
+            not_stated.push(item);
+            placeholder
         })
     };
     let gross_profit = this("gross_profit")
         .or_else(|| this("cost_of_revenue").map(|cost| revenue - cost))
         .unwrap_or_else(|| or("gross_profit", revenue));
-    let ebit = or("operating_income", net_income);
+    let interest = this("interest_expense").map(f64::abs);
+    // Operating income, or what it comes to from the line below it: income before taxes
+    // with the interest paid out of it added back.
+    let from_pretax = this("pretax_income").map(|pretax| pretax + interest.unwrap_or(0.0));
+    if this("operating_income").is_none() && from_pretax.is_some() {
+        notes.insert("operating_income: income before taxes plus interest expense".into());
+    }
+    let ebit = this("operating_income")
+        .or(from_pretax)
+        .unwrap_or_else(|| or("operating_income", net_income));
+    let debt_stated = this("total_debt").is_some();
     let (total_debt, cash) = (or("total_debt", 0.0), or("cash", 0.0));
+    // No debt, no interest: only with debt, or without knowing, is untagged interest a gap.
+    let interest_expense = match interest {
+        Some(interest) => interest,
+        None if debt_stated && total_debt == 0.0 => 0.0,
+        None => or("interest_expense", 0.0),
+    };
+    let capex = this("capex").map_or_else(|| or("capex", 0.0), f64::abs);
     let current_assets = or("current_assets", total_assets * 0.4);
     let current_liabilities = or("current_liabilities", total_assets * 0.3);
     let retained_earnings = or("retained_earnings", 0.0);
     let total_liabilities = this("total_liabilities").unwrap_or(total_assets - equity);
     notes.extend(
-        defaulted
-            .iter()
-            .map(|item| format!("{item}: not tagged in some years; a default is used")),
+        not_stated.iter().map(|item| {
+            format!("{item}: not tagged in some years; what rests on it is left neutral")
+        }),
     );
 
     // Shares on today's basis, so they can be multiplied by Yahoo's close and compared.
@@ -476,9 +498,9 @@ fn record(
         "gross_profit": gross_profit,
         "ebit": ebit,
         "net_income": net_income,
-        "interest_expense": this("interest_expense").unwrap_or(0.0).abs(),
+        "interest_expense": interest_expense,
         "cfo": cfo,
-        "capex": this("capex").unwrap_or(0.0).abs(),
+        "capex": capex,
         "total_assets": total_assets,
         "prev_total_assets": prev_assets.unwrap_or(total_assets),
         "current_assets": current_assets,
@@ -496,6 +518,7 @@ fn record(
         "beneish_m": m_score.clamp(-10.0, 10.0),
         "roic": roic.clamp(-1.0, 2.0),
         "wacc": (0.04 + 0.055 * beta(prices, benchmark, &filing.filed)).clamp(0.06, 0.12),
+        "not_stated": not_stated,
     });
     Some(Record {
         row,
@@ -634,6 +657,8 @@ pub fn build(
             "market_cap": "each day's close times the shares in the latest report filed by then, both on today's share basis",
             "shares": "the count on the report's cover, multiplied by later stock splits",
             "insider_net_buy_usd": "not in the reports; 0",
+            "not_stated": "an item a report does not tag gets a placeholder and is listed in the row's not_stated; the factors that need it rank in the middle for that company and no veto is taken from them",
+            "operating_income": "as tagged, or income before taxes plus interest expense",
             "wacc": "4% plus 5.5% times the stock's three-year monthly beta to the benchmark before the filing, kept between 6% and 12%",
             "roic": format!("EBIT after a {:.0}% tax rate, over equity plus debt minus cash", TAX_RATE * 100.0),
             "texts": "the business, risk-factor and management-discussion sections of each 10-K, cut to a fixed length",
@@ -653,6 +678,7 @@ pub fn build(
             "survivorship:universe_is_stocks_listed_today",
             "costs:prices_are_daily_closes_without_spreads",
             "liquidity:adv_is_the_20_day_average_dollar_volume",
+            "data:items_a_report_does_not_tag_are_left_neutral_not_guessed",
         ],
     });
     Dataset { market, run }
@@ -662,6 +688,7 @@ pub fn build(
 mod tests {
     use super::*;
     use crate::FixtureMarket;
+    use crate::sec::statement;
     use crate::sec::tests::{facts, submissions};
     use crate::yahoo::Day;
     use trade_core::{AsOfDate, PitMarketSource, date_of_day, day_number};
@@ -784,6 +811,13 @@ mod tests {
             (later.fin_record_id.as_str(), later.market_cap),
             ("A23", 30_000.0)
         );
+        // Three days after A23 was filed the latest price row is still January's, valued
+        // with A22 and its 35 of debt. The snapshot values the report it shows: 32 of debt.
+        let between = &on("2024-02-23")[0];
+        assert_eq!(
+            (between.fin_record_id.as_str(), between.enterprise_value),
+            ("A23", 30_032.0)
+        );
         assert!(
             market
                 .assumptions()
@@ -862,6 +896,68 @@ mod tests {
         let measured = beta(&stock, &index, "2022-12-30");
         assert!((measured - 2.0).abs() < 0.1, "{measured}");
         assert_eq!(beta(&stock, &index, "2020-06-30"), 1.0); // under a year of months
+    }
+
+    /// What a report does not tag is listed, not guessed, and reaches the snapshot; operating
+    /// income comes from the line below it where that is tagged.
+    #[test]
+    fn untagged_items_are_listed_and_operating_income_is_derived() {
+        let in_2023 = |value: f64| {
+            let row = json!({"start": "2023-01-01", "end": "2023-12-31", "val": value,
+                             "accn": "A23", "form": "10-K"});
+            json!({"units": {"USD": [row]}})
+        };
+        let mut facts = facts();
+        let tags = facts["facts"]["us-gaap"].as_object_mut().unwrap();
+        let pretax = "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest";
+        tags.insert(pretax.into(), in_2023(15.0));
+        tags.insert("InterestPaidNet".into(), in_2023(2.0));
+        let mut company = acme(flat_prices(10.0, &[]));
+        for report in &mut company.reports {
+            report.stated = statement(&facts, &report.filing);
+        }
+        let built = build(&[company], &PriceHistory::default(), &json!({}), 4);
+        let row = |record: &str| {
+            let rows = built.market["financials"].as_array().unwrap();
+            rows.iter()
+                .find(|f| f["record_id"] == record)
+                .unwrap()
+                .clone()
+        };
+        let missing = |record: &str| -> Vec<String> {
+            serde_json::from_value(row(record)["not_stated"].clone()).unwrap()
+        };
+        // FY2022 tags neither: both are placeholders, and said to be.
+        let old = missing("A22");
+        for item in [
+            "gross_profit",
+            "operating_income",
+            "interest_expense",
+            "cash",
+        ] {
+            assert!(old.contains(&item.to_string()), "{item}: {old:?}");
+        }
+        assert!(!old.contains(&"total_debt".to_string())); // summed from its parts
+        // FY2023: 15 before taxes plus 2 of interest.
+        let new = row("A23");
+        assert_eq!(
+            (&new["ebit"], &new["interest_expense"]),
+            (&json!(17.0), &json!(2.0))
+        );
+        let new = missing("A23");
+        assert!(
+            !new.iter()
+                .any(|i| i == "operating_income" || i == "interest_expense")
+        );
+        assert!(new.contains(&"gross_profit".to_string()));
+
+        let market = FixtureMarket::parse(&built.market.to_string()).unwrap();
+        let on = AsOfDate::new("2024-03-29").unwrap();
+        let snapshot = &market.get_pit_snapshot(&on, &["US".to_string()]).unwrap()[0];
+        assert_eq!(snapshot.not_stated, new);
+        let notes = built.run["notes"]["ACME"].to_string();
+        assert!(notes.contains("operating_income: income before taxes plus interest expense"));
+        assert!(notes.contains("gross_profit: not tagged in some years; what rests on it is left"));
     }
 
     /// No row depends on what came after its date. The data is built again from only what
