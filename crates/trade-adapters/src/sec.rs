@@ -120,10 +120,16 @@ impl SecClient {
     /// A 10-K as plain text. The text is cached, not the document: the document is several
     /// megabytes of markup, and with the text kept the sections can be cut again under new
     /// rules without asking the SEC for anything.
+    ///
+    /// The kept text was made by the rules of the day it was fetched. It is read through
+    /// `printable`, so the codes 128 to 159 an earlier version left in it come out as the
+    /// characters they stand for. The gaps that version left where inline tags and named
+    /// references stood cannot be mended from the text: for those, delete the kept `.txt`
+    /// and the document is fetched again.
     pub async fn report_text(&self, cik: u64, filing: &AnnualFiling) -> Result<String, String> {
         let kept = self.cache.join(format!("{}.txt", filing.accession));
         if let Ok(text) = std::fs::read_to_string(&kept) {
-            return Ok(text);
+            return Ok(printable(&text));
         }
         let (folder, name) = (
             filing.accession.replace('-', ""),
@@ -376,8 +382,25 @@ pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
         }
     }
     if !out.this.contains_key("total_debt") {
-        let parts: Vec<_> = DEBT_PARTS.iter().filter_map(|tags| read(tags)).collect();
-        if !parts.is_empty() {
+        let parts: Vec<_> = DEBT_PARTS.iter().map(|tags| read(tags)).collect();
+        // Long-term debt is most of what a company owes, so parts without it do not add up
+        // to the total: Oracle's FY2012 to FY2015 reports tag commercial paper, at zero,
+        // beside one tag for all its debt. Then that one tag stands.
+        let whole = if parts[0].is_none() {
+            read(DEBT_WITH_LEASES)
+        } else {
+            None
+        };
+        let parts: Vec<_> = parts.into_iter().flatten().collect();
+        if let Some((this, last, rank)) = whole {
+            out.this.insert("total_debt", this);
+            if let Some(last) = last {
+                out.last.insert("total_debt", last);
+            }
+            let tag = DEBT_WITH_LEASES[rank];
+            out.notes
+                .push(format!("total_debt: read from the tag {tag}"));
+        } else if !parts.is_empty() {
             out.this
                 .insert("total_debt", parts.iter().map(|p| p.0).sum());
             // No comparative is not a zero: it is left out.
@@ -387,14 +410,6 @@ pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
             }
             out.notes
                 .push("total_debt: summed from its tagged parts".into());
-        } else if let Some((this, last, rank)) = read(DEBT_WITH_LEASES) {
-            out.this.insert("total_debt", this);
-            if let Some(last) = last {
-                out.last.insert("total_debt", last);
-            }
-            let tag = DEBT_WITH_LEASES[rank];
-            out.notes
-                .push(format!("total_debt: read from the tag {tag}"));
         }
     }
     // The cover page first. Net income over basic earnings per share is the count the
@@ -533,7 +548,14 @@ fn plain_text(document: &str) -> String {
     let text = ENTITY.replace_all(&text, |found: &regex::Captures| {
         referenced(&found[1]).unwrap_or(' ').to_string()
     });
-    // A reference, or a page read in the wrong encoding, can leave a code from 128 to 159.
+    printable(&text)
+}
+
+/// Text with only characters that print, and single spaces. A reference, or a page read
+/// in the wrong encoding, can leave a code from 128 to 159: it becomes the Windows-1252
+/// character it stands for. Other control characters become spaces, and soft hyphens and
+/// zero-width marks go.
+fn printable(text: &str) -> String {
     let text: String = text
         .chars()
         .map(|c| match c as u32 {
@@ -722,6 +744,44 @@ pub(crate) mod tests {
         );
     }
 
+    /// Parts that leave out long-term debt are not the total. With one tag for all debt
+    /// beside them that tag stands; without one the parts are all there is.
+    #[test]
+    fn debt_without_its_long_term_part_is_read_from_the_whole() {
+        let mut facts = facts();
+        let tags = facts
+            .pointer_mut("/facts/us-gaap")
+            .and_then(Value::as_object_mut)
+            .unwrap();
+        tags.remove("LongTermDebtNoncurrent");
+        let usd = |rows: Vec<Value>| json!({"units": {"USD": rows}});
+        tags.insert(
+            "CommercialPaper".into(),
+            usd(vec![fact("2023-12-31", 0.0, "A23", None)]),
+        );
+        let filings = annual_filings(&[submissions()]);
+        // Short-term borrowings and an empty commercial-paper line: 4, as before.
+        assert_eq!(statement(&facts, &filings[1]).this["total_debt"], 4.0);
+
+        let tags = facts
+            .pointer_mut("/facts/us-gaap")
+            .and_then(Value::as_object_mut)
+            .unwrap();
+        tags.insert(
+            "DebtAndCapitalLeaseObligations".into(),
+            usd(vec![fact("2023-12-31", 40.0, "A23", None)]),
+        );
+        let whole = statement(&facts, &filings[1]);
+        assert_eq!(whole.this["total_debt"], 40.0);
+        assert!(
+            whole
+                .notes
+                .contains(&"total_debt: read from the tag DebtAndCapitalLeaseObligations".into())
+        );
+        // The year the whole tag says nothing about still adds up its parts.
+        assert_eq!(statement(&facts, &filings[0]).this["total_debt"], 5.0);
+    }
+
     /// Several share counts on the cover's date are share classes: together they are the
     /// company. The same count given twice is one count.
     #[test]
@@ -906,6 +966,35 @@ pub(crate) mod tests {
              5%\u{2014}\u{201c}strong\u{201d}. Goodwill $ \u{2014} 925 intercompany and 952 \
              million end "
         );
+    }
+
+    /// A report kept by an earlier version holds the codes that version left for curly
+    /// quotes and dashes. Read again, they are the characters, with nothing fetched.
+    #[tokio::test]
+    async fn a_kept_report_is_read_with_the_characters_it_stands_for() {
+        let folder = std::env::temp_dir().join(format!("sec-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("0000000000-11-000001.txt"),
+            "(collectively \u{93}Apple\u{94}). The Company\u{92}s year \u{96}  52 weeks \u{97} ends.",
+        )
+        .unwrap();
+        let filing = AnnualFiling {
+            accession: "0000000000-11-000001".into(),
+            filed: "2011-10-26".into(),
+            period: "2011-09-24".into(),
+            document: "a.htm".into(),
+        };
+        let text = SecClient::new(&folder, None)
+            .unwrap()
+            .report_text(1, &filing)
+            .await
+            .unwrap();
+        assert_eq!(
+            text,
+            "(collectively \u{201c}Apple\u{201d}). The Company\u{2019}s year \u{2013} 52 weeks \u{2014} ends."
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[tokio::test]
