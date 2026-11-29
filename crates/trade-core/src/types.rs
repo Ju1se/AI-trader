@@ -310,14 +310,33 @@ impl UntrustedFiling {
         )
     }
 
-    /// Whether the text states `term`, case-insensitively: it occurs at least once without
-    /// a negation among the five words before it in the same sentence. "No material
-    /// weakness was identified" does not state a material weakness; "we identified a
-    /// material weakness" does. A negation after the term, or in another sentence, does not
-    /// count. This is a word rule, not understanding: a sentence it misreads is possible.
+    /// Whether the text states `term`, case-insensitively: it occurs at least once with
+    /// neither a negation nor a mere possibility among the five words before it in the same
+    /// sentence. "No material weakness was identified" states none, and nor does the
+    /// auditor's standard "assessing the risk that a material weakness exists"; "we
+    /// identified a material weakness" does. Words after the term, or in another sentence,
+    /// do not count. This is a word rule, not understanding: a sentence it misreads is
+    /// possible.
     pub fn states_term_ci(&self, term: &str) -> bool {
-        const NEGATIONS: [&str; 8] = [
-            "no", "not", "never", "without", "neither", "nor", "none", "cannot",
+        // Words that deny the term, then words that only make it possible.
+        const NEGATIONS: [&str; 17] = [
+            "no",
+            "not",
+            "never",
+            "without",
+            "neither",
+            "nor",
+            "none",
+            "cannot",
+            "if",
+            "whether",
+            "risk",
+            "risks",
+            "possibility",
+            "may",
+            "might",
+            "could",
+            "would",
         ];
         let (text, term) = (self.content.to_ascii_lowercase(), term.to_ascii_lowercase());
         text.match_indices(&term).any(|(at, _)| {

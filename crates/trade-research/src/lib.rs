@@ -738,6 +738,27 @@ mod tests {
                 "There was no restatement, material weakness or going concern doubt.",
                 "going concern",
             ),
+            // A possibility is not a finding either. The first is in nearly every auditor's
+            // report on internal control, and was most of the hits in the real 10-Ks.
+            (
+                "Our audit included obtaining an understanding of internal control over \
+                 financial reporting, assessing the risk that a material weakness exists, \
+                 testing and evaluating the design and operating effectiveness of internal \
+                 control based on the assessed risk.",
+                "material weakness",
+            ),
+            (
+                "We evaluated whether a material weakness exists.",
+                "material weakness",
+            ),
+            (
+                "If we identify a material weakness, our stock price may fall.",
+                "material weakness",
+            ),
+            (
+                "We may become subject to an SEC investigation.",
+                "sec investigation",
+            ),
         ] {
             assert!(!states(text, term), "{text}");
         }
@@ -750,6 +771,22 @@ mod tests {
             ("Sales did not grow. A restatement followed.", "restatement"),
             (
                 "No changes were made. However, a Material Weakness exists.",
+                "material weakness",
+            ),
+            // Real disclosures from the hand check: a word of possibility after the term
+            // leaves it stated.
+            (
+                "The material weakness in internal control over financial reporting resulted \
+                 from a lack of controls.",
+                "material weakness",
+            ),
+            (
+                "Mississippi Power's management completed the following actions to remediate \
+                 the material weakness in internal control over financial reporting.",
+                "material weakness",
+            ),
+            (
+                "Management identified a material weakness that could affect future periods.",
                 "material weakness",
             ),
         ] {
