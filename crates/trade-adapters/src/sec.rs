@@ -370,27 +370,31 @@ pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
                 .push("total_debt: summed from its tagged parts".into());
         }
     }
-    // The cover page first. A count that is not positive is not a count, and one more than
-    // three times off the year's average in the same filing has a misplaced scale: the
-    // average is restated for splits, so it agrees with the cover.
-    let found: Vec<(&str, (String, f64, usize))> = SHARE_TAGS
-        .iter()
-        .filter_map(|(taxonomy, tag)| {
-            let count = shares_in_filing(facts, taxonomy, tag, &filing.accession)?;
-            Some((*tag, count))
-        })
-        .collect();
-    let average = (found.iter())
-        .find(|(tag, _)| *tag == "WeightedAverageNumberOfSharesOutstandingBasic")
-        .map(|(_, (_, shares, _))| *shares)
-        .filter(|shares| *shares > 0.0);
-    for (tag, (date, shares, classes)) in found {
-        let off = average.is_some_and(|avg| !(avg / 3.0..=avg * 3.0).contains(&shares));
+    // The cover page first. Net income over basic earnings per share is the count the
+    // filing's own EPS rests on, in dollars, so no share tag's scale can mislead it. A count
+    // more than half again away from it has a misplaced scale or adds up what are not share
+    // classes: Qualcomm's FY2011 cover is a thousand times too large, McDonald's and Merck's
+    // average counts are in millions. A count that is not positive is not a count. Without
+    // earnings per share, the first positive count stands.
+    let eps = in_filing(facts, "us-gaap", "EarningsPerShareBasic", &filing.accession);
+    let implied = this_and_last(&eps, &filing.period)
+        .0
+        .filter(|eps| eps.abs() >= 0.01)
+        .and_then(|eps| Some(out.this.get("net_income")? / eps))
+        .filter(|count| *count > 0.0);
+    for (taxonomy, tag) in SHARE_TAGS {
+        let Some((date, shares, classes)) =
+            shares_in_filing(facts, taxonomy, tag, &filing.accession)
+        else {
+            continue;
+        };
+        let off = implied.is_some_and(|n| !(n / 1.5..=n * 1.5).contains(&shares));
         if shares <= 0.0 || off {
-            let why = if shares <= 0.0 {
-                "not a count"
-            } else {
-                "over three times off the year's average"
+            let why = match implied {
+                Some(n) if shares > 0.0 => {
+                    format!("far from {n:.0}, net income over earnings per share")
+                }
+                _ => "not a count".into(),
             };
             out.notes
                 .push(format!("shares: {tag} gives {shares:.0}, {why}; not used"));
@@ -398,7 +402,7 @@ pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
         }
         out.shares = Some(shares);
         out.share_date = date;
-        if tag != SHARE_TAGS[0].1 {
+        if *tag != SHARE_TAGS[0].1 {
             out.notes
                 .push(format!("shares: read from {tag}, not the cover page"));
         }
@@ -650,18 +654,25 @@ pub(crate) mod tests {
         );
     }
 
-    /// Two errors seen in real filings: a cover count a thousand times too large (Qualcomm,
-    /// FY2011) and a cover count of zero (AT&T, FY2010). The year's average count in the
-    /// same filing decides.
+    /// Errors seen in real filings: a cover count a thousand times too large (Qualcomm,
+    /// FY2011), a cover count of zero (AT&T, FY2010) and an average count in thousands
+    /// (ConocoPhillips). Net income over earnings per share decides which count stands.
     #[test]
     fn share_counts_that_cannot_be_right_are_not_used() {
         let mut facts = facts();
-        let rows = [
-            year("2022-12-31", 1_100.0, "A22"),
-            year("2023-12-31", 2_900.0, "A23"),
+        let by_year = |unit: &str, a: f64, b: f64| {
+            let rows = [year("2022-12-31", a, "A22"), year("2023-12-31", b, "A23")];
+            json!({"units": {unit: rows}})
+        };
+        let gaap = &mut facts["facts"]["us-gaap"];
+        gaap["NetIncomeLoss"] = by_year("USD", 1_100.0, 2_900.0);
+        gaap["EarningsPerShareBasic"] = by_year("USD/shares", 1.0, 1.0);
+        gaap["WeightedAverageNumberOfSharesOutstandingBasic"] = by_year("shares", 1.1, 2.9);
+        let at_year_end = [
+            fact("2022-12-31", 1_050.0, "A22", None),
+            fact("2023-12-31", 2_800.0, "A23", None),
         ];
-        facts["facts"]["us-gaap"]["WeightedAverageNumberOfSharesOutstandingBasic"] =
-            json!({"units": {"shares": rows}});
+        gaap["CommonStockSharesOutstanding"] = json!({"units": {"shares": at_year_end}});
         let cover = facts
             .pointer_mut("/facts/dei/EntityCommonStockSharesOutstanding/units/shares")
             .and_then(Value::as_array_mut)
@@ -673,17 +684,18 @@ pub(crate) mod tests {
             statement(&facts, &filings[0]),
             statement(&facts, &filings[1]),
         );
+        // The balance sheet's count stands; the average in thousands never would.
         assert_eq!(
             (first.shares, second.shares),
-            (Some(1_100.0), Some(2_900.0))
+            (Some(1_050.0), Some(2_800.0))
         );
         let said = format!("{:?} {:?}", first.notes, second.notes);
-        assert!(said.contains("EntityCommonStockSharesOutstanding gives 1000000, over three times off the year's average; not used"), "{said}");
-        assert!(
-            said.contains("EntityCommonStockSharesOutstanding gives 0, not a count; not used"),
-            "{said}"
-        );
-        // Untouched, the cover count stands: 3,000 is within three times of 2,900.
+        let scale = "EntityCommonStockSharesOutstanding gives 1000000, far from 1100, net income \
+                     over earnings per share; not used";
+        assert!(said.contains(scale), "{said}");
+        let zero = "EntityCommonStockSharesOutstanding gives 0, not a count; not used";
+        assert!(said.contains(zero), "{said}");
+        // A right cover stands, whatever the average count says.
         let mut fine = facts.clone();
         fine["facts"]["dei"]["EntityCommonStockSharesOutstanding"]["units"]["shares"][1]["val"] =
             json!(3_000.0);

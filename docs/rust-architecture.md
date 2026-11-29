@@ -507,7 +507,7 @@ SEC 要求自动程序报上联系方式:
 - 调仓日要求至少 80% 的公司已有一年价格和已公开的年报。
 - `--text-years` 默认等于 `--years`。
 - 改组换了注册主体的公司,旧主体的年报也读进来(`PREDECESSORS` 表:GOOGL、DIS、MDT、XOM)。SEC 的代码表只认现在的主体:在 Colab 上第一次连 SEC 的小样本里,XOM 指向 2026 年新设的 ExxonMobil Holdings,它还没交过 10-K,整家公司被漏掉;Google 改为 Alphabet、Disney 收购 Fox 后的改组、Medtronic 改为爱尔兰的 plc,也各漏掉改组前的年份。只用新主体第一份 10-K 之前的旧年报:改组后旧主体可能作为子公司继续申报,数字不同。
-- 全量数据里又查出两类真实数据的错:Target 在 FY2013 到 FY2022 的年报里只用 `NetIncomeLossAvailableToCommonStockholdersBasic` 标净利润,十年全被漏掉,现在把它列为净利润的最后一个备选标签;Qualcomm FY2011 封面股数大了一千倍,AT&T FY2010 封面股数是 0。封面股数不是正数,或者和同一份年报里的全年平均股数相差三倍以上时不用(平均股数按拆股重述过,和封面一致),改用平均股数并写进说明。
+- 全量数据里又查出两类真实数据的错:Target 在 FY2013 到 FY2022 的年报里只用 `NetIncomeLossAvailableToCommonStockholdersBasic` 标净利润,十年全被漏掉,现在把它列为净利润的最后一个备选标签;Qualcomm FY2011 封面股数大了一千倍,AT&T FY2010 封面股数是 0。第一版拿全年平均股数作参照,在 Colab 上一跑才发现平均股数自己也常错单位:ConocoPhillips 用千股,McDonald's 和 Merck 用百万股,结果把对的封面丢了。现在的参照是同一份年报的净利润除以基本每股收益:那是这份年报的每股收益所依据的股数,以美元为单位,不受任何股数标签的单位影响。股数依次看封面、资产负债表、全年平均,取第一个为正数、并且和这个参照相差不到一半的;没有每股收益时,取第一个正数。Abbott FY2011 的封面把两个数加成 32.8 亿股(实际约 15.7 亿),也因此不用。
 - 行业按 SIC 代码分到 Fama-French 5 大行业(消费、制造和能源公用、高科技、医疗、其他),每个调仓日各组的大小写进 `run.json`。范围是照 Kenneth French 数据库的定义手抄的;那份定义只提供压缩包下载,还没对照原文件核对。
 - 数据目录可以放在不能建链接的盘上(Colab 里的 Google Drive):任务类型和提示词改为复制。
 - 笔记本第 6 节:从 Colab 密钥读 `SEC_CONTACT`,只交给 `trade data` 这一个子进程;数据放在 Google Drive;`SAMPLE = True` 时只取 5 只、6 年。
