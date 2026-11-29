@@ -13,7 +13,12 @@ writes a folder the backend can run on (`trade ... --root /content/yf`):
 
 Point-in-time rules, so nothing reaches a date before it was public:
 - annual statements count as filed FILING_LAG_DAYS after the fiscal year ends;
-- market value on a financial record is the price on its filing date times the shares then;
+- market value is on every price row: that day's close times the shares in the latest
+  statement filed by then, so valuation moves with the price and not only once a year;
+- Yahoo's close is on today's share basis (old prices are divided by later splits), so
+  share counts are put on the same basis before they are multiplied or compared;
+- only returns and momentum use the dividend-adjusted close: that adjustment lowers old
+  prices by dividends paid later;
 - price rows hold only what was known on their day; the backtest works out returns itself,
   from one rebalance date's price to the next;
 - news counts from its publication day; the company profile from the last trading day fetched.
@@ -94,13 +99,18 @@ def fetch(ticker, years):
     import yfinance as yf
 
     t = yf.Ticker(ticker)
-    history = _retry(lambda: t.history(period=f"{years}y", auto_adjust=True), f"{ticker} prices")
+    history = _retry(lambda: t.history(period=f"{years}y", auto_adjust=False), f"{ticker} prices")
     prices = []
     if history is not None and not history.empty:
         for day, row in history.iterrows():
             close, volume = float(row["Close"]), float(row["Volume"])
+            adjusted = float(row.get("Adj Close", close))
             if math.isfinite(close) and close > 0 and math.isfinite(volume):
-                prices.append([str(day)[:10], close, volume])
+                # [day, close, volume, dividend-adjusted close]
+                prices.append([str(day)[:10], close, volume,
+                               adjusted if math.isfinite(adjusted) and adjusted > 0 else close])
+    splits = _retry(lambda: t.splits, f"{ticker} splits")
+    splits = [] if splits is None else [[str(day)[:10], float(ratio)] for day, ratio in splits.items()]
     info = _retry(t.get_info, f"{ticker} profile") or {}
     keep = ["shortName", "longName", "industry", "sector", "beta", "sharesOutstanding",
             "longBusinessSummary"]
@@ -109,6 +119,7 @@ def fetch(ticker, years):
         "fetched": dt.date.today().isoformat(),
         "info": {k: info.get(k) for k in keep},
         "prices": prices,
+        "splits": splits,
         "income": _statement(_retry(lambda: t.income_stmt, f"{ticker} income statement")),
         "balance": _statement(_retry(lambda: t.balance_sheet, f"{ticker} balance sheet")),
         "cashflow": _statement(_retry(lambda: t.cashflow, f"{ticker} cash flow")),
@@ -135,6 +146,42 @@ def _ratio(a, b):
 
 def _shift_days(day, days):
     return (dt.date.fromisoformat(day) + dt.timedelta(days=days)).isoformat()
+
+
+SHARES = ["Ordinary Shares Number", "Share Issued"]
+
+
+def split_factor(splits, after, until="9999"):
+    """How many shares one share became through the splits after `after`, up to `until`."""
+    factor = 1.0
+    for day, ratio in splits or []:
+        if after < day <= until and ratio > 0:
+            factor *= ratio
+    return factor
+
+
+def shares_on_todays_basis(raw, notes):
+    """The balance sheets with share counts restated for later splits, so that they can be
+    multiplied by Yahoo's close and compared across years.
+
+    Whether Yahoo's old share counts already include later splits is read off the data: across
+    a split, counts that jump by about the split ratio were reported before it."""
+    splits, balance = raw.get("splits") or [], raw["balance"]
+    periods = sorted(balance)
+    as_reported = False
+    for earlier, later in zip(periods, periods[1:]):
+        ratio = split_factor(splits, earlier, later)
+        before, after = _first(balance[earlier], SHARES), _first(balance[later], SHARES)
+        if ratio != 1.0 and before and after:
+            as_reported = abs(after / before / ratio - 1) < 0.25
+            notes.add(f"share counts before the {ratio:g}-for-1 split by {later} were "
+                      + ("as reported then; restated to today's basis" if as_reported
+                         else "already on today's basis"))
+            break
+    if not as_reported:
+        return balance
+    return {period: {k: v * split_factor(splits, period) if k in SHARES else v for k, v in items.items()}
+            for period, items in balance.items()}
 
 
 def _fundamentals(raw, period, previous, three_back, close_on, notes):
@@ -260,6 +307,8 @@ def _price_rows(prices):
     """Month-end rows (and the last day), each with what was known that day."""
     days = [p[0] for p in prices]
     close = [p[1] for p in prices]
+    # A cache written before the adjusted close was kept has three columns.
+    adjusted = [p[3] if len(p) > 3 else p[1] for p in prices]
     dollars = [p[1] * p[2] for p in prices]
     rows = []
     for i, day in enumerate(days):
@@ -267,13 +316,14 @@ def _price_rows(prices):
             continue  # not the month's last trading day, nor the last day fetched
         window = range(max(1, i - 19), i + 1)
         traded = [dollars[j] for j in window if dollars[j] > 0]
-        moves = [abs(close[j] / close[j - 1] - 1) / dollars[j] for j in window if dollars[j] > 0]
+        moves = [abs(adjusted[j] / adjusted[j - 1] - 1) / dollars[j] for j in window if dollars[j] > 0]
         rows.append({
             "trade_date": day,
             "close_price": close[i],
+            "adj_close": adjusted[i],
             "adv_usd": sum(traded) / len(traded) if traded else 0.0,
             "amihud_illiq": 1e6 * sum(moves) / len(moves) if moves else 0.0,
-            "momentum_12_1": close[i - MONTH] / close[i - YEAR] - 1 if i >= YEAR else 0.0,
+            "momentum_12_1": adjusted[i - MONTH] / adjusted[i - YEAR] - 1 if i >= YEAR else 0.0,
             "has_momentum": i >= YEAR,
             "is_halted": False,
             "is_st": False,
@@ -291,6 +341,7 @@ def build_market(raws, calibration):
             notes_by_ticker[ticker] = ["left out: under a year of prices or no statements"]
             continue
         days = [p[0] for p in raw["prices"]]
+        raw = {**raw, "balance": shares_on_todays_basis(raw, notes)}
 
         def close_on(day, prices=raw["prices"]):
             earlier = [p[1] for p in prices if p[0] <= day]
@@ -317,7 +368,14 @@ def build_market(raws, calibration):
         })
         financials.extend(records)
         for row in _price_rows(raw["prices"]):
-            prices.append({"ticker": ticker, **{k: v for k, v in row.items() if not k.startswith("has_")}})
+            row = {"ticker": ticker, **{k: v for k, v in row.items() if not k.startswith("has_")}}
+            known = [r for r in records if r["filing_date"] <= row["trade_date"]]
+            if known:
+                # Market value as of this day, from the latest statement filed by then.
+                on_file = max(known, key=lambda r: (r["filing_date"], r["period_end"]))
+                row["market_cap"] = row["close_price"] * on_file["shares_out"]
+                row["enterprise_value"] = row["market_cap"] + on_file["total_debt"] - on_file["cash"]
+            prices.append(row)
         latest = max(latest, days[-1])
 
         if info.get("longBusinessSummary"):
@@ -354,7 +412,7 @@ def build_market(raws, calibration):
               # task contract and delivery manifest.
               "assumptions": [
                   f"look_ahead:filing_date_assumed_{FILING_LAG_DAYS}_days_after_fiscal_year_end",
-                  "look_ahead:market_value_uses_prices_adjusted_for_later_splits_and_dividends",
+                  "look_ahead:market_value_is_each_days_close_times_the_shares_on_file",
                   "survivorship:universe_is_stocks_listed_today",
               ]}
     run = {
@@ -364,7 +422,8 @@ def build_market(raws, calibration):
         "notes": notes_by_ticker,
         "assumptions": {
             "filing_lag_days": FILING_LAG_DAYS,
-            "market_cap": "close on the filing date times the shares reported for the year",
+            "market_cap": "each day's close times the shares in the latest statement filed by then, "
+                          "both on today's share basis",
             "insider_net_buy_usd": "not available from yfinance; 0",
             "wacc": "4% plus beta times 5.5%, kept between 6% and 12%",
             "roic": f"EBIT after a {TAX_RATE:.0%} tax rate, over equity plus debt minus cash",

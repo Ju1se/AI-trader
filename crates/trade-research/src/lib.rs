@@ -11,7 +11,7 @@ pub use committee::{InvestmentCommittee, TargetPortfolio};
 use serde::{Deserialize, Serialize};
 use trade_core::{
     AgentEvidenceOutput, AsOfDate, PitSecuritySnapshot, ReadOnlyPitView, SchemaError,
-    UntrustedFiling, round4,
+    UntrustedFiling, day_number, round4,
 };
 use trade_quant::QuantSecurityResult;
 
@@ -61,7 +61,7 @@ impl FilingRules {
             let hits = |words: &[String]| -> Vec<String> {
                 words
                     .iter()
-                    .filter(|w| counted && item.contains_term_ci(w))
+                    .filter(|w| counted && item.states_term_ci(w))
                     .map(|w| format!("{w}({})", item.record_id))
                     .collect()
             };
@@ -438,22 +438,48 @@ impl FootnoteForensicsWorker {
 }
 
 /// The three specialists as `config/strategy.toml` sets them.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Specialists {
+    /// Financials whose period ended more than this many days before the date are stale:
+    /// the company has not reported for longer than a year and its filing delay.
+    pub stale_after_days: i64,
     pub moat: MoatWorker,
     pub management_capalloc: ManagementCapAllocWorker,
     pub footnote_forensics: FootnoteForensicsWorker,
 }
 
+impl Default for Specialists {
+    fn default() -> Self {
+        Self {
+            stale_after_days: 480,
+            moat: MoatWorker::default(),
+            management_capalloc: ManagementCapAllocWorker::default(),
+            footnote_forensics: FootnoteForensicsWorker::default(),
+        }
+    }
+}
+
 impl Specialists {
-    /// Each specialist's view of one security, always in this order.
+    /// Each specialist's view of one security, always in this order. Judgements made on
+    /// stale financials say so; the scores are not changed.
     pub fn evaluate(&self, inputs: Inputs<'_>) -> Result<Vec<AgentEvidenceOutput>, SchemaError> {
-        Ok(vec![
+        let (_, snap, _, as_of) = inputs;
+        let mut outputs = vec![
             self.moat.evaluate(inputs)?,
             self.management_capalloc.evaluate(inputs)?,
             self.footnote_forensics.evaluate(inputs)?,
-        ])
+        ];
+        let age = day_number(as_of.as_str()) - day_number(snap.period_end.as_str());
+        if age > self.stale_after_days {
+            for output in &mut outputs {
+                output.stale_data = true;
+                output
+                    .assumptions
+                    .push(format!("financials_are_{age}_days_old"));
+            }
+        }
+        Ok(outputs)
     }
 }
 
@@ -568,6 +594,91 @@ mod tests {
                 .cited_record_ids
                 .contains(&"FIL-DISP".to_string())
         );
+    }
+
+    /// A phrase that is denied is not a finding. The standard clean disclosures of a 10-K
+    /// name every red flag in order to say there is none.
+    #[test]
+    fn a_negated_phrase_is_not_a_hit() {
+        let states = |text: &str, term: &str| filing("mdna", text).states_term_ci(term);
+        for (text, term) in [
+            (
+                "There was no restatement of prior financial statements.",
+                "restatement",
+            ),
+            ("No material weakness was identified.", "material weakness"),
+            ("No SEC investigation is pending.", "sec investigation"),
+            (
+                "Management did not identify any material weakness.",
+                "material weakness",
+            ),
+            (
+                "We aren't aware of any going concern doubt.",
+                "going concern",
+            ),
+            (
+                "There was no restatement, material weakness or going concern doubt.",
+                "going concern",
+            ),
+        ] {
+            assert!(!states(text, term), "{text}");
+        }
+        for (text, term) in [
+            (
+                "We identified a material weakness in internal control.",
+                "material weakness",
+            ),
+            ("The restatement was not anticipated.", "restatement"),
+            ("Sales did not grow. A restatement followed.", "restatement"),
+            (
+                "No changes were made. However, a Material Weakness exists.",
+                "material weakness",
+            ),
+        ] {
+            assert!(states(text, term), "{text}");
+        }
+
+        // So a clean disclosure no longer vetoes, and a real one still does.
+        let dt = AsOfDate::new("2026-02-10").unwrap();
+        let snap = disp_corp();
+        let quant =
+            &score_pit_universe(std::slice::from_ref(&snap), &dt, &FactorParams::default())[0];
+        let judge = |text: &str| {
+            let view = MockView {
+                filings: vec![filing("mdna", text)],
+            };
+            let inputs = (&view as &dyn ReadOnlyPitView, &snap, quant, &dt);
+            FootnoteForensicsWorker::default().evaluate(inputs).unwrap()
+        };
+        assert!(!judge("No material weakness was identified. There was no restatement.").hard_veto);
+        assert!(judge("We identified a material weakness in internal control.").hard_veto);
+    }
+
+    /// Judgements made on financials more than a year and a filing delay old say so; the
+    /// scores are the same.
+    #[test]
+    fn judgements_on_stale_financials_are_marked() {
+        let snap = disp_corp(); // its year ended on 2025-12-31
+        let view = MockView { filings: vec![] };
+        let on = |date: &str| {
+            let dt = AsOfDate::new(date).unwrap();
+            let quant =
+                &score_pit_universe(std::slice::from_ref(&snap), &dt, &FactorParams::default())[0];
+            let inputs = (&view as &dyn ReadOnlyPitView, &snap, quant, &dt);
+            Specialists::default().evaluate(inputs).unwrap()
+        };
+        let (fresh, stale) = (on("2026-02-10"), on("2027-06-01"));
+        assert!(fresh.iter().all(|o| !o.stale_data));
+        assert!(stale.iter().all(|o| o.stale_data));
+        assert!(
+            stale[0]
+                .assumptions
+                .contains(&"financials_are_517_days_old".to_string())
+        );
+        let scores = |outputs: &[AgentEvidenceOutput]| -> Vec<f64> {
+            outputs.iter().map(|o| o.score).collect()
+        };
+        assert_eq!(scores(&fresh), scores(&stale));
     }
 
     #[test]

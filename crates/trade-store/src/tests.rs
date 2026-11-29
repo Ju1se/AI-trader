@@ -374,6 +374,49 @@ async fn unsent_action_returns_its_approval_and_unknown_one_freezes_the_task() {
     assert_eq!(reload(&store, &task).await.state(), &TaskState::Running);
 }
 
+/// An action belongs to the task that registered it. Another task can neither get it
+/// replayed as its own result nor settle it, so it cannot hand back the first task's
+/// approval either.
+#[tokio::test]
+async fn an_action_belongs_to_the_task_that_registered_it() {
+    let store = store().await;
+    let (mine, theirs) = (running(&store, "T1").await, running(&store, "T2").await);
+    let tool = Order::new(vec![Err(ExecError::Unknown("timeout after send".into()))]);
+    let req = approved_order(&store, &mine, &tool).await;
+    let approval_id = req.approval_id.clone().unwrap();
+    assert!(matches!(
+        run(&store, &tool, &req).await,
+        Err(GateError::PostDispatchUnknown { .. })
+    ));
+
+    // The same key from the other task is refused before anything else happens.
+    let reused = run(&store, &tool, &order_request(&theirs, "K1")).await;
+    assert!(
+        matches!(
+            reused,
+            Err(GateError::PreDispatch(
+                PreDispatchError::IdempotencyKeyReused(_)
+            ))
+        ),
+        "{reused:?}"
+    );
+    // Nor can the other task settle it as never sent.
+    let mut other = reload(&store, &theirs).await;
+    let not_sent = DispatchResult::NotSent {
+        detail: "claimed by another task".into(),
+    };
+    let err = store
+        .reconcile(&req.idempotency_key, &not_sent, &mut other, "recovery")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not awaiting a result"), "{err}");
+    assert_eq!(
+        store.approval(&approval_id).await.unwrap().unwrap().status,
+        ApprovalStatus::Consumed
+    );
+    assert_eq!(store.unsettled_actions().await.unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn task_with_an_action_in_flight_cannot_be_cancelled() {
     let store = store().await;

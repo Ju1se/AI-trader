@@ -60,6 +60,9 @@ footnote_forensics = 0.20
 # The three specialists (D1). Weights, the size of a signal that counts as full, what a
 # keyword hit is worth, the keywords themselves, and how far a specialist trusts itself
 # without filings. These are the Python MVP's values; changing them needs no recompile.
+[specialists]
+stale_after_days = 480 # financials older than this are marked stale: a year plus the filing delay
+
 [specialists.moat]
 roic_spread_weight = 0.45
 roic_spread_full = 0.12     # ROIC minus WACC that counts as +1

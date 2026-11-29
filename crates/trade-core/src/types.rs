@@ -310,10 +310,29 @@ impl UntrustedFiling {
         )
     }
 
-    pub fn contains_term_ci(&self, term: &str) -> bool {
-        self.content
-            .to_ascii_lowercase()
-            .contains(&term.to_ascii_lowercase())
+    /// Whether the text states `term`, case-insensitively: it occurs at least once without
+    /// a negation among the five words before it in the same sentence. "No material
+    /// weakness was identified" does not state a material weakness; "we identified a
+    /// material weakness" does. A negation after the term, or in another sentence, does not
+    /// count. This is a word rule, not understanding: a sentence it misreads is possible.
+    pub fn states_term_ci(&self, term: &str) -> bool {
+        const NEGATIONS: [&str; 8] = [
+            "no", "not", "never", "without", "neither", "nor", "none", "cannot",
+        ];
+        let (text, term) = (self.content.to_ascii_lowercase(), term.to_ascii_lowercase());
+        text.match_indices(&term).any(|(at, _)| {
+            let before = &text[..at];
+            let sentence = before
+                .rfind(['.', ';', '!', '?', '\n'])
+                .map_or(0, |end| end + 1);
+            let negated = before[sentence..]
+                .split(|c: char| !c.is_alphanumeric() && c != '\'')
+                .filter(|word| !word.is_empty())
+                .rev()
+                .take(5)
+                .any(|word| NEGATIONS.contains(&word) || word.ends_with("n't"));
+            !negated
+        })
     }
 }
 

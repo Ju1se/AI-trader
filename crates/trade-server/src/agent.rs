@@ -348,8 +348,14 @@ impl Harness {
             } else {
                 ""
             };
+            // The company has not reported for over a year: the judgement rests on old numbers.
+            let stale = if d.worker_outputs.iter().any(|o| o.stale_data) {
+                " STALE-FINANCIALS"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "{} {:+.3} {:.3}{veto}{review}",
+                "{} {:+.3} {:.3}{veto}{review}{stale}",
                 d.ticker, d.consensus_score, d.dispersion
             ));
         }

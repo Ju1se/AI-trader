@@ -889,6 +889,25 @@ impl Harness {
         confirmer_id: &str,
         review_minutes: f64,
     ) -> Result<TaskRecord, GateError> {
+        // Only the person the delivery waits for accepts it, whoever calls this.
+        let task = self.task(task_id).await?;
+        if let TaskState::Settling(wait) = task.state()
+            && wait.owner_id != confirmer_id
+        {
+            let why = format!("{confirmer_id} is not the person this delivery waits for");
+            return Err(PreDispatchError::SeparationOfDutiesViolation(why).into());
+        }
+        self.complete(task_id, confirmer_id, review_minutes).await
+    }
+
+    /// Complete a settling task: by its requester's acceptance, or by the sweeper when the
+    /// settlement window passes without a dispute.
+    async fn complete(
+        &self,
+        task_id: &TaskId,
+        confirmer_id: &str,
+        review_minutes: f64,
+    ) -> Result<TaskRecord, GateError> {
         let mut task = self.task(task_id).await?;
         task.transition(TaskState::Completed, self.store.now())?;
         self.store
@@ -941,13 +960,19 @@ impl Harness {
         .await
     }
 
-    /// A later check finds a completed task's outcome wrong.
+    /// A later check finds a completed task's outcome wrong. Reopening is a rework, so a
+    /// task that has used its reworks stays completed and the caller is told why.
     pub async fn reopen(
         &self,
         task_id: &TaskId,
         reason: &str,
         by: &str,
     ) -> Result<TaskRecord, GateError> {
+        let task = self.task(task_id).await?;
+        let limits = self.config_of(&task).await?.budget_limits;
+        if matches!(task.state(), TaskState::Completed) && task.reworks_used >= limits.max_reworks {
+            return Err(PreDispatchError::LimitReached("max_reworks".into()).into());
+        }
         self.move_to(
             task_id,
             TaskState::Running,
@@ -1095,7 +1120,7 @@ impl Harness {
                 }
             }
             TaskState::Settling(_) => {
-                self.confirm_settlement(&task.task_id, "settlement_window", 0.0)
+                self.complete(&task.task_id, "settlement_window", 0.0)
                     .await?;
             }
             // Nobody gave more budget: verify and deliver what is done.

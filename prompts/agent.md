@@ -6,7 +6,7 @@ Reply with one JSON object and nothing else:
 Tools:
 
 1. research {}
-   Three specialists and an investment committee review the best candidates for the task's date. Returns, for each security, the consensus score, the dispersion between reviewers, whether it is vetoed and whether it needs a person's review, plus the committee's suggested weights. A security marked NOT-REVIEWED was only screened: the specialists did not examine it, and it cannot be held. Do this first.
+   Three specialists and an investment committee review the best candidates for the task's date. Returns, for each security, the consensus score, the dispersion between reviewers, whether it is vetoed and whether it needs a person's review, plus the committee's suggested weights. A security marked NOT-REVIEWED was only screened: the specialists did not examine it, and it cannot be held. STALE-FINANCIALS means the company has not reported for over a year, so the judgement rests on old numbers; say so in your note if you hold it. Do this first.
 
 2. screen {}
    The quantitative screen alone: every security's score and veto reasons. Optional.

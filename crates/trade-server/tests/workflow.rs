@@ -93,6 +93,14 @@ async fn full_run_completes_and_a_reopened_task_counts_once() {
     );
     assert_eq!(h.broker.count_orders_for_task(&task), 1);
 
+    // Only the person the delivery waits for can accept it.
+    let stranger = h.confirm_settlement(&task, "approver_bob", 1.0).await;
+    assert!(
+        stranger
+            .unwrap_err()
+            .to_string()
+            .contains("separation_of_duties"),
+    );
     h.confirm_settlement(&task, "pm_alice", 3.0).await.unwrap();
     let first = h.store.unit_economics(12_000).await.unwrap();
     assert_eq!((first.ended_tasks, first.completed_tasks), (1, 1));
@@ -110,6 +118,7 @@ async fn full_run_completes_and_a_reopened_task_counts_once() {
     let after = h.store.unit_economics(12_000).await.unwrap();
     assert_eq!(after.completed_tasks, 1);
     assert!(after.all_in_cost_usd > first.all_in_cost_usd);
+
     assert_eq!(
         h.store
             .memories(Some("pending_review"))
@@ -118,6 +127,20 @@ async fn full_run_completes_and_a_reopened_task_counts_once() {
             .len(),
         2
     );
+
+    // Reopening is a rework. With the two this task type allows used up, the task stays
+    // completed and the caller is told why.
+    h.reopen(&task, "second_look", "pm_alice").await.unwrap();
+    h.advance(&task).await.unwrap();
+    h.confirm_settlement(&task, "pm_alice", 1.0).await.unwrap();
+    let refused = h.reopen(&task, "third_look", "pm_alice").await;
+    assert!(
+        refused
+            .unwrap_err()
+            .to_string()
+            .contains("limit_reached:max_reworks")
+    );
+    assert_eq!(h.task(&task).await.unwrap().state().code(), "COMPLETED");
 }
 
 /// C2: a refused irreversible step that the contract lets a person do instead is skipped,

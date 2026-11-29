@@ -212,8 +212,12 @@ pub trait Tool {
     ) -> impl Future<Output = Result<(), String>>;
 }
 
+/// The identity of an action: what an approval is bound to, and what a replay must match.
+/// The tool and the target are written with their lengths, so no choice of names makes two
+/// different actions read the same.
 pub fn payload_hash(tool: &str, target: &str, canonical_args: &str) -> String {
-    sha256_hex(format!("{tool}|{target}|{canonical_args}").as_bytes())
+    let (tool_len, target_len) = (tool.len(), target.len());
+    sha256_hex(format!("{tool_len}:{tool}|{target_len}:{target}|{canonical_args}").as_bytes())
 }
 
 /// Diagram 3a in its fixed order. Every refusal comes before any request for approval.
@@ -294,11 +298,13 @@ fn evaluate<T: Tool>(
 
     // 7a. An action already registered under this key is replayed or refused, never sent
     // again. Checked before approval so that a replay does not ask for a second approval.
+    // A key belongs to the task that first used it: another task's action is never replayed
+    // to this one, whatever it carries.
     let payload_hash = payload_hash(name, &req.target, &canonical_args);
     if let Some(intent) = &ctx.existing_intent {
         let key = || req.idempotency_key.to_string();
         match (&intent.status, &intent.backend_receipt_id) {
-            _ if intent.payload_hash != payload_hash => {
+            _ if intent.task_id != task.task_id || intent.payload_hash != payload_hash => {
                 return Err(Deny(E::IdempotencyKeyReused(key())));
             }
             (ActionIntentStatus::Verified, Some(receipt_id)) => {

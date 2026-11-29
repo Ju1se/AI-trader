@@ -171,7 +171,8 @@ impl Fact<'_> {
                 task.spend = UsdCents::from_cents(task.spend.cents() + cost.amount.cents());
             }
             Fact::Finished { key, result } => {
-                ledger::settle_action_in(conn, key, result, "('DISPATCHED')", now).await?;
+                let from = "('DISPATCHED')";
+                ledger::settle_action_in(conn, &task.task_id, key, result, from, now).await?;
                 match result {
                     DispatchResult::Verified { .. } => task.consecutive_denials = 0,
                     DispatchResult::NotSent { .. } => {}

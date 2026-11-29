@@ -197,7 +197,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | `POST /v1/tasks/{id}/settle` | `{"decision": "accept", "review_minutes": 3}` | `COMPLETED`。`review_minutes` 计入人工成本 |
 | `POST /v1/tasks/{id}/settle` | `{"decision": "return", "comment": "补上缺口"}` | `RUNNING`,算一次返工 |
 | `POST /v1/tasks/{id}/cancel` | `{"reason": "不需要了"}` | `CANCELLED` |
-| `POST /v1/tasks/{id}/reopen` | `{"reason": "发现公司行动遗漏"}` | `RUNNING`,算一次返工 |
+| `POST /v1/tasks/{id}/reopen` | `{"reason": "发现公司行动遗漏"}` | `RUNNING`,算一次返工。返工次数已用完时返回 409,错误码 `limit_reached`,任务保持 `COMPLETED` |
 | `POST /v1/tasks/{id}/hand-back` | 无 | `RUNNING` |
 | `POST /v1/tasks/{id}/resolve` | `{"idempotency_key": "submit_paper_orders:DRAFT-…", "outcome": "sent", "receipt_id": "PO-…"}` | 动作记为已核对。任务仍是 `HANDED_OFF`,接手人再交回或由发起人取消 |
 | `POST /v1/tasks/{id}/resolve` | `{"idempotency_key": "…", "outcome": "not_sent"}` | 动作记为没发出,它用过的批准退回,交回后会用同一个幂等键重发 |
@@ -282,7 +282,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 
 `GET /v1/tasks/{id}/actions` 是这个任务的动作,读也算:`idempotency_key`、`task_id`、`tool_name`、`target`、`args`(参数,JSON 对象)、`payload_hash`、`status`(`DISPATCHED`、`VERIFIED`、`UNKNOWN`、`FAILED`)、`backend_receipt_id`(外部回执)、`readback_verified`(回读是否核对通过)。
 
-`GET /v1/tasks/{id}/evaluations` 是委员会对每只股票的结论:`ticker`、`as_of_date`、`quant_base_score`(量化分)、`consensus_score`(委员会共识分)、`dispersion`(专家分歧度)、`hard_veto` 和 `veto_reasons`、`escalate_review`(分歧大,需要人复核),以及 `worker_outputs`。`worker_outputs` 里每条是一个专家的意见:`agent`、`score`(-1 到 1)、`confidence`(0 到 1)、`hard_veto`、`evidence`、`cited_record_ids`(引用的记录,验收时核对它们在调仓日之前已公开)、`missingness`、`stale_data`、`assumptions`。
+`GET /v1/tasks/{id}/evaluations` 是委员会对每只股票的结论:`ticker`、`as_of_date`、`quant_base_score`(量化分)、`consensus_score`(委员会共识分)、`dispersion`(专家分歧度)、`hard_veto` 和 `veto_reasons`、`escalate_review`(分歧大,需要人复核),以及 `worker_outputs`。`worker_outputs` 里每条是一个专家的意见:`agent`、`score`(-1 到 1)、`confidence`(0 到 1)、`hard_veto`、`evidence`、`cited_record_ids`(引用的记录,验收时核对它们在调仓日之前已公开)、`missingness`、`stale_data`(财报期末距调仓日超过 480 天时为 true,分数不变)、`assumptions`。
 
 `GET /v1/task-types` 返回任务类型的列表,现在只有一个。每个有:
 

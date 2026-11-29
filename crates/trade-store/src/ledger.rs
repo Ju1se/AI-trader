@@ -108,6 +108,7 @@ async fn action_in(
 /// that never left gives back the approval it used, since that approval was not spent.
 pub(crate) async fn settle_action_in(
     conn: &mut AnyConnection,
+    task_id: &TaskId,
     key: &IdempotencyKey,
     result: &DispatchResult,
     from: &str,
@@ -123,7 +124,7 @@ pub(crate) async fn settle_action_in(
     let sql = format!(
         "UPDATE actions SET status = $1, backend_receipt_id = $2, readback_verified = $3,
              detail = $4, updated_epoch_s = $5
-         WHERE idempotency_key = $6 AND status IN {from}"
+         WHERE idempotency_key = $6 AND task_id = $7 AND status IN {from}"
     );
     let updated = sqlx::query(&sql)
         .bind(status)
@@ -132,6 +133,7 @@ pub(crate) async fn settle_action_in(
         .bind(detail)
         .bind(now)
         .bind(key.as_str())
+        .bind(task_id.as_str())
         .execute(&mut *conn)
         .await
         .map_err(db)?;
@@ -276,6 +278,7 @@ impl GateLedger for Store {
                  approval_id = EXCLUDED.approval_id, detail = NULL,
                  updated_epoch_s = EXCLUDED.updated_epoch_s
              WHERE actions.status = 'FAILED'
+               AND actions.task_id = EXCLUDED.task_id
                AND actions.payload_hash = EXCLUDED.payload_hash",
         )
         .bind(key)
@@ -425,7 +428,7 @@ impl Store {
     ) -> Result<(), GateError> {
         let now = self.now();
         let mut tx = self.begin().await?;
-        settle_action_in(&mut tx, key, result, UNSETTLED, now).await?;
+        settle_action_in(&mut tx, &task.task_id, key, result, UNSETTLED, now).await?;
         let change = Change::new("reconciled", actor, result_name(result)).about(key);
         commit_task(tx, task, &change, now).await
     }

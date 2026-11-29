@@ -521,10 +521,17 @@ impl SubmitOrders {
         }
     }
 
-    /// The broker shows exactly the requested orders: same tickers, weights and amounts.
+    /// The broker shows exactly the requested orders, placed for this action: same key (and
+    /// so the same draft and task), same tickers, weights and amounts.
     fn matches(receipt: &BrokerOrderReceipt, args: &PortfolioActionPayload) -> Result<(), String> {
         if receipt.status != "FILLED" {
             return Err(format!("order_status:{}", receipt.status));
+        }
+        if receipt.idempotency_key != action_key(ORDER_TOOL, args).as_str() {
+            return Err(format!(
+                "order_of_another_action:{}",
+                receipt.idempotency_key
+            ));
         }
         let capital = args
             .portfolio_capital_cents
