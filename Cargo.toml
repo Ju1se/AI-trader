@@ -26,5 +26,6 @@ axum = "0.8"
 futures-util = "0.3"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors"] }
-# Plain HTTP for a model next to the server; add "rustls-tls" for hosted HTTPS endpoints.
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+# HTTPS is for the data builder (sec.gov, Yahoo); a model next to the server is plain HTTP.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+regex = "1"

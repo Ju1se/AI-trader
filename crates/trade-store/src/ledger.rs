@@ -4,12 +4,13 @@ use sqlx::AnyConnection;
 use sqlx::FromRow;
 use trade_core::{
     ActionIntentRecord, ActionIntentStatus, ApprovalId, ApprovalRecord, ApprovalStatus, GateError,
-    IdempotencyKey, PreDispatchError, TaskId, TaskRecord,
+    IdempotencyKey, Plan, PreDispatchError, TaskId, TaskRecord,
 };
 use trade_gate::{DispatchResult, GateContext, GateLedger, NewApproval};
 
 use crate::tasks::{UNSETTLED, save_in, task_in, task_type_in, unsettled_action_in};
-use crate::{Change, Fact, Store, db, new_id, not_found};
+use crate::tasks::{commit_task, insert_plan_in};
+use crate::{Change, Fact, Store, all, db, new_id};
 
 #[derive(FromRow)]
 struct ApprovalRow {
@@ -103,14 +104,11 @@ async fn action_in(
         .transpose()
 }
 
-fn actions_from(rows: Vec<ActionRow>) -> Result<Vec<ActionIntentRecord>, GateError> {
-    rows.into_iter().map(ActionIntentRecord::try_from).collect()
-}
-
 /// Record how a sent action ended, if it is still in one of the `from` statuses. An action
 /// that never left gives back the approval it used, since that approval was not spent.
 pub(crate) async fn settle_action_in(
     conn: &mut AnyConnection,
+    task_id: &TaskId,
     key: &IdempotencyKey,
     result: &DispatchResult,
     from: &str,
@@ -126,7 +124,7 @@ pub(crate) async fn settle_action_in(
     let sql = format!(
         "UPDATE actions SET status = $1, backend_receipt_id = $2, readback_verified = $3,
              detail = $4, updated_epoch_s = $5
-         WHERE idempotency_key = $6 AND status IN {from}"
+         WHERE idempotency_key = $6 AND task_id = $7 AND status IN {from}"
     );
     let updated = sqlx::query(&sql)
         .bind(status)
@@ -135,6 +133,7 @@ pub(crate) async fn settle_action_in(
         .bind(detail)
         .bind(now)
         .bind(key.as_str())
+        .bind(task_id.as_str())
         .execute(&mut *conn)
         .await
         .map_err(db)?;
@@ -175,10 +174,10 @@ impl GateLedger for Store {
         let mut conn = self.pool.acquire().await.map_err(db)?;
         let task = task_in(&mut conn, task_id)
             .await?
-            .ok_or_else(|| not_found("task", task_id))?;
+            .ok_or_else(|| GateError::not_found("task", task_id))?;
         let config = task_type_in(&mut conn, &task.task_type, &task.config_version)
             .await?
-            .ok_or_else(|| not_found("task_type", &task.config_version))?;
+            .ok_or_else(|| GateError::not_found("task_type", &task.config_version))?;
         let approval = match approval_id {
             Some(id) => approval_in(&mut conn, id).await?,
             None => None,
@@ -278,7 +277,8 @@ impl GateLedger for Store {
              ON CONFLICT (idempotency_key) DO UPDATE SET status = 'DISPATCHED',
                  approval_id = EXCLUDED.approval_id, detail = NULL,
                  updated_epoch_s = EXCLUDED.updated_epoch_s
-             WHERE actions.status IN ('FAILED', 'PLANNED')
+             WHERE actions.status = 'FAILED'
+               AND actions.task_id = EXCLUDED.task_id
                AND actions.payload_hash = EXCLUDED.payload_hash",
         )
         .bind(key)
@@ -332,10 +332,8 @@ impl Store {
         .bind(status.map(ApprovalStatus::as_str))
         .fetch_all(&self.pool)
         .await
-        .map_err(db)?
-        .into_iter()
-        .map(ApprovalRecord::try_from)
-        .collect()
+        .map_err(db)
+        .and_then(all)
     }
 
     /// A task's approvals, newest first.
@@ -346,24 +344,25 @@ impl Store {
         .bind(task_id.as_str())
         .fetch_all(&self.pool)
         .await
-        .map_err(db)?
-        .into_iter()
-        .map(ApprovalRecord::try_from)
-        .collect()
+        .map_err(db)
+        .and_then(all)
     }
 
     /// Record a decision and save `task` with its next state, in one transaction. A
     /// pending approval can be approved, rejected or expired; an approved one that was not
     /// used yet can still be revoked (rejected) or expire. Nothing past its deadline can be
     /// approved.
+    ///
+    /// `decision` is the approval with its new status, approver and note. A refusal the
+    /// task goes on without also stores `replan`, the plan's next version.
     pub async fn decide_approval(
         &self,
-        id: &ApprovalId,
-        status: ApprovalStatus,
-        approver_id: Option<&str>,
-        note: Option<&str>,
+        decision: &ApprovalRecord,
         task: &mut TaskRecord,
+        actor: &str,
+        replan: Option<&Plan>,
     ) -> Result<(), GateError> {
+        let (id, status) = (&decision.approval_id, decision.status);
         let now = self.now();
         let mut tx = self.begin().await?;
         let decided = sqlx::query(
@@ -374,8 +373,8 @@ impl Store {
                AND ($1 <> 'APPROVED' OR expires_at_epoch_s > $4)",
         )
         .bind(status.as_str())
-        .bind(approver_id)
-        .bind(note)
+        .bind(decision.approver_id.as_deref())
+        .bind(decision.decision_note.as_deref())
         .bind(now)
         .bind(id.as_str())
         .bind(task.task_id.as_str())
@@ -387,12 +386,12 @@ impl Store {
                 "approval {id} cannot take this decision"
             )));
         }
-        let actor = approver_id.unwrap_or("sweeper");
+        if let Some(plan) = replan {
+            let reason = format!("approval_{}:{id}", status.as_str().to_lowercase());
+            insert_plan_in(&mut tx, &task.task_id, plan, &reason, now).await?;
+        }
         let change = Change::new("approval_decided", actor, status.as_str()).about(id);
-        let version = save_in(&mut tx, task, &change, now).await?;
-        tx.commit().await.map_err(db)?;
-        task.set_persisted_version(version);
-        Ok(())
+        commit_task(tx, task, &change, now).await
     }
 
     pub async fn actions(&self, task_id: &TaskId) -> Result<Vec<ActionIntentRecord>, GateError> {
@@ -403,7 +402,7 @@ impl Store {
         .fetch_all(&self.pool)
         .await
         .map_err(db)?;
-        actions_from(rows)
+        all(rows)
     }
 
     /// Actions sent but not settled, across all tasks: what recovery must reconcile.
@@ -415,7 +414,7 @@ impl Store {
             .fetch_all(&self.pool)
             .await
             .map_err(db)?;
-        actions_from(rows)
+        all(rows)
     }
 
     /// Settle an action after checking the target system, and save `task` with its next
@@ -429,11 +428,8 @@ impl Store {
     ) -> Result<(), GateError> {
         let now = self.now();
         let mut tx = self.begin().await?;
-        settle_action_in(&mut tx, key, result, UNSETTLED, now).await?;
+        settle_action_in(&mut tx, &task.task_id, key, result, UNSETTLED, now).await?;
         let change = Change::new("reconciled", actor, result_name(result)).about(key);
-        let version = save_in(&mut tx, task, &change, now).await?;
-        tx.commit().await.map_err(db)?;
-        task.set_persisted_version(version);
-        Ok(())
+        commit_task(tx, task, &change, now).await
     }
 }

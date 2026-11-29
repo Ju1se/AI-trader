@@ -1,0 +1,809 @@
+//! SEC EDGAR: a company's annual reports as it filed them.
+//!
+//! The SEC asks every automated client to say who it is. [`SecClient`] is given that
+//! contact, sends it as the User-Agent header and does nothing else with it: it is not
+//! printed, cached or written to any file. Without a contact no request is made. Every
+//! answer is cached, so a rerun asks the SEC nothing it already has.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use regex::Regex;
+use serde_json::Value;
+use trade_core::day_number;
+
+/// The `source` of every text taken from a 10-K.
+pub const SOURCE_10K: &str = "SEC_EDGAR_10K";
+/// Four requests a second, under the SEC's limit of ten.
+const PAUSE: Duration = Duration::from_millis(250);
+const NO_CONTACT: &str = "SEC_CONTACT is not set. The SEC asks automated clients to identify \
+    themselves: set it to a name and an email address, for example\n    \
+    export SEC_CONTACT=\"Your Name you@example.com\"\nIt is sent to sec.gov as the User-Agent \
+    header and is not stored or printed.";
+
+/// The body at `url`, from the cache file `path` if it is there, else fetched after `pause`
+/// and cached. Errors name the URL and never the headers.
+///
+/// "Too many requests", a server error or a timeout is tried again after waiting 2, 4 and
+/// 8 seconds. A refusal (403) is not: it starts with `refused:`, and the caller stops.
+pub(crate) async fn cached(
+    http: &reqwest::Client,
+    url: &str,
+    path: PathBuf,
+    user_agent: &str,
+    pause: Duration,
+) -> Result<Vec<u8>, String> {
+    if let Ok(bytes) = std::fs::read(&path) {
+        return Ok(bytes);
+    }
+    let failed = |what: &str| format!("fetch_failed:{what}:{url}");
+    let mut wait = pause;
+    let mut attempt = 0;
+    let bytes = loop {
+        tokio::time::sleep(wait).await;
+        attempt += 1;
+        let last = attempt == 4;
+        wait = Duration::from_secs(1 << attempt);
+        let response = match http
+            .get(url)
+            .header(reqwest::header::USER_AGENT, user_agent)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(e) if e.is_timeout() && !last => continue,
+            Err(e) => {
+                return Err(failed(if e.is_timeout() {
+                    "timeout"
+                } else {
+                    "unreachable"
+                }));
+            }
+        };
+        let status = response.status();
+        if status == reqwest::StatusCode::FORBIDDEN {
+            return Err(format!("refused:{status}:{url}"));
+        }
+        if (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()) && !last {
+            continue;
+        }
+        if !status.is_success() {
+            return Err(failed(status.as_str()));
+        }
+        break response.bytes().await.map_err(|_| failed("body"))?;
+    };
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    Ok(bytes.to_vec())
+}
+
+pub struct SecClient {
+    pub(crate) http: reqwest::Client,
+    contact: Option<String>,
+    cache: PathBuf,
+}
+
+impl SecClient {
+    /// `contact` is what the SEC should see as the User-Agent; `cache` is a folder.
+    pub fn new(cache: impl Into<PathBuf>, contact: Option<String>) -> Result<Self, String> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            http,
+            contact: contact.filter(|c| !c.trim().is_empty()),
+            cache: cache.into(),
+        })
+    }
+
+    /// The body at `url`, cached as `name`. Asks the SEC only when the cache has no answer,
+    /// and only when a contact was given.
+    pub async fn get(&self, url: &str, name: &str) -> Result<Vec<u8>, String> {
+        let path = self.cache.join(name);
+        if !path.exists() && self.contact.is_none() {
+            return Err(NO_CONTACT.into());
+        }
+        let contact = self.contact.as_deref().unwrap_or_default();
+        cached(&self.http, url, path, contact, PAUSE).await
+    }
+
+    pub async fn json(&self, url: &str, name: &str) -> Result<Value, String> {
+        serde_json::from_slice(&self.get(url, name).await?)
+            .map_err(|e| format!("bad_json:{url}:{e}"))
+    }
+
+    /// A 10-K as plain text. The text is cached, not the document: the document is several
+    /// megabytes of markup, and with the text kept the sections can be cut again under new
+    /// rules without asking the SEC for anything.
+    pub async fn report_text(&self, cik: u64, filing: &AnnualFiling) -> Result<String, String> {
+        let kept = self.cache.join(format!("{}.txt", filing.accession));
+        if let Ok(text) = std::fs::read_to_string(&kept) {
+            return Ok(text);
+        }
+        let (folder, name) = (
+            filing.accession.replace('-', ""),
+            format!("{}.htm", filing.accession),
+        );
+        let url = format!(
+            "https://www.sec.gov/Archives/edgar/data/{cik}/{folder}/{}",
+            filing.document
+        );
+        let document = self.get(&url, &name).await?;
+        let text = plain_text(&String::from_utf8_lossy(&document));
+        std::fs::write(&kept, &text).map_err(|e| e.to_string())?;
+        std::fs::remove_file(self.cache.join(name)).map_err(|e| e.to_string())?;
+        Ok(text)
+    }
+
+    /// The text sections of a 10-K, each cut to `limit` characters.
+    pub async fn report_sections(
+        &self,
+        cik: u64,
+        filing: &AnnualFiling,
+        limit: usize,
+    ) -> Result<BTreeMap<String, String>, String> {
+        Ok(sections_of_text(
+            &self.report_text(cik, filing).await?,
+            limit,
+        ))
+    }
+}
+
+/// One 10-K in the SEC's list of a company's filings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnualFiling {
+    /// The SEC's accession number: the filing's identity, and what a citation points at.
+    pub accession: String,
+    pub filed: String,
+    pub period: String,
+    pub document: String,
+}
+
+/// The 10-K filings in the SEC's lists of a company's filings, oldest first. `pages` are the
+/// `submissions` answer and any older pages it names. A later report for a period that
+/// already has one (an amendment, a repeat) is dropped: the first one filed stands.
+pub fn annual_filings(pages: &[Value]) -> Vec<AnnualFiling> {
+    let mut found = Vec::new();
+    for page in pages {
+        let list = page.pointer("/filings/recent").unwrap_or(page);
+        let column = |name: &str| list[name].as_array().cloned().unwrap_or_default();
+        let text = |cell: &Value| cell.as_str().unwrap_or_default().to_string();
+        let (forms, accessions, filed, periods, documents) = (
+            column("form"),
+            column("accessionNumber"),
+            column("filingDate"),
+            column("reportDate"),
+            column("primaryDocument"),
+        );
+        for (k, form) in forms.iter().enumerate() {
+            let cell = |cells: &[Value]| cells.get(k).map(text).unwrap_or_default();
+            if form == "10-K" && !cell(&periods).is_empty() {
+                found.push(AnnualFiling {
+                    accession: cell(&accessions),
+                    filed: cell(&filed),
+                    period: cell(&periods),
+                    document: cell(&documents),
+                });
+            }
+        }
+    }
+    found.sort_by(|a, b| a.filed.cmp(&b.filed));
+    let mut seen = BTreeSet::new();
+    found.retain(|f| seen.insert(f.period.clone()));
+    found
+}
+
+/// Statement items by our own names.
+pub type Items = BTreeMap<&'static str, f64>;
+
+/// What one 10-K states: this year's figures, last year's as printed next to them, and the
+/// share count on its cover (as of `share_date`, some weeks after the year ends).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Statement {
+    pub this: Items,
+    pub last: Items,
+    pub shares: Option<f64>,
+    pub share_date: String,
+    /// Where a second-choice tag or a sum of parts was used.
+    pub notes: Vec<String>,
+}
+
+/// Each item and the XBRL tags that may carry it, best first.
+#[rustfmt::skip]
+const TAGS: &[(&str, &[&str])] = &[
+    ("revenue", &["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet",
+                  "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueGoodsNet"]),
+    // Target, for one, tags its net earnings only as what is available to common holders.
+    ("net_income", &["NetIncomeLoss", "ProfitLoss", "NetIncomeLossAvailableToCommonStockholdersBasic"]),
+    ("cost_of_revenue", &["CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfGoodsSold"]),
+    ("gross_profit", &["GrossProfit"]),
+    ("operating_income", &["OperatingIncomeLoss"]),
+    ("interest_expense", &["InterestExpense", "InterestExpenseNonoperating", "InterestExpenseDebt"]),
+    ("sga", &["SellingGeneralAndAdministrativeExpense"]),
+    ("total_assets", &["Assets"]),
+    ("equity", &["StockholdersEquity",
+                 "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"]),
+    ("cash", &["CashAndCashEquivalentsAtCarryingValue",
+               "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"]),
+    ("current_assets", &["AssetsCurrent"]),
+    ("current_liabilities", &["LiabilitiesCurrent"]),
+    ("total_liabilities", &["Liabilities"]),
+    ("retained_earnings", &["RetainedEarningsAccumulatedDeficit"]),
+    ("goodwill", &["Goodwill"]),
+    ("receivables", &["AccountsReceivableNetCurrent", "ReceivablesNetCurrent"]),
+    ("ppe", &["PropertyPlantAndEquipmentNet"]),
+    ("total_debt", &["DebtLongtermAndShorttermCombinedAmount"]),
+    ("cfo", &["NetCashProvidedByUsedInOperatingActivities",
+              "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"]),
+    ("capex", &["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets"]),
+    ("sbc", &["ShareBasedCompensation", "AllocatedShareBasedCompensationExpense"]),
+    ("depreciation", &["DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
+                       "Depreciation"]),
+];
+/// Without one tag for all debt, it is the sum of these, where tagged.
+const DEBT_PARTS: &[&[&str]] = &[
+    &["LongTermDebtNoncurrent", "LongTermDebt"],
+    &["LongTermDebtCurrent"],
+    &["ShortTermBorrowings"],
+    &["CommercialPaper"],
+];
+/// Shares: the cover page first, then the balance sheet, then the year's average.
+const SHARE_TAGS: &[(&str, &str)] = &[
+    ("dei", "EntityCommonStockSharesOutstanding"),
+    ("us-gaap", "CommonStockSharesOutstanding"),
+    ("us-gaap", "WeightedAverageNumberOfSharesOutstandingBasic"),
+];
+
+/// The values one filing gives for a tag, by period end: whole years, and balances on a
+/// day. Quarters inside an annual report are left out.
+fn in_filing(facts: &Value, taxonomy: &str, tag: &str, accession: &str) -> BTreeMap<String, f64> {
+    rows_in_filing(facts, taxonomy, tag, accession)
+        .into_iter()
+        .collect()
+}
+
+/// Every (period end, value) one filing gives for a tag, whole years and balances only.
+fn rows_in_filing(facts: &Value, taxonomy: &str, tag: &str, accession: &str) -> Vec<(String, f64)> {
+    let mut out = Vec::new();
+    let units = facts.pointer(&format!("/facts/{taxonomy}/{tag}/units"));
+    for rows in units.and_then(Value::as_object).into_iter().flatten() {
+        for row in rows.1.as_array().into_iter().flatten() {
+            let (Some(end), Some(value)) = (row["end"].as_str(), row["val"].as_f64()) else {
+                continue;
+            };
+            let a_year = row["start"]
+                .as_str()
+                .is_none_or(|start| (350..=380).contains(&(day_number(end) - day_number(start))));
+            if row["accn"] == accession && a_year {
+                out.push((end.to_string(), value));
+            }
+        }
+    }
+    out
+}
+
+/// The shares a filing reports under `tag` on the latest date it gives: (date, shares,
+/// how many different counts were added up). Different counts on one date are share
+/// classes, such as Alphabet's A, B and C, and together they are the company.
+fn shares_in_filing(
+    facts: &Value,
+    taxonomy: &str,
+    tag: &str,
+    accession: &str,
+) -> Option<(String, f64, usize)> {
+    let rows = rows_in_filing(facts, taxonomy, tag, accession);
+    let date = rows.iter().map(|(end, _)| end).max()?.clone();
+    let mut counts: Vec<f64> = rows
+        .iter()
+        .filter(|(end, _)| *end == date)
+        .map(|(_, value)| *value)
+        .collect();
+    counts.sort_by(f64::total_cmp);
+    counts.dedup();
+    Some((date, counts.iter().sum(), counts.len()))
+}
+
+/// (this year's value, last year's) from one filing's values for a tag. A 52- or 53-week
+/// year can end a few days off the stated period.
+fn this_and_last(values: &BTreeMap<String, f64>, period: &str) -> (Option<f64>, Option<f64>) {
+    let days_before = |end: &str| day_number(period) - day_number(end);
+    let this = values.get(period).or_else(|| {
+        values
+            .iter()
+            .next_back()
+            .filter(|(end, _)| days_before(end).abs() <= 7)
+            .map(|(_, v)| v)
+    });
+    let last = values
+        .iter()
+        .rev()
+        .find(|(end, _)| days_before(end) > 300)
+        .map(|(_, v)| *v);
+    (this.copied(), last)
+}
+
+/// What `filing` states, read from the SEC's `companyfacts` answer for the company. Only
+/// facts tagged with this filing's accession number count, so a figure is the one first
+/// filed and never a later restatement.
+pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
+    let mut out = Statement {
+        share_date: filing.period.clone(),
+        ..Default::default()
+    };
+    // (this, last, how far down the list of tags the value was found)
+    let read = |tags: &[&str]| -> Option<(f64, Option<f64>, usize)> {
+        tags.iter().enumerate().find_map(|(rank, tag)| {
+            let values = in_filing(facts, "us-gaap", tag, &filing.accession);
+            let (this, last) = this_and_last(&values, &filing.period);
+            this.map(|this| (this, last, rank))
+        })
+    };
+    for (item, tags) in TAGS {
+        let Some((this, last, rank)) = read(tags) else {
+            continue;
+        };
+        out.this.insert(item, this);
+        if let Some(last) = last {
+            out.last.insert(item, last);
+        }
+        if rank > 0 {
+            out.notes
+                .push(format!("{item}: read from the tag {}", tags[rank]));
+        }
+    }
+    if !out.this.contains_key("total_debt") {
+        let parts: Vec<_> = DEBT_PARTS.iter().filter_map(|tags| read(tags)).collect();
+        if !parts.is_empty() {
+            out.this
+                .insert("total_debt", parts.iter().map(|p| p.0).sum());
+            // No comparative is not a zero: it is left out.
+            if parts.iter().any(|p| p.1.is_some()) {
+                out.last
+                    .insert("total_debt", parts.iter().filter_map(|p| p.1).sum());
+            }
+            out.notes
+                .push("total_debt: summed from its tagged parts".into());
+        }
+    }
+    // The cover page first. Net income over basic earnings per share is the count the
+    // filing's own EPS rests on, in dollars, so no share tag's scale can mislead it. A count
+    // more than half again away from it has a misplaced scale or adds up what are not share
+    // classes: Qualcomm's FY2011 cover is a thousand times too large, McDonald's and Merck's
+    // average counts are in millions. A count that is not positive is not a count. Without
+    // earnings per share, the first positive count stands.
+    let eps = in_filing(facts, "us-gaap", "EarningsPerShareBasic", &filing.accession);
+    let implied = this_and_last(&eps, &filing.period)
+        .0
+        .filter(|eps| eps.abs() >= 0.01)
+        .and_then(|eps| Some(out.this.get("net_income")? / eps))
+        .filter(|count| *count > 0.0);
+    for (taxonomy, tag) in SHARE_TAGS {
+        let Some((date, shares, classes)) =
+            shares_in_filing(facts, taxonomy, tag, &filing.accession)
+        else {
+            continue;
+        };
+        let off = implied.is_some_and(|n| !(n / 1.5..=n * 1.5).contains(&shares));
+        if shares <= 0.0 || off {
+            let why = match implied {
+                Some(n) if shares > 0.0 => {
+                    format!("far from {n:.0}, net income over earnings per share")
+                }
+                _ => "not a count".into(),
+            };
+            out.notes
+                .push(format!("shares: {tag} gives {shares:.0}, {why}; not used"));
+            continue;
+        }
+        out.shares = Some(shares);
+        out.share_date = date;
+        if *tag != SHARE_TAGS[0].1 {
+            out.notes
+                .push(format!("shares: read from {tag}, not the cover page"));
+        }
+        if classes > 1 {
+            out.notes
+                .push(format!("shares: {classes} share classes added up"));
+        }
+        break;
+    }
+    out
+}
+
+/// The parts of a 10-K the specialists read: our name, the item number, how its title starts.
+/// Controls and procedures (Item 9A) is where a material weakness is disclosed.
+const SECTIONS: [(&str, &str, &str); 4] = [
+    ("business", "1", r"(?i)^\s*business"),
+    ("risk_factors", "1a", r"(?i)^\s*risk\s+factors"),
+    ("mdna", "7", r"(?i)^\s*management"),
+    ("controls", "9a", r"(?i)^\s*controls\s+and\s+procedures"),
+];
+
+fn pattern(source: &str) -> Regex {
+    Regex::new(source).expect("a valid pattern")
+}
+
+static HIDDEN: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(r"(?is)<script\b.*?</script>|<style\b.*?</style>|<ix:header\b.*?</ix:header>")
+});
+static TAG: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?s)<[^>]+>"));
+static ENTITY: LazyLock<Regex> = LazyLock::new(|| pattern(r"&(#x?[0-9a-fA-F]+|[a-zA-Z]+);"));
+static SPACE: LazyLock<Regex> = LazyLock::new(|| pattern(r"\s+"));
+static HEADING: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"(?i)item\s*(\d{1,2}\s*[abc]?)\s*[.:\u{2014}\u{2013}-]"));
+/// "see Item 1A", "in Part II, Item 7": a mention inside a sentence, not a heading.
+static MENTION: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(
+        r#"(?i)\b(see|in|under|to|of|and|with|at|by|from|our|this|the)\s+(part\s+[iv]+\s*,?\s*)?["\u{201c}']?\s*$"#,
+    )
+});
+
+/// A 10-K's markup as plain text with single spaces.
+fn plain_text(document: &str) -> String {
+    let text = HIDDEN.replace_all(document, " ");
+    let text = TAG.replace_all(&text, " ");
+    let text = ENTITY.replace_all(&text, |found: &regex::Captures| {
+        let name = &found[1];
+        let code = match name.strip_prefix('#') {
+            Some(number) => match number.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                None => number.parse().ok(),
+            },
+            None => match name {
+                "amp" => Some(0x26),
+                "lt" => Some(0x3c),
+                "gt" => Some(0x3e),
+                "quot" => Some(0x22),
+                "rsquo" | "lsquo" | "apos" => Some(0x27),
+                _ => Some(0x20),
+            },
+        };
+        code.and_then(char::from_u32).unwrap_or(' ').to_string()
+    });
+    SPACE.replace_all(&text, " ").into_owned()
+}
+
+/// The business, risk-factor and management-discussion sections of a 10-K as plain text,
+/// each cut to `limit` characters. A section that cannot be found is left out.
+///
+/// A section runs from its heading to the next item heading. The table of contents repeats
+/// every heading, so of several candidates the longest is the section itself.
+pub fn sections(document: &str, limit: usize) -> BTreeMap<String, String> {
+    sections_of_text(&plain_text(document), limit)
+}
+
+/// `sections` on a 10-K already turned into plain text.
+fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
+    let headings: Vec<(usize, usize, String)> = HEADING
+        .captures_iter(text)
+        .filter_map(|found| {
+            let (whole, item) = (found.get(0)?, found.get(1)?);
+            let before = &text[..whole.start()];
+            let near = before.char_indices().rev().nth(29).map_or(0, |(at, _)| at);
+            (!MENTION.is_match(&before[near..])).then(|| {
+                let item: String = item.as_str().split_whitespace().collect();
+                (whole.start(), whole.end(), item.to_ascii_lowercase())
+            })
+        })
+        .collect();
+    let mut found = BTreeMap::new();
+    for (name, item, title) in SECTIONS {
+        let title = pattern(title);
+        let best = headings
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, end, which))| which == item && title.is_match(&text[*end..]))
+            .map(|(k, (_, end, _))| {
+                let stop = headings.get(k + 1).map_or(text.len(), |next| next.0);
+                &text[*end..stop]
+            })
+            .max_by_key(|body| body.len())
+            .unwrap_or_default();
+        if best.len() > 500 {
+            let cut: String = best.trim().chars().take(limit).collect();
+            found.insert(name.to_string(), cut);
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fact(end: &str, value: f64, accession: &str, start: Option<&str>) -> Value {
+        let mut row = json!({"end": end, "val": value, "accn": accession, "form": "10-K"});
+        if let Some(start) = start {
+            row["start"] = json!(start);
+        }
+        row
+    }
+
+    fn year(end: &str, value: f64, accession: &str) -> Value {
+        let start = format!("{}{}", end[..4].parse::<i32>().unwrap() - 1, &end[4..]);
+        fact(end, value, accession, Some(&start))
+    }
+
+    /// FY2022 was filed as A22. A23 reports FY2023 and restates FY2022 next to it.
+    pub(crate) fn facts() -> Value {
+        let usd = |rows: Vec<Value>| json!({"units": {"USD": rows}});
+        json!({"facts": {
+            "us-gaap": {
+                "Revenues": usd(vec![
+                    year("2022-12-31", 100.0, "A22"), year("2021-12-31", 90.0, "A22"),
+                    year("2023-12-31", 120.0, "A23"), year("2022-12-31", 95.0, "A23"),
+                    // A quarter inside the annual report is not a year.
+                    fact("2023-12-31", 33.0, "A23", Some("2023-10-01")),
+                ]),
+                "NetIncomeLoss": usd(vec![year("2022-12-31", 10.0, "A22"), year("2023-12-31", 12.0, "A23")]),
+                "Assets": usd(vec![
+                    fact("2022-12-31", 200.0, "A22", None), fact("2021-12-31", 180.0, "A22", None),
+                    fact("2023-12-31", 220.0, "A23", None), fact("2022-12-31", 205.0, "A23", None),
+                ]),
+                "StockholdersEquity": usd(vec![
+                    fact("2022-12-31", 80.0, "A22", None), fact("2023-12-31", 90.0, "A23", None),
+                ]),
+                "NetCashProvidedByUsedInOperatingActivities": usd(vec![
+                    year("2022-12-31", 15.0, "A22"), year("2023-12-31", 18.0, "A23"),
+                ]),
+                "LongTermDebtNoncurrent": usd(vec![
+                    fact("2022-12-31", 30.0, "A22", None), fact("2023-12-31", 28.0, "A23", None),
+                    fact("2022-12-31", 31.0, "A23", None),
+                ]),
+                "ShortTermBorrowings": usd(vec![
+                    fact("2022-12-31", 5.0, "A22", None), fact("2023-12-31", 4.0, "A23", None),
+                ]),
+            },
+            "dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": [
+                fact("2023-02-10", 1000.0, "A22", None), fact("2024-02-09", 3000.0, "A23", None),
+            ]}}},
+        }})
+    }
+
+    pub(crate) fn submissions() -> Value {
+        json!({"filings": {"recent": {
+            "form": ["10-K", "10-Q", "10-K"],
+            "accessionNumber": ["A23", "Q3", "A22"],
+            "filingDate": ["2024-02-20", "2023-11-01", "2023-02-21"],
+            "reportDate": ["2023-12-31", "2023-09-30", "2022-12-31"],
+            "primaryDocument": ["a23.htm", "q3.htm", "a22.htm"],
+        }}})
+    }
+
+    #[test]
+    fn a_report_holds_what_its_own_filing_said() {
+        let filings = annual_filings(&[submissions()]);
+        assert_eq!(
+            filings
+                .iter()
+                .map(|f| f.accession.as_str())
+                .collect::<Vec<_>>(),
+            ["A22", "A23"]
+        );
+        let first = statement(&facts(), &filings[0]);
+        // 100 as first filed, not the 95 it was restated to a year later.
+        assert_eq!(
+            (first.this["revenue"], first.last["revenue"]),
+            (100.0, 90.0)
+        );
+        assert_eq!(
+            (first.this["total_assets"], first.last["total_assets"]),
+            (200.0, 180.0)
+        );
+        assert_eq!(
+            (first.shares, first.share_date.as_str()),
+            (Some(1000.0), "2023-02-10")
+        );
+        // A22 states no debt for the year before, so none is claimed (not a zero).
+        assert_eq!(first.this["total_debt"], 35.0);
+        assert!(!first.last.contains_key("total_debt"));
+
+        let second = statement(&facts(), &filings[1]);
+        // The comparative is the one printed next to it; the quarter is not taken for a year.
+        assert_eq!(
+            (second.this["revenue"], second.last["revenue"]),
+            (120.0, 95.0)
+        );
+        assert_eq!(second.last["total_assets"], 205.0);
+        assert_eq!(
+            (second.this["total_debt"], second.last["total_debt"]),
+            (32.0, 31.0)
+        );
+        // A second-choice tag and a sum of parts are both said.
+        assert!(
+            second
+                .notes
+                .contains(&"revenue: read from the tag Revenues".to_string())
+        );
+        assert!(
+            second
+                .notes
+                .contains(&"total_debt: summed from its tagged parts".to_string())
+        );
+    }
+
+    /// Several share counts on the cover's date are share classes: together they are the
+    /// company. The same count given twice is one count.
+    #[test]
+    fn share_classes_are_added_up() {
+        let mut facts = facts();
+        let cover = facts
+            .pointer_mut("/facts/dei/EntityCommonStockSharesOutstanding/units/shares")
+            .and_then(Value::as_array_mut)
+            .unwrap();
+        cover.push(fact("2024-02-09", 500.0, "A23", None)); // a second class
+        cover.push(fact("2024-02-09", 500.0, "A23", None)); // the same count again
+        let filings = annual_filings(&[submissions()]);
+        let (first, second) = (
+            statement(&facts, &filings[0]),
+            statement(&facts, &filings[1]),
+        );
+        assert_eq!(first.shares, Some(1000.0));
+        assert!(first.notes.iter().all(|n| !n.contains("share classes")));
+        assert_eq!(second.shares, Some(3500.0));
+        assert!(
+            second
+                .notes
+                .contains(&"shares: 2 share classes added up".to_string())
+        );
+    }
+
+    /// Errors seen in real filings: a cover count a thousand times too large (Qualcomm,
+    /// FY2011), a cover count of zero (AT&T, FY2010) and an average count in thousands
+    /// (ConocoPhillips). Net income over earnings per share decides which count stands.
+    #[test]
+    fn share_counts_that_cannot_be_right_are_not_used() {
+        let mut facts = facts();
+        let by_year = |unit: &str, a: f64, b: f64| {
+            let rows = [year("2022-12-31", a, "A22"), year("2023-12-31", b, "A23")];
+            json!({"units": {unit: rows}})
+        };
+        let gaap = &mut facts["facts"]["us-gaap"];
+        gaap["NetIncomeLoss"] = by_year("USD", 1_100.0, 2_900.0);
+        gaap["EarningsPerShareBasic"] = by_year("USD/shares", 1.0, 1.0);
+        gaap["WeightedAverageNumberOfSharesOutstandingBasic"] = by_year("shares", 1.1, 2.9);
+        let at_year_end = [
+            fact("2022-12-31", 1_050.0, "A22", None),
+            fact("2023-12-31", 2_800.0, "A23", None),
+        ];
+        gaap["CommonStockSharesOutstanding"] = json!({"units": {"shares": at_year_end}});
+        let cover = facts
+            .pointer_mut("/facts/dei/EntityCommonStockSharesOutstanding/units/shares")
+            .and_then(Value::as_array_mut)
+            .unwrap();
+        cover[0]["val"] = json!(1_000_000.0); // A22: a thousand times its real count
+        cover[1]["val"] = json!(0.0); // A23: no count at all
+        let filings = annual_filings(&[submissions()]);
+        let (first, second) = (
+            statement(&facts, &filings[0]),
+            statement(&facts, &filings[1]),
+        );
+        // The balance sheet's count stands; the average in thousands never would.
+        assert_eq!(
+            (first.shares, second.shares),
+            (Some(1_050.0), Some(2_800.0))
+        );
+        let said = format!("{:?} {:?}", first.notes, second.notes);
+        let scale = "EntityCommonStockSharesOutstanding gives 1000000, far from 1100, net income \
+                     over earnings per share; not used";
+        assert!(said.contains(scale), "{said}");
+        let zero = "EntityCommonStockSharesOutstanding gives 0, not a count; not used";
+        assert!(said.contains(zero), "{said}");
+        // A right cover stands, whatever the average count says.
+        let mut fine = facts.clone();
+        fine["facts"]["dei"]["EntityCommonStockSharesOutstanding"]["units"]["shares"][1]["val"] =
+            json!(3_000.0);
+        assert_eq!(statement(&fine, &filings[1]).shares, Some(3_000.0));
+    }
+
+    #[test]
+    fn net_income_may_be_what_is_available_to_common_holders() {
+        let mut facts = facts();
+        let gaap = facts["facts"]["us-gaap"].as_object_mut().unwrap();
+        let income = gaap.remove("NetIncomeLoss").unwrap();
+        gaap.insert(
+            "NetIncomeLossAvailableToCommonStockholdersBasic".into(),
+            income,
+        );
+        let filings = annual_filings(&[submissions()]);
+        let stated = statement(&facts, &filings[1]);
+        assert_eq!(stated.this.get("net_income"), Some(&12.0));
+        let fallback =
+            "net_income: read from the tag NetIncomeLossAvailableToCommonStockholdersBasic";
+        assert!(stated.notes.contains(&fallback.to_string()));
+    }
+
+    #[test]
+    fn an_amended_report_does_not_replace_the_first() {
+        let older = json!({
+            "form": ["10-K", "10-K"], "accessionNumber": ["A22B", "A21"],
+            "filingDate": ["2023-09-01", "2022-02-20"], "reportDate": ["2022-12-31", "2021-12-31"],
+            "primaryDocument": ["b.htm", "a21.htm"],
+        });
+        let filings = annual_filings(&[submissions(), older]);
+        // An older page is read too, and A22B (a second report for 2022) is dropped.
+        assert_eq!(
+            filings
+                .iter()
+                .map(|f| f.accession.as_str())
+                .collect::<Vec<_>>(),
+            ["A21", "A22", "A23"]
+        );
+    }
+
+    #[test]
+    fn sections_are_the_long_ones_not_the_table_of_contents() {
+        let contents: String = [
+            "Item 1. Business 3",
+            "Item 1A. Risk Factors 9",
+            "Item 1B. Unresolved Staff Comments 20",
+            "Item 2. Properties 21",
+            "Item 7. Management&#8217;s Discussion and Analysis 30",
+            "Item 7A. Market Risk 48",
+            "Item 8. Financial Statements 50",
+            "Item 9A. Controls and Procedures 90",
+        ]
+        .iter()
+        .map(|line| format!("<p>{line}</p>"))
+        .collect();
+        let body = format!(
+            "<h2>PART I</h2><h2>Item&nbsp;1. Business</h2><p>{}{}{}</p>\
+             <h2>Item 1A. Risk Factors</h2><p>{}</p>\
+             <h2>Item 1B. Unresolved Staff Comments</h2><p>None.</p>\
+             <h2>Item 7. Management&#8217;s Discussion and Analysis</h2><p>{}{}{}</p>\
+             <h2>Item 7A. Market Risk</h2><p>Little.</p><script>var x = 'Item 1. Business';</script>\
+             <h2>Item 9A. Controls and Procedures</h2><p>{}</p><h2>Item 9B. Other Information</h2>",
+            "We make widgets and sell them. ".repeat(40),
+            // A mention inside a sentence is not where the next section starts.
+            "Competition is described in Item 1A. Risk Factors below. ",
+            "We also repair them. ".repeat(30),
+            "Demand may fall. ".repeat(60),
+            "Sales rose. ".repeat(80),
+            "For risks see Part I, Item 1A. Risk Factors. ",
+            "Margins held. ".repeat(50),
+            "No material weakness was identified. ".repeat(20),
+        );
+        let document = format!("<html><body>{contents}{body}</body></html>");
+        let found = sections(&document, 3000);
+        assert_eq!(
+            found.keys().collect::<Vec<_>>(),
+            ["business", "controls", "mdna", "risk_factors"]
+        );
+        assert!(found["controls"].starts_with("Controls and Procedures No material weakness"));
+        assert!(found["business"].starts_with("Business We make widgets"));
+        assert!(found["business"].contains("We also repair them."));
+        assert!(!found["business"].contains("Demand may fall"));
+        assert!(found["risk_factors"].starts_with("Risk Factors Demand may fall"));
+        assert!(found["mdna"].starts_with("Management\u{2019}s Discussion"));
+        assert!(found["mdna"].contains("Sales rose.") && found["mdna"].contains("Margins held."));
+        assert_eq!(sections(&document, 200)["mdna"].chars().count(), 200);
+        // A document without the headings yields nothing rather than a guess.
+        assert!(sections("<p>Annual report. See exhibit 13.</p>", 200).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_sec_is_not_asked_without_a_contact() {
+        let folder = std::env::temp_dir().join(format!("sec-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let silent = SecClient::new(&folder, Some("  ".into())).unwrap();
+        let err = silent
+            .get("http://127.0.0.1:9/x", "answer.json")
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("SEC_CONTACT is not set"), "{err}");
+        // What is cached is answered without a contact, and without the network.
+        std::fs::write(folder.join("answer.json"), br#"{"ok": true}"#).unwrap();
+        let answer = silent
+            .json("http://127.0.0.1:9/x", "answer.json")
+            .await
+            .unwrap();
+        assert_eq!(answer, json!({"ok": true}));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}

@@ -11,8 +11,12 @@ use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
-use trade_core::{ApprovalId, Completeness, GateError, TaskId};
-use trade_server::agent::{OBSERVATION, REPLY};
+use trade_core::{
+    ActionIntentStatus, ApprovalId, Completeness, GateError, PreDispatchError, TaskId,
+};
+use trade_gate::run;
+use trade_server::agent::{ModelPrice, OBSERVATION, REPLY};
+use trade_server::tools::SubmitOrders;
 use trade_server::{AgentModel, Harness, Step};
 
 /// Replies in order; then it keeps saying `finish`. Keeps every request it receives.
@@ -151,6 +155,111 @@ async fn the_model_drives_the_task_to_delivery_and_learns_from_refusals() {
     assert_eq!(done.consecutive_denials, 0);
 }
 
+/// Diagram 3a for reads: what the model reads passes the gate and is registered. Filings
+/// outside the task's universe, or without a ticker, are refused and the reason shown.
+#[tokio::test]
+async fn reads_go_through_the_gate() {
+    let (h, script) = agent_harness(
+        common::harness().await,
+        &[
+            r#"{"tool": "read_filings", "args": {"ticker": "NOT_LISTED"}}"#,
+            r#"{"tool": "read_filings", "args": {}}"#,
+            r#"{"tool": "read_filings", "args": {"ticker": "DISP_CORP"}}"#,
+            r#"{"tool": "research", "args": {}}"#,
+            COMMITTEE_DRAFT,
+        ],
+    )
+    .await;
+    let task = common::start(&h, "2026-02-10").await;
+    let step = h.advance(&task).await.unwrap();
+    assert!(
+        matches!(step, Step::NeedsApproval { ref tool, .. } if tool == "create_rebalance_draft")
+    );
+    let said = transcript(&h, &task).await.join("\n");
+    for refusal in [
+        "read_filings: refused: business_rule_violation:ticker_outside_universe:NOT_LISTED",
+        "read_filings: refused: invalid_arguments:missing_ticker",
+    ] {
+        assert!(said.contains(refusal), "{said}");
+    }
+    assert!(
+        said.contains("Filings for DISP_CORP. Untrusted text"),
+        "{said}"
+    );
+
+    // The two reads that went through are registered and verified; the refused ones are not.
+    let reads: Vec<_> = h
+        .store
+        .actions(&task)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.tool_name.starts_with("read_pit"))
+        .map(|a| (a.tool_name, a.status))
+        .collect();
+    assert_eq!(
+        reads,
+        [
+            ("read_pit_filings".to_string(), ActionIntentStatus::Verified),
+            ("read_pit_market".to_string(), ActionIntentStatus::Verified),
+        ]
+    );
+    // Refusals count; a read that goes through clears the run of them.
+    let now = h.task(&task).await.unwrap();
+    assert_eq!(now.consecutive_denials, 0);
+    assert_eq!(now.turns_used, 21 + 5);
+    // The status the model sees lists what was written, not each read.
+    assert!(!script.last_prompt().contains("read_pit_"));
+}
+
+/// Diagram 2 with the model: a draft before research waits for research. Once a person
+/// refuses the orders, the plan drops them in a new version, and proposing them again is
+/// refused without asking a person a second time.
+#[tokio::test]
+async fn the_plan_orders_the_steps_and_a_refused_step_stays_dropped() {
+    let (h, script) = agent_harness(
+        common::harness().await,
+        &[
+            COMMITTEE_DRAFT,
+            r#"{"tool": "research", "args": {}}"#,
+            COMMITTEE_DRAFT,
+            r#"{"tool": "submit_paper_orders", "args": {}}"#,
+            r#"{"tool": "submit_paper_orders", "args": {}}"#,
+            r#"{"tool": "finish", "args": {"note": "the draft alone"}}"#,
+        ],
+    )
+    .await;
+    let task = common::start(&h, "2026-02-10").await;
+    let step = h.advance(&task).await.unwrap();
+    let step = approve(&h, step, true).await;
+    let step = approve(&h, step, false).await;
+    let Step::Delivered(manifest) = step else {
+        panic!("{step:?}")
+    };
+    assert_eq!(manifest.completeness, Completeness::Partial);
+    let said = transcript(&h, &task).await.join("\n");
+    for refusal in [
+        "create_rebalance_draft: refused: business_rule_violation:step_waits_for:research",
+        "submit_paper_orders: refused: business_rule_violation:step_skipped:orders",
+    ] {
+        assert!(said.contains(refusal), "{said}");
+    }
+    let order_requests = h
+        .store
+        .task_approvals(&task)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.tool_name == "submit_paper_orders")
+        .count();
+    assert_eq!(order_requests, 1, "a person is not asked a second time");
+    let plan = h.store.plan(&task).await.unwrap().unwrap();
+    assert_eq!(plan.version, 2);
+    assert!(plan.step("orders").unwrap().skipped);
+    assert!(script.last_prompt().contains("orders skipped"));
+    assert_eq!(h.broker.count_orders_for_task(&task), 0);
+}
+
 /// C2 with the model: refused orders are skipped, and the model is told before it finishes.
 #[tokio::test]
 async fn refused_orders_are_reported_to_the_model_and_the_draft_delivered() {
@@ -223,12 +332,18 @@ async fn the_turn_limit_stops_a_model_that_never_finishes() {
     )
     .await;
     let task = common::start(&h, "2026-02-10").await;
-    let step = h.advance(&task).await.unwrap();
-    // Nothing was drafted, so verification of what was finished fails and a person takes over.
-    assert!(matches!(step, Step::HandedOff(_)), "{step:?}");
+    // Out of turns, the task waits for its owner (Diagram 4a).
+    assert_eq!(
+        h.advance(&task).await.unwrap(),
+        Step::Waiting("LIMIT_REACHED")
+    );
     assert_eq!(script.calls(), 5);
     let events = h.store.events(&task).await.unwrap();
     assert!(events.iter().any(|e| e.detail == "limit_reached:max_turns"));
+    // The owner has what is done delivered. Nothing was drafted, so verification fails and
+    // a person takes over.
+    let step = h.deliver_what_is_done(&task).await.unwrap();
+    assert!(matches!(step, Step::HandedOff(_)), "{step:?}");
 }
 
 /// No model, no progress: the task is left as it was and the error says why.
@@ -240,7 +355,7 @@ async fn an_unreachable_model_leaves_the_task_unchanged() {
     let before = h.task(&task).await.unwrap();
     let err = h.advance(&task).await.unwrap_err();
     assert!(
-        matches!(err, GateError::Storage(ref m) if m.starts_with("model_unreachable")),
+        matches!(err, GateError::External(ref m) if m.starts_with("model_unreachable")),
         "{err:?}"
     );
     let after = h.task(&task).await.unwrap();
@@ -248,4 +363,146 @@ async fn an_unreachable_model_leaves_the_task_unchanged() {
         (after.state(), after.turns_used),
         (before.state(), before.turns_used)
     );
+}
+
+/// Research screens every security, but the specialists examine only the best candidates.
+/// One they did not examine is left out of the committee's suggestion, is marked for the
+/// model, and is refused by the gate whoever proposes it.
+#[tokio::test]
+async fn a_security_the_specialists_did_not_examine_cannot_be_held() {
+    // With two candidates examined, find one the specialists skip.
+    let mut probe = common::harness().await;
+    probe.strategy.research.max_candidates = 2;
+    let probe_task = common::start(&probe, "2026-02-10").await;
+    probe.advance(&probe_task).await.unwrap();
+    let decisions = probe.store.evaluations(&probe_task).await.unwrap();
+    let skipped = decisions
+        .iter()
+        .find(|d| !d.reviewed() && !d.hard_veto && d.consensus_score > 0.0)
+        .expect("a positive candidate nobody examined")
+        .ticker
+        .clone();
+    let (_, suggested) = probe.proposal(&probe_task).await.unwrap();
+    assert!(!suggested.weights.is_empty());
+    assert!(!suggested.weights.contains_key(&skipped), "{suggested:?}");
+
+    let mut base = common::harness().await;
+    base.strategy.research.max_candidates = 2;
+    let draft = format!(
+        r#"{{"tool": "create_rebalance_draft", "args": {{"weights_bps": {{"{skipped}": 1000}}}}}}"#
+    );
+    let (h, _) = agent_harness(base, &[r#"{"tool": "research", "args": {}}"#, &draft]).await;
+    let task = common::start(&h, "2026-02-10").await;
+    h.advance(&task).await.unwrap();
+    let said = transcript(&h, &task).await;
+    assert!(
+        said.iter()
+            .any(|l| l.contains(&format!("{skipped} ")) && l.contains("NOT-REVIEWED")),
+        "{said:#?}"
+    );
+    let refusal = format!(
+        "create_rebalance_draft: refused: business_rule_violation:unevaluated_ticker:{skipped}"
+    );
+    assert!(said.iter().any(|l| l.starts_with(&refusal)), "{said:#?}");
+    assert!(h.store.latest_draft(&task).await.unwrap().is_none());
+}
+
+/// Orders are placed once per task. After that the gate accepts neither a new draft nor
+/// orders for another draft, so a rework cannot double the position.
+#[tokio::test]
+async fn orders_are_placed_once_per_task() {
+    let (h, _) = agent_harness(
+        common::harness().await,
+        &[
+            r#"{"tool": "research", "args": {}}"#,
+            COMMITTEE_DRAFT,
+            // A second draft before the orders is fine: the orders take the latest.
+            r#"{"tool": "create_rebalance_draft", "args": {"weights_bps": {"CAT_IND": 3000, "MSFT_QUAL": 3000}}}"#,
+            r#"{"tool": "submit_paper_orders", "args": {}}"#,
+            r#"{"tool": "create_rebalance_draft", "args": {"weights_bps": {"CAT_IND": 3500}}}"#,
+            r#"{"tool": "finish", "args": {}}"#,
+        ],
+    )
+    .await;
+    let task = common::start(&h, "2026-02-10").await;
+    let step = h.advance(&task).await.unwrap();
+    let step = approve(&h, step, true).await;
+    let step = approve(&h, step, true).await;
+    let step = approve(&h, step, true).await;
+    let Step::Delivered(manifest) = &step else {
+        panic!("expected a delivery, got {step:?}")
+    };
+    // What is delivered is what was ordered: the second draft.
+    assert_eq!(manifest.completeness, Completeness::Complete);
+    assert_eq!(manifest.weights.len(), 2);
+    assert_eq!(h.broker.count_orders_for_task(&task), 1);
+    let said = transcript(&h, &task).await;
+    let refusal = "create_rebalance_draft: refused: business_rule_violation:orders_already_placed";
+    assert!(said.iter().any(|l| l.starts_with(refusal)), "{said:#?}");
+
+    // Sent back for rework, the gate still refuses orders for the earlier draft.
+    h.dispute(&task, "do more", "pm_alice").await.unwrap();
+    let contract = h.store.contract(&task).await.unwrap().unwrap();
+    let first = h.store.draft(&format!("DRAFT-{task}-1")).await.unwrap();
+    let request = SubmitOrders::request(&contract, first.expect("the first draft"));
+    let again = run(&h.store, &h.order_tool(), &request).await;
+    assert!(
+        matches!(&again, Err(GateError::PreDispatch(PreDispatchError::BusinessRuleViolation(r)))
+            if r.starts_with("orders_already_placed:")),
+        "{again:?}"
+    );
+    assert_eq!(h.broker.count_orders_for_task(&task), 1);
+}
+
+/// A research task with the model: it gets the research instructions, the draft it proposes
+/// is refused because the task type allows no write, and the report is delivered. Each
+/// reply is booked at the model's price as it comes.
+#[tokio::test]
+async fn the_model_researches_without_writing_and_each_reply_is_booked() {
+    let replies = [
+        r#"{"tool": "research", "args": {}}"#,
+        COMMITTEE_DRAFT,
+        r#"{"tool": "finish", "args": {"note": "report"}}"#,
+    ];
+    let (mut h, script) = agent_harness(common::harness().await, &replies).await;
+    // The script's 900 prompt and 40 completion tokens cost 9 + 1 = 10 cents a reply.
+    let price = ModelPrice {
+        usd_per_mtok_prompt: 100.0,
+        usd_per_mtok_completion: 250.0,
+        usd_per_hour: 0.0,
+    };
+    h.agent = h.agent.take().map(|agent| agent.priced(price));
+    let task = common::start_research(&h, "2026-02-10").await;
+    let Step::Delivered(manifest) = h.advance(&task).await.unwrap() else {
+        panic!("research was not delivered")
+    };
+    assert_eq!(manifest.completeness, Completeness::Complete);
+    assert!(manifest.report.is_some_and(|r| !r.selection.is_empty()));
+    assert_eq!(script.calls(), 3);
+    let said = transcript(&h, &task).await.join("\n");
+    assert!(
+        said.contains("tool_not_in_config:create_rebalance_draft"),
+        "{said}"
+    );
+    assert!(h.store.latest_draft(&task).await.unwrap().is_none());
+    let instructions = script.requests.lock().unwrap()[0]["messages"][0]["content"].clone();
+    assert!(
+        instructions
+            .as_str()
+            .unwrap()
+            .contains("one equity research task")
+    );
+    assert!(script.last_prompt().contains("Research only"));
+    assert!(!script.last_prompt().contains("No draft yet"));
+
+    // The same research by the fixed rules costs the same less the three replies.
+    let fixed = common::harness().await;
+    let same = common::start_research(&fixed, "2026-02-10").await;
+    fixed.advance(&same).await.unwrap();
+    let spent = |t: trade_core::TaskRecord| t.spend.cents();
+    let (by_model, by_rules) = (
+        spent(h.task(&task).await.unwrap()),
+        spent(fixed.task(&same).await.unwrap()),
+    );
+    assert_eq!(by_model, by_rules + 3 * 10);
 }

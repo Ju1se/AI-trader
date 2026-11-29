@@ -41,6 +41,8 @@ fn config(autonomy: AutonomyLevel) -> TaskTypeConfig {
         budget_limits: BudgetLimits::default(),
         done_criteria: vec!["ok".into()],
         waits: Default::default(),
+        plan: Vec::new(),
+        reader: Default::default(),
     }
 }
 
@@ -539,6 +541,20 @@ fn approvals_are_checked_against_the_stored_record() {
     }
 }
 
+/// Moving a separator between the tool and the target does not give the same hash.
+#[test]
+fn the_payload_hash_tells_tool_from_target() {
+    assert_ne!(
+        payload_hash("a", "b|c", "{}"),
+        payload_hash("a|b", "c", "{}")
+    );
+    assert_ne!(
+        payload_hash("a", "1:b", "{}"),
+        payload_hash("a|1:", "b", "{}")
+    );
+    assert_eq!(payload_hash("a", "b", "{}"), payload_hash("a", "b", "{}"));
+}
+
 #[test]
 fn registered_actions_are_replayed_never_sent_twice() {
     use PreDispatchError as E;
@@ -560,6 +576,21 @@ fn registered_actions_are_replayed_never_sent_twice() {
         verdict("draft", with(ActionIntentStatus::Failed, "AAPL"), |_| {}),
         proceed(RiskTier::R2, "draft", None, true)
     );
+    // A key belongs to the task that first used it. Another task's verified action is not
+    // handed to this one as its own result, even with the same payload.
+    let of_another_task = |status| {
+        move |c: &mut GateContext| {
+            let mut theirs = intent(status, "AAPL");
+            theirs.task_id = TaskId::new("T2");
+            c.existing_intent = Some(theirs);
+        }
+    };
+    for status in [ActionIntentStatus::Verified, ActionIntentStatus::Failed] {
+        assert_eq!(
+            verdict("draft", of_another_task(status), |_| {}),
+            Verdict::Deny(E::IdempotencyKeyReused("K1".into()))
+        );
+    }
     assert_eq!(
         verdict(
             "draft",
@@ -657,9 +688,7 @@ impl GateLedger for MockLedger {
         let unresolved = db.intents.values().find(|i| {
             matches!(
                 i.status,
-                ActionIntentStatus::Dispatched
-                    | ActionIntentStatus::Executed
-                    | ActionIntentStatus::Unknown
+                ActionIntentStatus::Dispatched | ActionIntentStatus::Unknown
             )
         });
         let ctx = GateContext {
@@ -965,12 +994,16 @@ fn used_up_limit_moves_the_task_to_limit_reached() {
         run_with(&ledger, &tool, &next).unwrap_err(),
         PreDispatchError::LimitReached("max_turns".into()).into()
     );
+    let state = ledger.task().state().clone();
     assert_eq!(
-        ledger.task().state(),
-        &TaskState::LimitReached {
-            reason: "max_turns".into()
-        }
+        (state.code(), state.detail()),
+        ("LIMIT_REACHED", Some("max_turns"))
     );
+    // Diagram 4a: it waits for the escalation owner, and at the deadline what is done is
+    // delivered.
+    let wait = state.wait_meta().unwrap();
+    assert_eq!(wait.owner_id, "risk_committee_lead");
+    assert_eq!(wait.timeout_action, trade_core::TimeoutAction::Deliver);
 }
 
 #[test]

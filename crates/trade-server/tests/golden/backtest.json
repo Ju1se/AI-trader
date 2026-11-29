@@ -1,0 +1,132 @@
+{
+  "periods": [
+    {
+      "benchmark_return": -0.024504,
+      "cost_drag": 0.0015,
+      "end": "2025-06-30",
+      "excess_return": 0.126096,
+      "gross_return": 0.103092,
+      "left_universe": [],
+      "max_adv_participation": 0.0133,
+      "net_return": 0.101592,
+      "rank_ic": -0.2,
+      "start": "2024-06-30",
+      "turnover": 0.5,
+      "vetoed_tickers": [
+        "TRAP_CO",
+        "DEBT_FAIL"
+      ],
+      "weights": {
+        "AAPL_MOAT": 0.333333,
+        "CAT_IND": 0.333333,
+        "MSFT_QUAL": 0.333333
+      }
+    },
+    {
+      "benchmark_return": -0.056117,
+      "cost_drag": 0.0,
+      "end": "2026-02-10",
+      "excess_return": 0.132067,
+      "gross_return": 0.07595,
+      "left_universe": [],
+      "max_adv_participation": 0.0,
+      "net_return": 0.07595,
+      "rank_ic": 0.6,
+      "start": "2025-06-30",
+      "turnover": 0.0,
+      "vetoed_tickers": [
+        "TRAP_CO",
+        "DEBT_FAIL"
+      ],
+      "weights": {
+        "AAPL_MOAT": 0.333333,
+        "CAT_IND": 0.333333,
+        "MSFT_QUAL": 0.333333
+      }
+    },
+    {
+      "benchmark_return": -0.061193,
+      "cost_drag": 0.0,
+      "end": "2026-05-01",
+      "excess_return": 0.124319,
+      "gross_return": 0.063126,
+      "left_universe": [
+        "DEBT_FAIL"
+      ],
+      "max_adv_participation": 0.0,
+      "net_return": 0.063126,
+      "rank_ic": -0.3714,
+      "start": "2026-02-10",
+      "turnover": 0.0,
+      "vetoed_tickers": [
+        "TRAP_CO",
+        "DEBT_FAIL"
+      ],
+      "weights": {
+        "AAPL_MOAT": 0.333333,
+        "CAT_IND": 0.333333,
+        "MSFT_QUAL": 0.333333
+      }
+    }
+  ],
+  "pitfalls": [
+    {
+      "data": [
+        "financials_count_from_their_filing_date"
+      ],
+      "engine": "each date sees only records filed and prices traded on or before it; returns are read after the weights are fixed",
+      "pitfall": "look_ahead"
+    },
+    {
+      "data": [
+        "universe_is_point_in_time_with_delisted"
+      ],
+      "engine": "the universe on each date is what the data lists then; securities that left it during the sample, with their last returns counted: 1",
+      "pitfall": "survivorship"
+    },
+    {
+      "data": [
+        "not_stated"
+      ],
+      "engine": "3 periods over 1.8 years; fewer than 24 is reported as an insufficient sample; no parameter was fitted to this sample",
+      "pitfall": "overfitting"
+    },
+    {
+      "data": [
+        "not_stated"
+      ],
+      "engine": "15 bps one way on every trade; the mean excess return is zero at 3839.8 bps",
+      "pitfall": "costs"
+    },
+    {
+      "data": [
+        "not_stated"
+      ],
+      "engine": "positions are capped at 10% of average daily trading value; the largest trade was 1.33% of it",
+      "pitfall": "liquidity"
+    }
+  ],
+  "summary": {
+    "annualized_return": 0.1343,
+    "annualized_volatility": null,
+    "avg_rank_ic": 0.0095,
+    "avg_turnover": 0.1667,
+    "benchmark_cumulative_return": -0.1356,
+    "break_even_cost_bps": 3839.8,
+    "cumulative_return": 0.2601,
+    "excess_interval_95": [
+      0.117411,
+      0.137577
+    ],
+    "excess_std_error": 0.002343,
+    "insufficient_sample": true,
+    "left_universe": 1,
+    "max_adv_participation": 0.0133,
+    "max_drawdown": null,
+    "mean_excess_return": 0.127494,
+    "periods": 3,
+    "rank_ic_std_error": 0.2994,
+    "sharpe_ratio": null,
+    "years": 1.8344
+  }
+}

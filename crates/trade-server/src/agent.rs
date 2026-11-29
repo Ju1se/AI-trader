@@ -1,5 +1,5 @@
 //! ACT driven by a language model (Diagrams 0 and 1). Each round the model proposes one
-//! tool call. Reads run directly; writes go through the gate like any other proposal. The
+//! tool call, and every call, read or write, goes through the gate (Diagram 3a). The
 //! reply and what came of it are appended to the task's session log, and the model sees
 //! them next round. The model never acts itself and never sees a credential.
 //!
@@ -13,15 +13,16 @@ use serde::Deserialize;
 use serde_json::Value;
 use trade_adapters::{ChatMessage, ChatModel};
 use trade_core::{
-    ApprovalRecord, ApprovalStatus, GateError, IdempotencyKey, PortfolioActionPayload,
-    PreDispatchError, ReadOnlyPitView, TaskContract, TaskId, TaskRecord, TaskState, TaskTypeConfig,
-    UsdCents, WeightBps,
+    CostEntry, GateError, IdempotencyKey, PortfolioActionPayload, PreDispatchError,
+    ReadOnlyPitView, TaskContract, TaskId, TaskRecord, TaskTypeConfig, UsdCents, WeightBps,
 };
 use trade_gate::{GateLedger, GateOutcome, GateRequest, run, used_up_limit};
-use trade_store::CostEntry;
 
-use crate::tools::{DRAFT_TOOL, ORDER_TOOL};
-use crate::workflow::{Harness, Step};
+use crate::tools::{
+    CreateDraft, DRAFT_TOOL, ORDER_TOOL, READ_FILINGS, READ_MARKET, ReadRequest, SubmitOrders,
+    is_read,
+};
+use crate::workflow::{Harness, Step, approved_request, gated};
 
 /// Event kinds of the agent's transcript in the session log.
 pub const REPLY: &str = "agent.reply";
@@ -31,31 +32,93 @@ pub const OBSERVATION: &str = "agent.observation";
 const WINDOW: usize = 16;
 /// How much of one filing the model sees.
 const FILING_CHARS: usize = 1_500;
+/// The instructions for a task type that has none of its own: `prompts/agent.md`.
+const DEFAULT_PROMPT: &str = "agent";
 
-/// The model and its standing instructions.
+/// The model, its standing instructions, and what its replies cost.
 #[derive(Clone)]
 pub struct AgentModel {
     pub model: ChatModel,
-    pub instructions: String,
+    /// By task type, from `prompts/<task type>.md`.
+    pub instructions: BTreeMap<String, String>,
+    pub price: ModelPrice,
 }
 
 impl AgentModel {
-    /// The model at `base_url` (OpenAI-compatible) with the instructions in
-    /// `prompts/agent.md` under `root`.
+    /// The model at `base_url` (OpenAI-compatible) with the instructions in `prompts/`
+    /// under `root`. Its replies cost nothing until it is priced.
     pub fn load(
         root: &Path,
         base_url: &str,
         model: &str,
         api_key: Option<String>,
     ) -> Result<Self, String> {
-        let path = root.join("prompts/agent.md");
-        let instructions =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let dir = root.join("prompts");
+        let mut instructions = BTreeMap::new();
+        for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let markdown = path.extension().is_some_and(|ext| ext == "md");
+            let Some(name) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|_| markdown)
+            else {
+                continue;
+            };
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            instructions.insert(name.to_string(), text);
+        }
+        if !instructions.contains_key(DEFAULT_PROMPT) {
+            return Err(format!("{}/{DEFAULT_PROMPT}.md is missing", dir.display()));
+        }
         Ok(Self {
             model: ChatModel::new(base_url, model, api_key)?,
             instructions,
+            price: ModelPrice::default(),
         })
     }
+
+    pub fn priced(mut self, price: ModelPrice) -> Self {
+        self.price = price;
+        self
+    }
+
+    fn instructions_for(&self, task_type: &str) -> &str {
+        let own = self.instructions.get(task_type);
+        let text = own.or_else(|| self.instructions.get(DEFAULT_PROMPT));
+        text.map_or("", String::as_str)
+    }
+}
+
+/// What a reply costs (Diagram 6 CALCULATE): per million tokens for a hosted model, per
+/// hour of reply time for one you run yourself. Nothing until set.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ModelPrice {
+    pub usd_per_mtok_prompt: f64,
+    pub usd_per_mtok_completion: f64,
+    pub usd_per_hour: f64,
+}
+
+impl ModelPrice {
+    /// One reply's cost in whole cents, rounded up: the books keep whole cents, so a reply
+    /// that costs anything is booked at a cent or more, and at most a cent above its cost.
+    pub fn cents(&self, prompt_tokens: u64, completion_tokens: u64, seconds: f64) -> UsdCents {
+        cents_up(self.usd(prompt_tokens, completion_tokens, seconds))
+    }
+
+    /// One reply's cost in dollars, unrounded, for adding up many replies first.
+    pub fn usd(&self, prompt_tokens: u64, completion_tokens: u64, seconds: f64) -> f64 {
+        let tokens = prompt_tokens as f64 * self.usd_per_mtok_prompt
+            + completion_tokens as f64 * self.usd_per_mtok_completion;
+        tokens / 1e6 + seconds * self.usd_per_hour / 3_600.0
+    }
+}
+
+/// Dollars in whole cents, rounded up. A whole number of cents stays itself, whatever the
+/// floating point does.
+pub fn cents_up(usd: f64) -> UsdCents {
+    UsdCents::from_cents((usd * 100.0 - 1e-9).ceil().max(0.0) as i64)
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,17 +128,21 @@ struct Proposal {
     args: Value,
 }
 
-/// The first JSON object in a reply; models sometimes wrap it in prose or a code fence.
-fn parse(reply: &str) -> Result<Proposal, String> {
-    let (start, end) = (reply.find('{'), reply.rfind('}'));
-    let (Some(start), Some(end)) = (start, end) else {
-        return Err("no JSON object in the reply".into());
-    };
-    if end < start {
-        return Err("no JSON object in the reply".into());
+/// The first JSON object in a reply. Models sometimes wrap it in prose or a code fence, and
+/// reasoning models may think aloud first (`<think>...</think>`); that part is skipped.
+pub(crate) fn json_object(reply: &str) -> Result<&str, String> {
+    let reply = reply
+        .rsplit_once("</think>")
+        .map_or(reply, |(_, answer)| answer);
+    match (reply.find('{'), reply.rfind('}')) {
+        (Some(start), Some(end)) if start <= end => Ok(&reply[start..=end]),
+        _ => Err("no JSON object in the reply".into()),
     }
+}
+
+fn parse(reply: &str) -> Result<Proposal, String> {
     let proposal: Proposal =
-        serde_json::from_str(&reply[start..=end]).map_err(|e| format!("bad JSON: {e}"))?;
+        serde_json::from_str(json_object(reply)?).map_err(|e| format!("bad JSON: {e}"))?;
     if proposal.tool.trim().is_empty() {
         return Err("the reply names no tool".into());
     }
@@ -121,6 +188,9 @@ fn describe(tool: &str, result: &Result<GateOutcome, GateError>) -> String {
         Ok(GateOutcome::NeedsApproval { approval_id, .. }) => format!(
             "{tool}: waiting for a person's approval ({approval_id}). You will be told the decision."
         ),
+        Err(GateError::PreDispatch(PreDispatchError::LimitReached(limit))) => format!(
+            "{tool}: not sent: the task reached its limit ({limit}) and waits for its owner."
+        ),
         Err(GateError::PreDispatch(e)) => format!(
             "{tool}: refused: {}. Change the proposal; do not repeat it unchanged.",
             e.code()
@@ -138,27 +208,6 @@ fn describe(tool: &str, result: &Result<GateOutcome, GateError>) -> String {
     }
 }
 
-/// After a gate call the loop goes on, unless a person must now approve.
-fn after_gate(
-    tool: &str,
-    result: Result<GateOutcome, GateError>,
-) -> Result<Option<Step>, GateError> {
-    match result {
-        Ok(GateOutcome::NeedsApproval { approval_id, .. }) => Ok(Some(Step::NeedsApproval {
-            approval_id,
-            tool: tool.into(),
-        })),
-        Ok(_)
-        | Err(
-            GateError::PreDispatch(_)
-            | GateError::NotSent(_)
-            | GateError::PostDispatchUnknown { .. }
-            | GateError::Conflict(_),
-        ) => Ok(None),
-        Err(other) => Err(other),
-    }
-}
-
 impl Harness {
     /// One round of ACT with the model. `None` means the loop should look again.
     pub(crate) async fn act_with_model(
@@ -166,23 +215,19 @@ impl Harness {
         mut task: TaskRecord,
         agent: &AgentModel,
     ) -> Result<Option<Step>, GateError> {
-        let approvals = self.store.task_approvals(&task.task_id).await?;
-        if let Some(approval) = approvals
-            .iter()
-            .find(|a| a.status == ApprovalStatus::Approved)
-        {
-            return self.send_approved(&task.task_id, approval).await;
+        // What a person approved is sent exactly as approved, without asking the model again.
+        if let Some(approval) = self.approved(&task.task_id).await? {
+            let tool = approval.tool_name.clone();
+            let result = self.send(&approved_request(&approval)?, &tool).await;
+            let text = format!("Approved by a person. {}", describe(&tool, &result));
+            self.observe(&task.task_id, &text, false).await?;
+            return gated(result, &tool, false);
         }
         let contract = self.contract(&task.task_id).await?;
         let config = self.config_of(&task).await?;
         let now = self.store.now();
         if let Some(limit) = used_up_limit(&task, &config, now, false) {
-            task.transition(
-                TaskState::LimitReached {
-                    reason: limit.into(),
-                },
-                now,
-            )?;
+            task.transition(config.limit_reached(limit, now)?, now)?;
             self.store
                 .save(&mut task, &format!("limit_reached:{limit}"), "agent")
                 .await?;
@@ -190,24 +235,21 @@ impl Harness {
         }
 
         let messages = self.conversation(&task, &contract, &config, agent).await?;
+        let started = std::time::Instant::now();
         let reply = agent
             .model
             .complete_json(&messages)
             .await
-            .map_err(GateError::Storage)?;
+            .map_err(GateError::External)?;
+        let seconds = started.elapsed().as_secs_f64();
         let id = &task.task_id;
-        let usage = CostEntry {
-            stage: "ACT".into(),
-            category: "model".into(),
-            amount: UsdCents::ZERO,
-            human_minutes: 0.0,
-            note: format!(
-                "{}: {} prompt and {} completion tokens",
-                agent.model.name(),
-                reply.prompt_tokens,
-                reply.completion_tokens
-            ),
-        };
+        let (prompt, completion) = (reply.prompt_tokens, reply.completion_tokens);
+        let note = format!(
+            "{}: {prompt} prompt and {completion} completion tokens in {seconds:.1} s",
+            agent.model.name()
+        );
+        let amount = agent.price.cents(prompt, completion, seconds);
+        let usage = CostEntry::new("ACT", "model", amount, note);
         self.store.record_cost(id, &usage).await?;
         self.store
             .note(id, REPLY, agent.model.name(), &reply.content, false)
@@ -217,38 +259,8 @@ impl Harness {
             Ok(proposal) => proposal,
             Err(why) => return self.refuse(id, &why).await,
         };
-        let mut task = self.task(id).await?;
         match proposal.tool.as_str() {
-            "research" => {
-                if self.store.evaluations(id).await?.is_empty() {
-                    self.research(&mut task, &contract).await?;
-                }
-                let text = self.research_summary(id).await?;
-                self.observe(id, &text, true).await
-            }
-            "screen" => {
-                let (_, quant) = self.screen(&contract)?;
-                let lines: Vec<String> = quant
-                    .iter()
-                    .map(|q| {
-                        let veto = if q.hard_veto { "vetoed" } else { "kept" };
-                        format!(
-                            "{} score {:+.3} {veto} {:?}",
-                            q.ticker, q.quant_score, q.veto_reasons
-                        )
-                    })
-                    .collect();
-                let text = format!(
-                    "Screen for {}:\n{}",
-                    contract.as_of_date.as_str(),
-                    lines.join("\n")
-                );
-                self.observe(id, &text, true).await
-            }
-            "read_filings" => {
-                let text = self.filings(&task, &contract, &proposal.args).await?;
-                self.observe(id, &text, true).await
-            }
+            "research" | "screen" | "read_filings" => self.read(id, &contract, &proposal).await,
             "create_rebalance_draft" => match weights_arg(&proposal.args) {
                 Err(why) => self.refuse(id, &why).await,
                 Ok(weights) => {
@@ -259,25 +271,17 @@ impl Harness {
                         .iter()
                         .filter(|a| a.tool_name == DRAFT_TOOL)
                         .count();
-                    let as_of = contract.as_of_date.as_str();
-                    let n = drafts + 1;
-                    let request = GateRequest {
-                        task_id: id.clone(),
-                        target: format!("portfolio:{as_of}"),
-                        args: PortfolioActionPayload {
-                            draft_id: format!("DRAFT-{id}-{n}"),
-                            as_of_date: contract.as_of_date.clone(),
-                            weights_bps: weights,
-                            markets: contract.universe_markets.clone(),
-                            portfolio_capital_cents: None,
-                        },
-                        idempotency_key: IdempotencyKey::new(format!("draft:{id}:{n}")),
-                        approval_id: None,
+                    let args = PortfolioActionPayload {
+                        draft_id: format!("DRAFT-{id}-{}", drafts + 1),
+                        as_of_date: contract.as_of_date.clone(),
+                        weights_bps: weights,
+                        markets: contract.universe_markets.clone(),
+                        portfolio_capital_cents: None,
                     };
-                    let result = run(&self.store, &self.draft_tool(), &request).await;
+                    let result = self.send(&CreateDraft::request(id, args), DRAFT_TOOL).await;
                     self.observe(id, &describe(DRAFT_TOOL, &result), false)
                         .await?;
-                    after_gate(DRAFT_TOOL, result)
+                    gated(result, DRAFT_TOOL, false)
                 }
             },
             "submit_paper_orders" => {
@@ -286,24 +290,11 @@ impl Harness {
                         .refuse(id, "there is no draft yet; create one first")
                         .await;
                 };
-                let request = GateRequest {
-                    task_id: id.clone(),
-                    target: format!("paper_broker:{}", contract.as_of_date.as_str()),
-                    idempotency_key: IdempotencyKey::new(format!("order:{id}:{}", draft.draft_id)),
-                    args: PortfolioActionPayload {
-                        draft_id: draft.draft_id,
-                        as_of_date: contract.as_of_date.clone(),
-                        weights_bps: draft.weights,
-                        markets: contract.universe_markets.clone(),
-                        portfolio_capital_cents: Some(contract.portfolio_capital),
-                    },
-                    approval_id: None,
-                };
-                let result = run(&self.store, &self.order_tool(), &request).await;
-                self.record_order_cost(id, &result).await?;
+                let request = SubmitOrders::request(&contract, draft);
+                let result = self.send(&request, ORDER_TOOL).await;
                 self.observe(id, &describe(ORDER_TOOL, &result), false)
                     .await?;
-                after_gate(ORDER_TOOL, result)
+                gated(result, ORDER_TOOL, false)
             }
             "finish" => {
                 self.observe(id, "Handed to independent verification.", true)
@@ -320,34 +311,68 @@ impl Harness {
         }
     }
 
-    /// Send what a person approved, exactly as approved.
-    async fn send_approved(
+    /// R0 and R1 (Diagram 3a): a read passes the gate before it happens, like a write.
+    async fn read(
         &self,
-        task_id: &TaskId,
-        approval: &ApprovalRecord,
+        id: &TaskId,
+        contract: &TaskContract,
+        proposal: &Proposal,
     ) -> Result<Option<Step>, GateError> {
-        let args: PortfolioActionPayload = serde_json::from_str(&approval.args_json)
-            .map_err(|e| GateError::Storage(format!("corrupt_approval_args:{e}")))?;
-        let tool = approval.tool_name.as_str();
+        let tool = proposal.tool.as_str();
+        let name = if tool == "read_filings" {
+            READ_FILINGS
+        } else {
+            READ_MARKET
+        };
+        let ticker = proposal.args.get("ticker").and_then(Value::as_str);
+        let ticker = ticker.filter(|_| name == READ_FILINGS).map(str::to_string);
+        let as_of = contract.as_of_date.as_str();
+        let actions = self.store.actions(id).await?;
+        let n = actions.iter().filter(|a| is_read(&a.tool_name)).count() + 1;
         let request = GateRequest {
-            task_id: task_id.clone(),
-            target: approval.target.clone(),
-            args,
-            idempotency_key: IdempotencyKey::new(format!("{tool}:{}", approval.approval_id)),
-            approval_id: Some(approval.approval_id.clone()),
+            task_id: id.clone(),
+            target: format!("{name}:{}", ticker.as_deref().unwrap_or(as_of)),
+            args: ReadRequest {
+                as_of_date: as_of.into(),
+                ticker: ticker.clone(),
+            },
+            idempotency_key: IdempotencyKey::new(format!("read:{id}:{n}")),
+            approval_id: None,
         };
-        let result = match tool {
-            DRAFT_TOOL => run(&self.store, &self.draft_tool(), &request).await,
-            ORDER_TOOL => {
-                let result = run(&self.store, &self.order_tool(), &request).await;
-                self.record_order_cost(task_id, &result).await?;
-                result
+        let result = run(&self.store, &self.read_tool(name), &request).await;
+        if !matches!(result, Ok(GateOutcome::Executed { .. })) {
+            self.observe(id, &describe(tool, &result), false).await?;
+            return gated(result, tool, false);
+        }
+        let mut task = self.task(id).await?;
+        let text = match tool {
+            "research" => {
+                if self.store.evaluations(id).await?.is_empty() {
+                    self.research(&mut task, contract).await?;
+                }
+                self.research_summary(id).await?
             }
-            other => return Err(GateError::Storage(format!("no_tool_for_approval:{other}"))),
+            "screen" => {
+                let (_, quant) = self.screen(contract)?;
+                let lines: Vec<String> = quant
+                    .iter()
+                    .map(|q| {
+                        let veto = if q.hard_veto { "vetoed" } else { "kept" };
+                        format!(
+                            "{} score {:+.3} {veto} {:?}",
+                            q.ticker, q.quant_score, q.veto_reasons
+                        )
+                    })
+                    .collect();
+                format!("Screen for {as_of}:\n{}", lines.join("\n"))
+            }
+            _ => {
+                let ticker = ticker.unwrap_or_default();
+                self.filings(&task, contract, &ticker).await?
+            }
         };
-        let text = format!("Approved by a person. {}", describe(tool, &result));
-        self.observe(task_id, &text, false).await?;
-        after_gate(tool, result)
+        // The gate counted the turn.
+        self.observe(id, &text, false).await
     }
 
     /// A malformed or impossible proposal counts as a refusal, so a model that cannot
@@ -371,35 +396,14 @@ impl Harness {
         Ok(None)
     }
 
-    /// The paper broker's fee for an order that went through.
-    async fn record_order_cost(
-        &self,
-        task_id: &TaskId,
-        result: &Result<GateOutcome, GateError>,
-    ) -> Result<(), GateError> {
-        if let Ok(GateOutcome::Executed {
-            receipt_id,
-            replayed: false,
-            ..
-        }) = result
-        {
-            let cost = CostEntry {
-                stage: "ACT".into(),
-                category: "broker".into(),
-                amount: UsdCents::from_cents(1),
-                human_minutes: 0.0,
-                note: receipt_id.clone(),
-            };
-            self.store.record_cost(task_id, &cost).await?;
-        }
-        Ok(())
-    }
-
     async fn research_summary(&self, task_id: &TaskId) -> Result<String, GateError> {
         let mut lines = vec!["Committee results (consensus, dispersion):".to_string()];
         for d in self.store.evaluations(task_id).await? {
             let veto = if d.hard_veto {
                 format!(" VETOED {:?}", d.veto_reasons)
+            } else if !d.reviewed() {
+                // Screened only: the specialists did not examine it, so it cannot be held.
+                " NOT-REVIEWED".to_string()
             } else {
                 String::new()
             };
@@ -408,8 +412,14 @@ impl Harness {
             } else {
                 ""
             };
+            // The company has not reported for over a year: the judgement rests on old numbers.
+            let stale = if d.worker_outputs.iter().any(|o| o.stale_data) {
+                " STALE-FINANCIALS"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "{} {:+.3} {:.3}{veto}{review}",
+                "{} {:+.3} {:.3}{veto}{review}{stale}",
                 d.ticker, d.consensus_score, d.dispersion
             ));
         }
@@ -425,11 +435,8 @@ impl Harness {
         &self,
         task: &TaskRecord,
         contract: &TaskContract,
-        args: &Value,
+        ticker: &str,
     ) -> Result<String, GateError> {
-        let Some(ticker) = args.get("ticker").and_then(Value::as_str) else {
-            return Ok("read_filings: args.ticker is missing.".into());
-        };
         let view = self.market.view(
             task.authorized_markets.clone(),
             self.store.calibrations().await?,
@@ -464,7 +471,7 @@ impl Harness {
     ) -> Result<Vec<ChatMessage>, GateError> {
         let committee = &self.strategy.committee;
         let instructions = agent
-            .instructions
+            .instructions_for(&task.task_type)
             .replace("{max_positions}", &contract.max_positions.to_string())
             .replace(
                 "{max_single_bps}",
@@ -478,19 +485,22 @@ impl Harness {
                 "{adv_pct}",
                 &format!("{:.0}", committee.max_adv_participation * 100.0),
             );
+        let writes = config.writes();
+        let scope = if !writes {
+            "Research only: deliver the report; nothing is drafted or ordered."
+        } else if contract.irreversible_steps_deferred {
+            "If the orders are refused, deliver the draft alone."
+        } else {
+            "The orders are required."
+        };
         let brief = format!(
-            "Task {}: {}\nDate: {}. Markets: {}. Capital: ${:.0}. At most {} positions. {}",
+            "Task {}: {}\nDate: {}. Markets: {}. Capital: ${:.0}. At most {} positions. {scope}",
             task.task_id,
             contract.goal,
             contract.as_of_date.as_str(),
             contract.universe_markets.join(", "),
             contract.portfolio_capital.to_dollars(),
             contract.max_positions,
-            if contract.irreversible_steps_deferred {
-                "If the orders are refused, deliver the draft alone."
-            } else {
-                "The orders are required."
-            }
         );
         let events = self.store.events(&task.task_id).await?;
         let transcript: Vec<_> = events
@@ -514,10 +524,17 @@ impl Harness {
             task.consecutive_denials,
             limits.max_consecutive_denials
         )];
-        let researched = !self.store.evaluations(&task.task_id).await?.is_empty();
+        let plan = self.plan_of(task, contract).await?;
+        let done = self.progress(&task.task_id, &plan).await?;
+        let steps: Vec<String> = plan
+            .steps
+            .iter()
+            .map(|s| format!("{} {}", s.id, plan.status_of(s, &done).as_str()))
+            .collect();
         status.push(format!(
-            "Research: {}.",
-            if researched { "done" } else { "not done yet" }
+            "Plan version {}: {}.",
+            plan.version,
+            steps.join("; ")
         ));
         match self.store.latest_draft(&task.task_id).await? {
             Some(d) => status.push(format!(
@@ -525,9 +542,12 @@ impl Harness {
                 d.draft_id,
                 weights_text(&d.weights)
             )),
-            None => status.push("No draft yet.".into()),
+            None if writes => status.push("No draft yet.".into()),
+            None => {}
         }
-        for a in self.store.actions(&task.task_id).await? {
+        // Reads are in the transcript; the status lists what was written.
+        let actions = self.store.actions(&task.task_id).await?;
+        for a in actions.iter().filter(|a| !is_read(&a.tool_name)) {
             status.push(format!(
                 "Action {} {}: {}",
                 a.tool_name,
@@ -584,6 +604,8 @@ mod tests {
         let p = parse("Sure!\n```json\n{\"tool\": \"research\", \"args\": {}}\n```").unwrap();
         assert_eq!(p.tool, "research");
         assert!(parse("I will research now.").is_err());
+        let thought = "<think>maybe {\"tool\": \"screen\"}? no.</think>\n{\"tool\": \"research\"}";
+        assert_eq!(parse(thought).unwrap().tool, "research");
         assert!(parse("{\"args\": {}}").is_err());
         let weights =
             weights_arg(&serde_json::json!({"weights_bps": {"A": 2500, "B": 3500}})).unwrap();
@@ -591,5 +613,25 @@ mod tests {
         assert!(weights_arg(&serde_json::json!({"weights_bps": {"A": 0.25}})).is_err());
         assert!(weights_arg(&serde_json::json!({"weights_bps": {"A": 20000}})).is_err());
         assert!(weights_arg(&serde_json::json!({"weights": {}})).is_err());
+    }
+
+    #[test]
+    fn replies_are_booked_in_whole_cents_rounded_up() {
+        let hosted = ModelPrice {
+            usd_per_mtok_prompt: 3.0,
+            usd_per_mtok_completion: 15.0,
+            usd_per_hour: 0.0,
+        };
+        assert_eq!(hosted.cents(1_000_000, 0, 0.0).cents(), 300);
+        // 1.2 cents of prompt and 0.45 of completion.
+        assert_eq!(hosted.cents(4_000, 300, 0.0).cents(), 2);
+        let own = ModelPrice {
+            usd_per_hour: 0.48,
+            ..ModelPrice::default()
+        };
+        // Five seconds is 0.07 cents, booked as one.
+        assert_eq!(own.cents(0, 0, 5.0).cents(), 1);
+        assert_eq!(own.cents(0, 0, 3_600.0).cents(), 48);
+        assert_eq!(ModelPrice::default().cents(9_000, 900, 60.0).cents(), 0);
     }
 }

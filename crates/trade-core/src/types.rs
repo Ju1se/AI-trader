@@ -106,6 +106,43 @@ impl AsOfDate {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Calendar days from this date to `later`; negative when `later` is earlier.
+    pub fn days_until(&self, later: &AsOfDate) -> i64 {
+        day_number(&later.0) - day_number(&self.0)
+    }
+}
+
+/// Days since 1970-01-01 of a `YYYY-MM-DD` date, in the Gregorian calendar.
+pub fn day_number(date: &str) -> i64 {
+    let part = |range: std::ops::Range<usize>| {
+        date.get(range)
+            .and_then(|p| p.parse::<i64>().ok())
+            .unwrap_or(0)
+    };
+    let (year, month, day) = (part(0..4), part(5..7), part(8..10));
+    // Count years from March, so the leap day is the last day of the year.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The `YYYY-MM-DD` date that many days after 1970-01-01: the inverse of `day_number`.
+pub fn date_of_day(day_number: i64) -> String {
+    let shifted = day_number + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = (month_from_march + 2) % 12 + 1;
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// Fixed-point portfolio weight in basis points: `0..=10_000` (`10_000 == 100.00%`).
@@ -116,7 +153,6 @@ impl AsOfDate {
 pub struct WeightBps(u16);
 
 impl WeightBps {
-    pub const ZERO: Self = Self(0);
     pub const MAX: u16 = 10_000;
 
     pub fn new(bps: u16) -> Result<Self, SchemaError> {
@@ -174,10 +210,6 @@ impl UsdCents {
     pub fn to_dollars(self) -> f64 {
         (self.0 as f64) / 100.0
     }
-
-    pub fn saturating_add(self, rhs: Self) -> Self {
-        Self(self.0.saturating_add(rhs.0))
-    }
 }
 
 /// Basis points for transaction costs & slippage (`15 bps == 0.15%`).
@@ -219,6 +251,8 @@ pub struct UntrustedFiling {
     pub record_id: String,
     pub ticker: String,
     pub source: String,
+    /// The part of the document this text is, such as `mdna`; empty when not known.
+    pub section: String,
     pub period_end: PeriodEndDate,
     pub filing_date: FilingDate,
     content: String,
@@ -246,11 +280,17 @@ impl UntrustedFiling {
             record_id,
             ticker,
             source,
+            section: String::new(),
             period_end,
             filing_date,
             content,
             injection_flagged,
         })
+    }
+
+    pub fn in_section(mut self, section: impl Into<String>) -> Self {
+        self.section = section.into();
+        self
     }
 
     pub fn to_xml_envelope(&self) -> String {
@@ -270,9 +310,118 @@ impl UntrustedFiling {
         )
     }
 
-    pub fn contains_term_ci(&self, term: &str) -> bool {
-        self.content
-            .to_ascii_lowercase()
-            .contains(&term.to_ascii_lowercase())
+    /// Whether the text states `term`, case-insensitively: it occurs at least once with
+    /// neither a negation nor a mere possibility among the five words before it in the same
+    /// sentence. "No material weakness was identified" states none, and nor does the
+    /// auditor's standard "assessing the risk that a material weakness exists"; "we
+    /// identified a material weakness" does. Words after the term, or in another sentence,
+    /// do not count. This is a word rule, not understanding: a sentence it misreads is
+    /// possible.
+    pub fn states_term_ci(&self, term: &str) -> bool {
+        self.sentence_stating(term).is_some()
+    }
+
+    /// Whether `quote` is in the text, compared the way a person compares two passages:
+    /// case, runs of white space, curly quotes and the escapes of [`Self::to_xml_envelope`]
+    /// do not matter. A model quotes from the envelope; this checks it read what it says.
+    pub fn contains_quote(&self, quote: &str) -> bool {
+        let quote = normalized(quote);
+        !quote.is_empty() && normalized(&self.content).contains(&quote)
+    }
+
+    /// The first sentence that states `term` (see [`Self::states_term_ci`]), as written.
+    pub fn sentence_stating(&self, term: &str) -> Option<&str> {
+        const ENDS: [char; 5] = ['.', ';', '!', '?', '\n'];
+        // Words that deny the term, then words that only make it possible.
+        const NEGATIONS: [&str; 17] = [
+            "no",
+            "not",
+            "never",
+            "without",
+            "neither",
+            "nor",
+            "none",
+            "cannot",
+            "if",
+            "whether",
+            "risk",
+            "risks",
+            "possibility",
+            "may",
+            "might",
+            "could",
+            "would",
+        ];
+        // Lower-casing ASCII keeps every byte where it was, so positions carry over.
+        let (text, term) = (self.content.to_ascii_lowercase(), term.to_ascii_lowercase());
+        text.match_indices(&term).find_map(|(at, _)| {
+            let before = &text[..at];
+            let start = before.rfind(ENDS).map_or(0, |end| end + 1);
+            let negated = before[start..]
+                .split(|c: char| !c.is_alphanumeric() && c != '\'')
+                .filter(|word| !word.is_empty())
+                .rev()
+                .take(5)
+                .any(|word| NEGATIONS.contains(&word) || word.ends_with("n't"));
+            let end = text[at..].find(ENDS).map_or(text.len(), |end| at + end + 1);
+            (!negated).then(|| self.content[start..end].trim())
+        })
+    }
+}
+
+/// Lower case, straight quotes, the envelope's escapes undone, white space collapsed.
+fn normalized(text: &str) -> String {
+    let unescaped = (text.replace("&lt;", "<").replace("&gt;", ">")).replace("&amp;", "&");
+    let straight: String = unescaped
+        .chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' => '\'',
+            '\u{201C}' | '\u{201D}' => '"',
+            c => c,
+        })
+        .collect();
+    let words: Vec<&str> = straight.split_whitespace().collect();
+    words.join(" ").to_lowercase()
+}
+
+/// Rounded to four decimals, the precision every score and weight is reported in.
+pub fn round4(x: f64) -> f64 {
+    (x * 10_000.0).round() / 10_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filing(content: &str) -> UntrustedFiling {
+        let period = PeriodEndDate::new("2025-12-31").unwrap();
+        let filed = FilingDate::new("2026-02-10").unwrap();
+        UntrustedFiling::new("R1", "AAA", "SEC_EDGAR_10K", period, filed, content).unwrap()
+    }
+
+    /// A model quotes from the escaped envelope, and may straighten quotes or re-wrap lines.
+    #[test]
+    fn a_quote_is_found_however_it_was_copied() {
+        let f =
+            filing("Management\u{2019}s conclusion:  controls\nwere not effective. R&D <rose>.");
+        assert!(f.contains_quote("management's conclusion: controls were not effective."));
+        assert!(f.contains_quote("R&amp;D &lt;rose&gt;."));
+        assert!(!f.contains_quote("controls were effective"));
+        assert!(!f.contains_quote("   "));
+    }
+
+    #[test]
+    fn the_sentence_that_states_a_term_is_the_one_returned() {
+        let text = "We assessed the risk that a material weakness exists. During the year we \
+                    identified a material weakness in revenue controls. It was remediated.";
+        let f = filing(text);
+        assert_eq!(
+            f.sentence_stating("material weakness"),
+            Some("During the year we identified a material weakness in revenue controls.")
+        );
+        assert_eq!(
+            filing("No material weakness was found.").sentence_stating("material weakness"),
+            None
+        );
     }
 }

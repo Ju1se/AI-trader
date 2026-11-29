@@ -9,7 +9,8 @@ use trade_core::{
     PortfolioActionPayload, PreDispatchError, WeightBps,
 };
 use trade_gate::{GateRequest, run};
-use trade_server::{DRAFT_TOOL, Framing, ORDER_TOOL, PAPER_BROKER_KEY, Step};
+use trade_server::tools::SubmitOrders;
+use trade_server::{DRAFT_TOOL, Framing, ORDER_TOOL, PAPER_BROKER_KEY, RESEARCH, Step};
 
 fn state(task: &trade_core::TaskRecord) -> &'static str {
     task.state().code()
@@ -18,8 +19,8 @@ fn state(task: &trade_core::TaskRecord) -> &'static str {
 #[tokio::test]
 async fn a_repeated_trigger_returns_the_same_task() {
     let h = common::harness().await;
-    let (first, created) = h.admit(&common::intake("cron-1")).await.unwrap();
-    let (again, created_again) = h.admit(&common::intake("cron-1")).await.unwrap();
+    let (first, created) = h.admit("cron-1", "pm_alice", "test").await.unwrap();
+    let (again, created_again) = h.admit("cron-1", "pm_alice", "test").await.unwrap();
     assert!(created && !created_again);
     assert_eq!(first.task_id, again.task_id);
 }
@@ -30,10 +31,10 @@ async fn a_repeated_trigger_returns_the_same_task() {
 async fn ambiguous_request_waits_for_an_answer_then_goes_to_a_person() {
     let h = common::harness().await;
     let waits = h.task_type.waits.clone();
-    let (task, _) = h.admit(&common::intake("ask")).await.unwrap();
+    let (task, _) = h.admit("ask", "pm_alice", "test").await.unwrap();
     let mut vague = common::request("2026-02-10", true);
     vague.as_of_date = None;
-    vague.portfolio_capital = None;
+    vague.portfolio_capital_usd = None;
     let framing = h.frame(&task.task_id, &vague).await.unwrap();
     assert_eq!(
         framing,
@@ -56,7 +57,7 @@ async fn ambiguous_request_waits_for_an_answer_then_goes_to_a_person() {
     assert!(matches!(answered, Framing::Ready(_)));
 
     // ...and never arrives on another.
-    let (silent, _) = h.admit(&common::intake("silent")).await.unwrap();
+    let (silent, _) = h.admit("silent", "pm_alice", "test").await.unwrap();
     h.frame(&silent.task_id, &vague).await.unwrap();
     h.store.advance_clock(waits.input_ttl_s + 1);
     assert_eq!(h.sweep().await.unwrap().len(), 1);
@@ -92,6 +93,14 @@ async fn full_run_completes_and_a_reopened_task_counts_once() {
     );
     assert_eq!(h.broker.count_orders_for_task(&task), 1);
 
+    // Only the person the delivery waits for can accept it.
+    let stranger = h.confirm_settlement(&task, "approver_bob", 1.0).await;
+    assert!(
+        stranger
+            .unwrap_err()
+            .to_string()
+            .contains("separation_of_duties"),
+    );
     h.confirm_settlement(&task, "pm_alice", 3.0).await.unwrap();
     let first = h.store.unit_economics(12_000).await.unwrap();
     assert_eq!((first.ended_tasks, first.completed_tasks), (1, 1));
@@ -109,6 +118,7 @@ async fn full_run_completes_and_a_reopened_task_counts_once() {
     let after = h.store.unit_economics(12_000).await.unwrap();
     assert_eq!(after.completed_tasks, 1);
     assert!(after.all_in_cost_usd > first.all_in_cost_usd);
+
     assert_eq!(
         h.store
             .memories(Some("pending_review"))
@@ -117,6 +127,20 @@ async fn full_run_completes_and_a_reopened_task_counts_once() {
             .len(),
         2
     );
+
+    // Reopening is a rework. With the two this task type allows used up, the task stays
+    // completed and the caller is told why.
+    h.reopen(&task, "second_look", "pm_alice").await.unwrap();
+    h.advance(&task).await.unwrap();
+    h.confirm_settlement(&task, "pm_alice", 1.0).await.unwrap();
+    let refused = h.reopen(&task, "third_look", "pm_alice").await;
+    assert!(
+        refused
+            .unwrap_err()
+            .to_string()
+            .contains("limit_reached:max_reworks")
+    );
+    assert_eq!(h.task(&task).await.unwrap().state().code(), "COMPLETED");
 }
 
 /// C2: a refused irreversible step that the contract lets a person do instead is skipped,
@@ -138,6 +162,10 @@ async fn refused_orders_are_skipped_and_the_draft_delivered_as_partial() {
             .contains(&"orders_not_placed:approval_refused".to_string())
     );
     assert_eq!(h.broker.count_orders_for_task(&task), 0);
+    // REPLAN: version 2 drops the refused step; version 1 had it.
+    let plan = h.store.plan(&task).await.unwrap().unwrap();
+    assert_eq!(plan.version, 2);
+    assert!(plan.step("orders").unwrap().skipped);
 }
 
 /// C2: refusing a step that cannot be skipped ends the task as DECLINED.
@@ -299,16 +327,11 @@ async fn a_restart_settles_what_a_crash_left_in_flight() {
         .unwrap();
     // The process sends the order and dies before it hears back.
     broker.inject_next_fault(BrokerFault::TimeoutAfterFill);
-    let (payload, _) = before.proposal(&task).await.unwrap();
+    let contract = before.store.contract(&task).await.unwrap().unwrap();
+    let draft = before.store.latest_draft(&task).await.unwrap().unwrap();
     let request = GateRequest {
-        task_id: task.clone(),
-        target: "paper_broker:2026-02-10".into(),
-        args: PortfolioActionPayload {
-            portfolio_capital_cents: Some(trade_core::UsdCents::from_dollars(1_000_000.0)),
-            ..payload
-        },
-        idempotency_key: IdempotencyKey::new(format!("order:{task}:2026-02-10")),
         approval_id: Some(approval_id),
+        ..SubmitOrders::request(&contract, draft)
     };
     let err = run(&before.store, &before.order_tool(), &request)
         .await
@@ -337,31 +360,40 @@ async fn a_restart_settles_what_a_crash_left_in_flight() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// The verifier reads stored facts only: a citation of a record that did not exist by the
-/// as-of date fails the check, every rework fails it again, and then a person takes over.
+/// Evidence is checked before anything is written, least of all ordered: a citation of a
+/// record that did not exist by the as-of date stops the draft a person already approved.
+/// Trying again changes nothing, so the run of refusals reaches its limit, and what the
+/// owner then has delivered fails verification and goes to a person.
 #[tokio::test]
-async fn a_tampered_citation_fails_verification_and_goes_to_a_person() {
+async fn a_tampered_citation_stops_the_writes_and_goes_to_a_person() {
     let h = common::harness().await;
     let task = common::start(&h, "2026-02-10").await;
     let step = h.advance(&task).await.unwrap();
     let mut decisions = h.store.evaluations(&task).await.unwrap();
-    let examined = decisions
-        .iter_mut()
-        .find(|d| !d.worker_outputs.is_empty())
-        .unwrap();
+    let examined = decisions.iter_mut().find(|d| d.reviewed()).unwrap();
     examined.worker_outputs[0]
         .cited_record_ids
         .push("FIL-FROM-THE-FUTURE".into());
     h.store.save_evaluations(&task, &decisions).await.unwrap();
 
-    let step = common::approve(&h, step).await;
-    let step = common::approve(&h, step).await;
+    let mut step = common::approve(&h, step).await;
+    let Step::Denied(reason) = &step else {
+        panic!("expected a refusal, got {step:?}")
+    };
+    assert!(reason.contains("invalid_or_future_citation"), "{reason}");
+    assert!(h.store.latest_draft(&task).await.unwrap().is_none());
+    assert_eq!(h.broker.count_orders_for_task(&task), 0);
+
+    for _ in 0..h.task_type.budget_limits.max_consecutive_denials {
+        step = h.advance(&task).await.unwrap();
+    }
+    assert_eq!(step, Step::Waiting("LIMIT_REACHED"));
+    let step = h.deliver_what_is_done(&task).await.unwrap();
     assert_eq!(
         step,
         Step::HandedOff(h.task_type.waits.escalation_owner_id.clone())
     );
-    let handed = h.task(&task).await.unwrap();
-    assert_eq!(handed.reworks_used, h.task_type.budget_limits.max_reworks);
+    assert_eq!(h.broker.count_orders_for_task(&task), 0);
     let package = h.store.handoff(&task).await.unwrap().unwrap();
     assert!(
         package
@@ -391,12 +423,19 @@ async fn verification_fails_without_any_evidence() {
 
 /// A used-up limit stops the work; what was finished is verified and delivered as partial.
 #[tokio::test]
-async fn a_used_up_limit_delivers_what_was_finished() {
+async fn a_used_up_limit_waits_for_the_owner_then_delivers_what_was_finished() {
     // Research takes 21 turns, asking for the draft's approval one, writing it one more.
     let h = common::harness_with(|t| t.budget_limits.max_turns = 23).await;
     let task = common::start(&h, "2026-02-10").await;
     let step = h.advance(&task).await.unwrap();
-    let step = common::approve(&h, step).await;
+    assert_eq!(
+        common::approve(&h, step).await,
+        Step::Waiting("LIMIT_REACHED")
+    );
+    let waiting = h.task(&task).await.unwrap();
+    let wait = waiting.state().wait_meta().unwrap();
+    assert_eq!(wait.owner_id, h.task_type.waits.escalation_owner_id);
+    let step = h.deliver_what_is_done(&task).await.unwrap();
     let Step::Delivered(manifest) = step else {
         panic!("{step:?}")
     };
@@ -414,6 +453,61 @@ async fn a_used_up_limit_delivers_what_was_finished() {
     assert_eq!(actions[0].tool_name, DRAFT_TOOL);
 }
 
+/// Diagram 4a: the owner grants more turns and the task runs to the end, orders included.
+#[tokio::test]
+async fn the_owner_grants_more_budget_and_the_task_finishes() {
+    let h = common::harness_with(|t| t.budget_limits.max_turns = 23).await;
+    let task = common::start(&h, "2026-02-10").await;
+    let step = h.advance(&task).await.unwrap();
+    assert_eq!(
+        common::approve(&h, step).await,
+        Step::Waiting("LIMIT_REACHED")
+    );
+    let owner = h.task_type.waits.escalation_owner_id.clone();
+    let more = trade_core::UsdCents::from_cents(0);
+    let requester = h.task(&task).await.unwrap().requester_id;
+    let own = h.grant_budget(&task, &requester, 10, more, "mine").await;
+    assert!(
+        own.unwrap_err()
+            .to_string()
+            .contains("separation_of_duties"),
+        "the requester cannot raise their own budget"
+    );
+    h.grant_budget(&task, &owner, 10, more, "finish the orders")
+        .await
+        .unwrap();
+    let step = h.advance(&task).await.unwrap();
+    let Step::Delivered(manifest) = common::approve(&h, step).await else {
+        panic!("expected a delivery")
+    };
+    assert_eq!(manifest.completeness, Completeness::Complete);
+    assert_eq!(h.task(&task).await.unwrap().granted_turns, 10);
+    assert_eq!(h.broker.count_orders_for_task(&task), 1);
+}
+
+/// Reworks and retries cannot be bought: a task stopped by them can only deliver.
+#[tokio::test]
+async fn a_grant_cannot_buy_more_reworks() {
+    let h = common::harness().await;
+    let task = common::start(&h, "2026-02-10").await;
+    let mut record = h.task(&task).await.unwrap();
+    let now = h.store.now();
+    let stopped = h.task_type.limit_reached("max_reworks", now).unwrap();
+    record.transition(stopped, now).unwrap();
+    h.store
+        .save(&mut record, "limit_reached:max_reworks", "test")
+        .await
+        .unwrap();
+    let owner = h.task_type.waits.escalation_owner_id.clone();
+    let more = trade_core::UsdCents::from_cents(0);
+    let refused = h.grant_budget(&task, &owner, 10, more, "more").await;
+    assert!(
+        matches!(refused, Err(trade_core::GateError::StateTransition(_))),
+        "{refused:?}"
+    );
+    assert_eq!(state(&h.task(&task).await.unwrap()), "LIMIT_REACHED");
+}
+
 /// The broker credential is checked before anything is sent.
 #[tokio::test]
 async fn a_missing_credential_is_refused_before_dispatch() {
@@ -429,4 +523,176 @@ async fn a_missing_credential_is_refused_before_dispatch() {
     let actions = h.store.actions(&task).await.unwrap();
     assert!(actions.iter().all(|a| a.tool_name != ORDER_TOOL));
     assert_eq!(state(&h.task(&task).await.unwrap()), "RUNNING");
+}
+
+/// Diagram 4b's last branch. The broker shows other orders under the task's key, so the
+/// system cannot settle the action and a person takes over. A restart leaves the task with
+/// that person. Once they record what they found, the task has a way out again.
+#[tokio::test]
+async fn a_person_settles_an_action_the_system_could_not() {
+    let path = std::env::temp_dir().join(format!("trade-resolve-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let db = path.to_string_lossy().to_string();
+    let broker = PaperBroker::new(PAPER_BROKER_KEY);
+    let key = Some(PAPER_BROKER_KEY);
+
+    let h = common::harness_on(&db, broker.clone(), key, |_| {}).await;
+    let owner = h.task_type.waits.escalation_owner_id.clone();
+    let task = common::start(&h, "2026-02-10").await;
+    let step = h.advance(&task).await.unwrap();
+    let step = common::approve(&h, step).await;
+    let contract = h.store.contract(&task).await.unwrap().unwrap();
+    let draft = h.store.latest_draft(&task).await.unwrap().unwrap();
+    let action = SubmitOrders::request(&contract, draft).idempotency_key;
+    let other = [("CAT_IND".to_string(), WeightBps::new(100).unwrap())].into();
+    let foreign = broker
+        .submit_orders(
+            PAPER_BROKER_KEY,
+            &action,
+            &task,
+            &contract.as_of_date,
+            contract.portfolio_capital,
+            &other,
+        )
+        .unwrap();
+    assert_eq!(
+        common::approve(&h, step).await,
+        Step::HandedOff(owner.clone())
+    );
+    drop(h);
+
+    // Start-up finds the action still unsettled and leaves the task where it is.
+    let h = common::harness_on(&db, broker.clone(), key, |_| {}).await;
+    assert_eq!(h.recover().await.unwrap(), vec![task.clone()]);
+    assert_eq!(state(&h.task(&task).await.unwrap()), "HANDED_OFF");
+
+    // Only an unsettled action of this task can be settled, and only while a person has it.
+    let missing = IdempotencyKey::new("no-such-action");
+    let unknown = h.resolve_action(&task, &missing, &owner, None).await;
+    assert!(
+        matches!(unknown, Err(GateError::NotFound { .. })),
+        "{unknown:?}"
+    );
+
+    // The person finds those orders are not the task's: it was never sent.
+    assert_ne!(foreign.receipt_id, "");
+    h.resolve_action(&task, &action, &owner, None)
+        .await
+        .unwrap();
+    let actions = h.store.actions(&task).await.unwrap();
+    let settled = actions.iter().find(|a| a.idempotency_key == action);
+    assert_eq!(settled.unwrap().status, ActionIntentStatus::Failed);
+    h.hand_back(&task, &owner).await.unwrap();
+    let cancelled = h.cancel(&task, "broker conflict", "pm_alice").await;
+    assert_eq!(state(&cancelled.unwrap()), "CANCELLED");
+    let approvals = h.store.task_approvals(&task).await.unwrap();
+    assert!(
+        approvals
+            .iter()
+            .all(|a| !matches!(a.status, ApprovalStatus::Pending | ApprovalStatus::Approved)),
+        "{approvals:?}"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Diagram 5 RESEARCH as a task of its own: the rebalance's research, delivered as a report
+/// with no approval, no draft and no order.
+#[tokio::test]
+async fn a_research_task_delivers_a_report_and_writes_nothing() {
+    let h = common::harness().await;
+    let task = common::start_research(&h, "2026-02-10").await;
+    let Step::Delivered(manifest) = h.advance(&task).await.unwrap() else {
+        panic!("research was not delivered")
+    };
+    assert_eq!(manifest.completeness, Completeness::Complete);
+    let criteria: Vec<&str> = manifest
+        .criteria_results
+        .keys()
+        .map(|c| c.as_str())
+        .collect();
+    assert_eq!(criteria, ["citations_pit_valid", "official_sources_only"]);
+    assert!(manifest.criteria_results.values().all(|ok| *ok));
+    assert!(h.store.task_approvals(&task).await.unwrap().is_empty());
+    assert!(h.store.actions(&task).await.unwrap().is_empty());
+    assert!(h.store.latest_draft(&task).await.unwrap().is_none());
+    assert_eq!(h.broker.count_orders_for_task(&task), 0);
+    let contract = h.store.contract(&task).await.unwrap().unwrap();
+    assert!(
+        contract
+            .expected_outputs
+            .contains(&"research_report".to_string())
+    );
+
+    // What it would hold is what the rebalance's committee suggests on the same day.
+    let report = manifest.report.unwrap();
+    let rebalance = common::start(&h, "2026-02-10").await;
+    h.advance(&rebalance).await.unwrap();
+    let (_, portfolio) = h.proposal(&rebalance).await.unwrap();
+    assert_eq!(report.selection, portfolio.weights);
+    assert!(report.citations.iter().any(|r| r == "FIL-TRAP-10K-2024"));
+    assert!(
+        report
+            .data_gaps
+            .contains(&"screened_not_examined:DEBT_FAIL".to_string())
+    );
+    assert!(
+        report
+            .data_gaps
+            .contains(&"TRAP_CO:stale_financials".to_string())
+    );
+    // The task type asks for a model, but none was given: the keywords read, and it says so.
+    assert!(report.data_gaps.contains(&"no_model_reading".to_string()));
+    assert!(report.baseline.is_none());
+    // A specialist's veto stays open until its rule's hits are checked by hand.
+    let trap = report
+        .conclusions
+        .iter()
+        .find(|c| c.ticker == "TRAP_CO")
+        .unwrap();
+    assert!(!trap.veto_reasons.is_empty());
+    let open = report.open_hypotheses.join("\n");
+    assert!(
+        open.contains("TRAP_CO: footnote_forensics vetoed it"),
+        "{open}"
+    );
+    assert!(
+        open.contains("DISP_CORP: the specialists disagree"),
+        "{open}"
+    );
+}
+
+/// The verifier reads where each cited filing came from itself. A filing from a source the
+/// strategy does not name fails, and with no source named nothing counts as official.
+#[tokio::test]
+async fn research_citing_an_unofficial_source_fails_verification() {
+    let mut h = common::harness().await;
+    let task = common::start_research(&h, "2026-02-10").await;
+    h.advance(&task).await.unwrap();
+    let record = h.task(&task).await.unwrap();
+    let contract = h.store.contract(&task).await.unwrap().unwrap();
+    let config = h.task_types[RESEARCH].clone();
+
+    // The same citations, judged against another list of official sources.
+    h.strategy.research.official_sources = vec!["COMPANY_PRESS_RELEASE".into()];
+    let check = h.verify(&record, &contract, &config).await.unwrap();
+    assert!(!check.criteria["official_sources_only"]);
+    assert!(check.criteria["citations_pit_valid"]);
+    let unofficial = "unofficial_source:TRAP_CO:FIL-TRAP-10K-2024:SEC_EDGAR_10K";
+    assert!(
+        check.gaps.contains(&unofficial.to_string()),
+        "{:?}",
+        check.gaps
+    );
+    assert!(
+        check
+            .gaps
+            .iter()
+            .all(|g| g.starts_with("unofficial_source:"))
+    );
+    // Once per filing, though all three specialists cite it.
+    assert_eq!(check.gaps.iter().filter(|g| *g == unofficial).count(), 1);
+
+    h.strategy.research.official_sources.clear();
+    let check = h.verify(&record, &contract, &config).await.unwrap();
+    assert_eq!(check.gaps, ["no_official_sources_named"]);
 }

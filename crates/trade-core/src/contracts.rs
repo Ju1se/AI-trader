@@ -1,7 +1,7 @@
 //! Strongly-validated contracts for Agent 1-7 governance (Diagrams 3a, 3b, 4a, 4b).
 //! - Unconfigured tools are rejected (`lookup_tool_risk -> None`).
 //! - `R4` means permanently prohibited (`永远拒绝`); order submission is `R3`.
-//! - External callers CANNOT construct approval tokens; `ActionGate` only accepts `approval_id`.
+//! - Nothing outside the gate can make an approval; requests name it by `approval_id`.
 //! - Caller action payloads NEVER carry veto lists (`vetoed_tickers`).
 
 use std::collections::BTreeMap;
@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{ApprovalId, IdempotencyKey, TaskId};
-use crate::state::TaskState;
+use crate::plan::{Plan, PlanStep};
+use crate::state::{TaskState, TimeoutAction, WaitMetadata};
 use crate::types::{
     AsOfDate, FilingDate, PeriodEndDate, SchemaError, UsdCents, WeightBps, require_non_empty,
 };
@@ -75,17 +76,6 @@ impl RiskTier {
             Self::R2 => "R2",
             Self::R3 => "R3",
             Self::R4 => "R4",
-        }
-    }
-
-    pub fn from_db_str(s: &str) -> Result<Self, SchemaError> {
-        match s {
-            "R0" => Ok(Self::R0),
-            "R1" => Ok(Self::R1),
-            "R2" => Ok(Self::R2),
-            "R3" => Ok(Self::R3),
-            "R4" => Ok(Self::R4),
-            other => Err(SchemaError(format!("unknown_risk_tier:{other}"))),
         }
     }
 }
@@ -156,6 +146,37 @@ pub struct TaskTypeConfig {
     pub done_criteria: Vec<String>,
     #[serde(default)]
     pub waits: WaitPolicy,
+    /// Diagram 2: the steps of a task of this type and what each waits for. Every new task's
+    /// plan starts from it. Checked at start-up: a cycle, an unknown step or a tool that is
+    /// not allowed stops the server.
+    #[serde(default)]
+    pub plan: Vec<PlanStep>,
+    /// Who reads the specialists' filings.
+    #[serde(default)]
+    pub reader: ReaderKind,
+}
+
+/// Who reads the specialists' filings (Diagram 2 ROUTE): the keyword rules, or a model whose
+/// findings the code checks before any formula uses them. Only a task type that changes
+/// nothing may use a model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaderKind {
+    #[default]
+    Keywords,
+    Model,
+    /// The model reads only what went wrong; good signs are still found by the keywords.
+    ModelNegatives,
+}
+
+impl ReaderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Keywords => "keywords",
+            Self::Model => "model",
+            Self::ModelNegatives => "model_negatives",
+        }
+    }
 }
 
 /// How long each kind of wait may last, and who takes over when nobody acts.
@@ -166,6 +187,8 @@ pub struct WaitPolicy {
     pub approval_ttl_s: i64,
     pub settle_window_s: i64,
     pub handoff_ack_ttl_s: i64,
+    /// How long a task out of budget waits for its owner before what is done is delivered.
+    pub limit_ttl_s: i64,
     pub approver_role: String,
     pub escalation_owner_id: String,
     pub backup_owner_id: String,
@@ -178,6 +201,7 @@ impl Default for WaitPolicy {
             approval_ttl_s: 24 * 3_600,
             settle_window_s: 72 * 3_600,
             handoff_ack_ttl_s: 4 * 3_600,
+            limit_ttl_s: 4 * 3_600,
             approver_role: "portfolio_approver".into(),
             escalation_owner_id: "risk_committee_lead".into(),
             backup_owner_id: "operations_on_call".into(),
@@ -194,12 +218,49 @@ impl TaskTypeConfig {
         if self.done_criteria.is_empty() {
             return Err(SchemaError("done_criteria must not be empty".into()));
         }
+        if let Some(step) = self
+            .plan
+            .iter()
+            .find(|s| !self.allowed_tools.contains_key(&s.tool))
+        {
+            return Err(SchemaError(format!(
+                "plan_step_{}_tool_not_allowed",
+                step.id
+            )));
+        }
+        Plan::new(self.plan.clone())?;
+        if self.reader != ReaderKind::Keywords && self.writes() {
+            return Err(SchemaError(
+                "a task type that writes reads with the keywords only".into(),
+            ));
+        }
         self.budget_limits.validate()
+    }
+
+    /// Diagram 4a: a task out of budget waits for the escalation owner, who grants more or
+    /// has what is done delivered; at the deadline, what is done is delivered.
+    pub fn limit_reached(&self, reason: &str, now: i64) -> Result<TaskState, SchemaError> {
+        let waits = &self.waits;
+        let wait = WaitMetadata::new(
+            &waits.escalation_owner_id,
+            now + waits.limit_ttl_s,
+            TimeoutAction::Deliver,
+        )?;
+        Ok(TaskState::LimitReached {
+            reason: reason.into(),
+            wait,
+        })
     }
 
     /// Diagram 3a: Tools not explicitly listed in `allowed_tools` return `None` and MUST be denied.
     pub fn lookup_tool_risk(&self, tool_name: &str) -> Option<RiskTier> {
         self.allowed_tools.get(tool_name).copied()
+    }
+
+    /// Whether a task of this type may change anything: a tool above R1. One that may not
+    /// only researches, and delivers a report.
+    pub fn writes(&self) -> bool {
+        self.allowed_tools.values().any(|tier| *tier > RiskTier::R1)
     }
 }
 
@@ -301,6 +362,14 @@ pub struct CommitteeDecision {
     pub worker_outputs: Vec<AgentEvidenceOutput>,
 }
 
+impl CommitteeDecision {
+    /// Whether the specialists examined this security. Research screens every security but
+    /// examines only the best candidates, and only an examined one may be held.
+    pub fn reviewed(&self) -> bool {
+        !self.worker_outputs.is_empty()
+    }
+}
+
 /// Caller action payload. Notice: NEVER contains `vetoed_tickers` — the backend reads
 /// the authoritative veto set directly from the database (`security_evaluations`)!
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,9 +443,7 @@ pub struct ApprovalRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ActionIntentStatus {
-    Planned,
     Dispatched,
-    Executed,
     Verified,
     Unknown,
     Failed,
@@ -385,9 +452,7 @@ pub enum ActionIntentStatus {
 impl ActionIntentStatus {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Planned => "PLANNED",
             Self::Dispatched => "DISPATCHED",
-            Self::Executed => "EXECUTED",
             Self::Verified => "VERIFIED",
             Self::Unknown => "UNKNOWN",
             Self::Failed => "FAILED",
@@ -396,9 +461,7 @@ impl ActionIntentStatus {
 
     pub fn from_db_str(s: &str) -> Result<Self, SchemaError> {
         match s {
-            "PLANNED" => Ok(Self::Planned),
             "DISPATCHED" => Ok(Self::Dispatched),
-            "EXECUTED" => Ok(Self::Executed),
             "VERIFIED" => Ok(Self::Verified),
             "UNKNOWN" => Ok(Self::Unknown),
             "FAILED" => Ok(Self::Failed),
@@ -425,7 +488,6 @@ pub struct ActionIntentRecord {
 pub enum Completeness {
     Complete,
     Partial,
-    Blocked,
 }
 
 impl Completeness {
@@ -433,15 +495,13 @@ impl Completeness {
         match self {
             Self::Complete => "COMPLETE",
             Self::Partial => "PARTIAL",
-            Self::Blocked => "BLOCKED",
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeliveryManifest {
     pub task_id: TaskId,
-    pub final_state: TaskState,
     pub completeness: Completeness,
     pub criteria_results: BTreeMap<String, bool>,
     pub assumptions: Vec<String>,
@@ -450,6 +510,75 @@ pub struct DeliveryManifest {
     pub next_owner: String,
     pub draft_id: Option<String>,
     pub weights: BTreeMap<String, WeightBps>,
+    /// What a task that only researches delivers; a task that writes delivers its draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<Box<ResearchReport>>,
+}
+
+/// Diagram 5 RESEARCH: what the research concluded and on which records, what it could not
+/// see, and what it could not settle. It places nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResearchReport {
+    pub as_of_date: AsOfDate,
+    /// What the committee would hold, in basis points.
+    pub selection: BTreeMap<String, WeightBps>,
+    /// Each security the specialists examined, best consensus first.
+    pub conclusions: Vec<Conclusion>,
+    /// Every record the specialists cited.
+    pub citations: Vec<String>,
+    /// What the research could not see.
+    pub data_gaps: Vec<String>,
+    /// What it could not settle: claims a person, or a later record, should check.
+    pub open_hypotheses: Vec<String>,
+    /// When a model read the filings: the same research as the keyword rules read it, for
+    /// side-by-side comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Box<ResearchReport>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Conclusion {
+    pub ticker: String,
+    pub quant_score: f64,
+    pub consensus_score: f64,
+    pub dispersion: f64,
+    /// Why it may not be held; empty when it may.
+    pub veto_reasons: Vec<String>,
+}
+
+/// The rebalance draft as written, which orders must match exactly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredDraft {
+    pub draft_id: String,
+    pub task_id: TaskId,
+    pub as_of_date: AsOfDate,
+    pub weights: BTreeMap<String, WeightBps>,
+}
+
+/// One cost entry (Diagram 8 COST_ENTRY).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CostEntry {
+    /// PREPARE, ADMIT, FRAME, ACT or CLOSE.
+    pub stage: String,
+    /// For example `model`, `broker` or `human_review`.
+    pub category: String,
+    /// API and tool spend. It counts against the task's spend limit.
+    pub amount: UsdCents,
+    /// Time people spent. Priced in unit economics, not in the task's spend limit.
+    pub human_minutes: f64,
+    pub note: String,
+}
+
+impl CostEntry {
+    pub fn new(stage: &str, category: &str, amount: UsdCents, note: impl Into<String>) -> Self {
+        Self {
+            stage: stage.into(),
+            category: category.into(),
+            amount,
+            human_minutes: 0.0,
+            note: note.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,13 +590,11 @@ pub struct HandoffPackage {
     pub completed_actions: Vec<String>,
     pub pending_actions: Vec<String>,
     pub partial_weights: BTreeMap<String, WeightBps>,
-    pub open_questions: Vec<String>,
-    pub assigned_human_owner: Option<String>,
-    pub accepted_by_human: bool,
 }
 
-/// Everything public about one security on a given date. Forward returns are deliberately
-/// absent: the backtest gets them through `PitMarketSource::get_forward_returns`.
+/// Everything public about one security on a given date. What happened afterwards is
+/// deliberately absent: returns and delistings reach the backtest alone, through
+/// `PitMarketSource::get_returns`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PitSecuritySnapshot {
     pub ticker: String,
@@ -475,8 +602,6 @@ pub struct PitSecuritySnapshot {
     pub market: String,
     pub industry: String,
     pub list_date: String,
-    pub delist_date: Option<String>,
-    pub delist_return: Option<f64>,
     pub fin_record_id: String,
     pub period_end: PeriodEndDate,
     pub filing_date: FilingDate,

@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
-//! Deterministic 15-factor value/quality/health engine and pitfall-safe PIT backtester.
+//! Deterministic 15-factor value/quality/health engine and point-in-time backtest accounting.
 
 pub mod backtest;
 pub mod factors;
 
 pub use backtest::{
-    BacktestConfig, BacktestResult, PeriodBacktestRecord, SurvivorshipAudit, WindowMetrics,
-    audit_survivorship_bias_exercise, run_pit_backtest,
+    BacktestConfig, BacktestResult, Candidate, Comparison, Period, Pitfall, Rebalance, Summary,
+    autocorrelation, compare, equal_weight_top, mean_and_error, newey_west_std_error, pitfalls,
+    quant_schedule, settle, spearman_ic, t_95,
 };
 pub use factors::{
     BucketWeights, FACTOR_NAMES, FactorParams, PenaltyParams, QuantSecurityResult, VetoParams,

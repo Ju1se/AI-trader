@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use trade_core::{AsOfDate, FilingDate, PeriodEndDate, PitSecuritySnapshot};
+use trade_core::{AsOfDate, FilingDate, PeriodEndDate, PitSecuritySnapshot, round4};
 
 /// Weights and thresholds of the factor model. The defaults reproduce the Python
 /// baseline; `config/strategy.toml` can override any of them without recompiling.
@@ -145,8 +145,6 @@ pub struct QuantSecurityResult {
     pub hard_veto: bool,
     pub veto_reasons: Vec<String>,
     pub adv_usd: f64,
-    pub delist_date: Option<String>,
-    pub delist_return: Option<f64>,
     pub assumptions: Vec<String>,
 }
 
@@ -209,7 +207,10 @@ fn winsorize_and_rank_to_signed(values: &[f64]) -> Vec<f64> {
 
 pub fn compute_raw_factors(row: &PitSecuritySnapshot) -> (BTreeMap<String, f64>, f64) {
     let market_cap = row.market_cap.max(1e-6);
-    let ev = row.enterprise_value.max(1e-6);
+    // Cash above the market value makes enterprise value zero or negative, and a yield on
+    // that has no meaning. It counts as at least a tenth of the market value, which still
+    // ranks such a company as very cheap.
+    let ev = row.enterprise_value.max(0.1 * market_cap);
     let total_assets = row.total_assets.max(1e-6);
     let prev_total_assets = row.prev_total_assets.max(1e-6);
     let avg_ta = 0.5 * (total_assets + prev_total_assets);
@@ -230,8 +231,21 @@ pub fn compute_raw_factors(row: &PitSecuritySnapshot) -> (BTreeMap<String, f64>,
         + 1.0 * (revenue / total_assets);
 
     let raw_accruals = (row.net_income - row.cfo) / avg_ta;
-    let cfo_ni = if row.net_income.abs() > 1e-9 {
-        row.cfo / row.net_income.abs()
+    // Earnings near zero would make cash conversion arbitrarily large, so they count as at
+    // least 1% of revenue.
+    let earnings = row.net_income.abs().max(0.01 * revenue);
+    let cfo_ni = if earnings > 1e-9 {
+        row.cfo / earnings
+    } else {
+        0.0
+    };
+    // Years of operating profit it takes to repay net debt. Without a profit there is
+    // nothing to repay from: net debt is then the worst case, and net cash is no burden
+    // (zero), behind every profitable company that also holds net cash.
+    let years_to_repay = if row.ebit > 0.0 {
+        net_debt / row.ebit.max(0.01 * revenue)
+    } else if net_debt > 0.0 {
+        1e6
     } else {
         0.0
     };
@@ -248,10 +262,7 @@ pub fn compute_raw_factors(row: &PitSecuritySnapshot) -> (BTreeMap<String, f64>,
     f.insert("fcf_ev".into(), fcf / ev);
     f.insert("gp_assets".into(), row.gross_profit / total_assets);
     f.insert("roic".into(), row.roic);
-    f.insert(
-        "net_debt_ebitda_inv".into(),
-        -(net_debt / row.ebit.max(1e-6)),
-    );
+    f.insert("net_debt_ebitda_inv".into(), -years_to_repay);
     f.insert(
         "interest_cov".into(),
         row.ebit / row.interest_expense.max(1e-6),
@@ -270,10 +281,6 @@ pub fn compute_raw_factors(row: &PitSecuritySnapshot) -> (BTreeMap<String, f64>,
         -((shares_out - prev_shares_out) / prev_shares_out),
     );
     (f, raw_accruals)
-}
-
-fn round4(x: f64) -> f64 {
-    (x * 10_000.0).round() / 10_000.0
 }
 
 pub fn score_pit_universe(
@@ -445,8 +452,6 @@ pub fn score_pit_universe(
             hard_veto: !veto_reasons.is_empty(),
             veto_reasons,
             adv_usd: row.adv_usd,
-            delist_date: row.delist_date.clone(),
-            delist_return: row.delist_return,
             assumptions: assumptions[idx].clone(),
         });
     }
@@ -458,4 +463,129 @@ pub fn score_pit_universe(
             .then_with(|| a.ticker.cmp(&b.ticker))
     });
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A profitable company with net cash; each test changes what it is about.
+    fn company(ticker: &str) -> PitSecuritySnapshot {
+        PitSecuritySnapshot {
+            ticker: ticker.into(),
+            name: ticker.into(),
+            market: "US".into(),
+            industry: "Tech".into(),
+            list_date: "2015-01-01".into(),
+            fin_record_id: format!("FIN-{ticker}"),
+            period_end: PeriodEndDate::new("2025-12-31").unwrap(),
+            filing_date: FilingDate::new("2026-02-01").unwrap(),
+            book_value: 900.0,
+            market_cap: 1000.0,
+            enterprise_value: 950.0,
+            revenue: 900.0,
+            revenue_3y_ago: 700.0,
+            gross_profit: 450.0,
+            ebit: 260.0,
+            net_income: 150.0,
+            interest_expense: 10.0,
+            cfo: 220.0,
+            capex: 30.0,
+            total_assets: 1000.0,
+            prev_total_assets: 950.0,
+            current_assets: 400.0,
+            current_liabilities: 180.0,
+            total_debt: 150.0,
+            cash: 200.0,
+            retained_earnings: 500.0,
+            total_liabilities: 350.0,
+            shares_out: 98.0,
+            prev_shares_out: 100.0,
+            goodwill: 40.0,
+            prev_goodwill: 40.0,
+            sbc_expense: 10.0,
+            insider_net_buy_usd: 200_000.0,
+            beneish_m: -2.7,
+            roic: 0.24,
+            wacc: 0.08,
+            trade_date: "2026-02-10".into(),
+            close_price: 100.0,
+            adv_usd: 20_000_000.0,
+            amihud_illiq: 0.01,
+            momentum_12_1: 0.10,
+            is_halted: false,
+            is_st: false,
+        }
+    }
+
+    fn factor(row: &PitSecuritySnapshot, name: &str) -> f64 {
+        compute_raw_factors(row).0[name]
+    }
+
+    #[test]
+    fn profit_reported_without_cash_is_vetoed() {
+        let as_of = AsOfDate::new("2026-02-10").unwrap();
+        let trap = PitSecuritySnapshot {
+            cfo: -50.0,
+            beneish_m: -1.1,
+            ..company("TRAP")
+        };
+        let rows = [company("A"), company("B"), trap];
+        let scored = score_pit_universe(&rows, &as_of, &FactorParams::default());
+        let trap = scored.iter().find(|r| r.ticker == "TRAP").unwrap();
+        assert!(trap.hard_veto);
+        assert!(
+            trap.veto_reasons
+                .contains(&"negative_cfo_positive_ni".to_string())
+        );
+    }
+
+    /// A company losing money is not the healthiest borrower in the market because it
+    /// holds cash: it ranks behind a profitable one with the same cash, and one with debt
+    /// and no profit ranks last.
+    #[test]
+    fn leverage_is_not_flattered_by_a_loss() {
+        let healthy = company("OK");
+        let loss_with_cash = PitSecuritySnapshot {
+            ebit: -40.0,
+            ..company("LOSS")
+        };
+        let loss_with_debt = PitSecuritySnapshot {
+            ebit: -40.0,
+            total_debt: 600.0,
+            ..company("DEBT")
+        };
+        let name = "net_debt_ebitda_inv";
+        assert!(factor(&healthy, name) > factor(&loss_with_cash, name));
+        assert_eq!(factor(&loss_with_cash, name), 0.0);
+        assert!(factor(&loss_with_cash, name) > factor(&loss_with_debt, name));
+        // A profit of next to nothing does not make the ratio explode either.
+        let barely = PitSecuritySnapshot {
+            ebit: 0.001,
+            ..company("THIN")
+        };
+        assert!(factor(&barely, name) < 10.0);
+    }
+
+    #[test]
+    fn yields_and_cash_conversion_stay_finite_at_the_edges() {
+        // More cash than market value: enterprise value is negative.
+        let cash_rich = PitSecuritySnapshot {
+            enterprise_value: -200.0,
+            ..company("CASH")
+        };
+        assert_eq!(factor(&cash_rich, "ebit_ev"), 260.0 / 100.0);
+        // Break-even earnings with solid cash flow: not five thousand times covered.
+        let break_even = PitSecuritySnapshot {
+            net_income: -0.01,
+            cfo: 50.0,
+            ..company("EVEN")
+        };
+        assert_eq!(factor(&break_even, "cfo_ni"), 50.0 / 9.0);
+        // Ordinary companies are untouched by either guard.
+        let ordinary = company("OK");
+        assert_eq!(factor(&ordinary, "ebit_ev"), 260.0 / 950.0);
+        assert_eq!(factor(&ordinary, "cfo_ni"), 220.0 / 150.0);
+        assert_eq!(factor(&ordinary, "net_debt_ebitda_inv"), 50.0 / 260.0);
+    }
 }

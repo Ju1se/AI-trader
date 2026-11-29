@@ -2,7 +2,8 @@
 //!
 //! For each date it shows only what was public then: securities listed and not yet
 //! delisted, each one's latest financials filed by that date, and its latest price on or
-//! before it. Realised forward returns are kept apart and only the backtest asks for them.
+//! before it. What happened afterwards (returns, delistings) is kept apart and only the
+//! backtest asks for it.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -22,6 +23,9 @@ struct Security {
     market: String,
     list_date: String,
     delist_date: Option<String>,
+    /// What a holder got back when the security was delisted. Never part of a snapshot.
+    #[serde(default)]
+    delist_return: Option<f64>,
     #[serde(flatten)]
     rest: Map<String, Value>,
 }
@@ -40,10 +44,22 @@ struct Financial {
 struct Price {
     ticker: String,
     trade_date: String,
-    /// Known only a month later. Never part of a snapshot.
-    forward_1m_return: f64,
+    /// The close adjusted for splits and dividends, for returns only. Without it the
+    /// plain close is used. Never part of a snapshot.
+    #[serde(default)]
+    adj_close: Option<f64>,
     #[serde(flatten)]
     rest: Map<String, Value>,
+}
+
+impl Price {
+    /// The price to measure a holder's return with.
+    fn for_returns(&self) -> Result<f64, String> {
+        self.adj_close
+            .or_else(|| self.rest.get("close_price")?.as_f64())
+            .filter(|p| *p > 0.0)
+            .ok_or_else(|| format!("bad_price:{}:{}", self.ticker, self.trade_date))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,6 +67,8 @@ struct Filing {
     record_id: String,
     ticker: String,
     source: String,
+    #[serde(default)]
+    section: String,
     period_end: String,
     filing_date: String,
     content: String,
@@ -64,6 +82,9 @@ struct Fixture {
     filings: Vec<Filing>,
     #[serde(default)]
     agent_calibration: BTreeMap<String, f64>,
+    /// What whoever built this data says about it, such as how the universe was chosen.
+    #[serde(default)]
+    assumptions: Vec<String>,
 }
 
 /// Market data loaded from a fixture. Cheap to clone.
@@ -90,12 +111,22 @@ impl FixtureMarket {
         &self.0.agent_calibration
     }
 
+    /// The assumptions behind this data, which go into every contract and delivery made
+    /// from it. Data that states none says so, rather than claiming to be unbiased.
+    pub fn assumptions(&self) -> Vec<String> {
+        if self.0.assumptions.is_empty() {
+            return vec!["data_assumptions_not_stated".into()];
+        }
+        self.0.assumptions.clone()
+    }
+
     /// What a worker may read: filings in `markets` only, and the given calibrations.
     pub fn view(&self, markets: Vec<String>, calibrations: BTreeMap<String, f64>) -> ScopedView {
         ScopedView {
             market: self.clone(),
             markets,
             calibrations,
+            sources: Vec::new(),
         }
     }
 
@@ -143,6 +174,19 @@ impl FixtureMarket {
                 .any(|f| f.record_id == record_id && filed(&f.filing_date))
     }
 
+    /// Where a filing came from, such as `SEC_EDGAR_10K`. `None` for a record that is not a
+    /// filing.
+    pub fn filing_source(&self, record_id: &str) -> Option<&str> {
+        let filings = &self.0.filings;
+        let filing = filings.iter().find(|f| f.record_id == record_id)?;
+        Some(filing.source.as_str())
+    }
+
+    /// The last day with a price: the latest date this data can answer for.
+    pub fn last_trade_date(&self) -> Option<&str> {
+        self.0.prices.iter().map(|p| p.trade_date.as_str()).max()
+    }
+
     fn market_of(&self, ticker: &str) -> Option<&str> {
         self.0
             .securities
@@ -163,27 +207,46 @@ impl FixtureMarket {
                 .cmp(&a.filing_date)
                 .then_with(|| a.record_id.cmp(&b.record_id))
         });
-        visible
-            .into_iter()
-            .map(|f| {
-                let period_end = PeriodEndDate::new(&f.period_end).map_err(|e| e.0)?;
-                let filing_date = FilingDate::new(&f.filing_date).map_err(|e| e.0)?;
-                UntrustedFiling::new(
-                    &f.record_id,
-                    &f.ticker,
-                    &f.source,
-                    period_end,
-                    filing_date,
-                    &f.content,
-                )
-                .map_err(|e| e.0)
-            })
+        visible.into_iter().map(untrusted).collect()
+    }
+
+    /// Every report from one of `sources`, as its sections, oldest first: what was filed
+    /// together by one company on one day. For measuring how well a reader reads.
+    pub fn reports(&self, sources: &[String]) -> Result<Vec<Vec<UntrustedFiling>>, String> {
+        let mut by: BTreeMap<(&str, &str), Vec<&Filing>> = BTreeMap::new();
+        for f in self
+            .0
+            .filings
+            .iter()
+            .filter(|f| sources.contains(&f.source))
+        {
+            by.entry((f.filing_date.as_str(), f.ticker.as_str()))
+                .or_default()
+                .push(f);
+        }
+        by.into_values()
+            .map(|report| report.into_iter().map(untrusted).collect())
             .collect()
     }
 }
 
+fn untrusted(f: &Filing) -> Result<UntrustedFiling, String> {
+    let period_end = PeriodEndDate::new(&f.period_end).map_err(|e| e.0)?;
+    let filing_date = FilingDate::new(&f.filing_date).map_err(|e| e.0)?;
+    UntrustedFiling::new(
+        &f.record_id,
+        &f.ticker,
+        &f.source,
+        period_end,
+        filing_date,
+        &f.content,
+    )
+    .map(|filing| filing.in_section(&f.section))
+    .map_err(|e| e.0)
+}
+
 /// One snapshot row: the security's name and delisting, the financials' market, industry
-/// and figures, and the price, as in the store's old point-in-time query.
+/// and figures, and the price as of that date.
 fn snapshot_of(s: &Security, f: &Financial, p: &Price) -> Result<PitSecuritySnapshot, String> {
     let mut row = s.rest.clone();
     row.extend(f.rest.clone());
@@ -191,7 +254,6 @@ fn snapshot_of(s: &Security, f: &Financial, p: &Price) -> Result<PitSecuritySnap
     for (key, value) in [
         ("ticker", Value::from(s.ticker.as_str())),
         ("list_date", Value::from(s.list_date.as_str())),
-        ("delist_date", Value::from(s.delist_date.clone())),
         ("fin_record_id", Value::from(f.record_id.as_str())),
         ("period_end", Value::from(f.period_end.as_str())),
         ("filing_date", Value::from(f.filing_date.as_str())),
@@ -214,16 +276,37 @@ impl PitMarketSource for FixtureMarket {
             .collect()
     }
 
-    fn get_forward_returns(
+    fn get_returns(
         &self,
-        as_of: &AsOfDate,
+        from: &AsOfDate,
+        to: &AsOfDate,
         markets: &[String],
     ) -> Result<BTreeMap<String, f64>, String> {
-        Ok(self
-            .active(as_of, markets)
+        let end = to.as_str();
+        self.active(from, markets)
             .into_iter()
-            .map(|(s, _, p)| (s.ticker.clone(), p.forward_1m_return))
-            .collect())
+            .map(|(s, _, bought)| {
+                let ticker = &s.ticker;
+                if s.delist_date.as_deref().is_some_and(|day| day <= end) {
+                    let lost = s
+                        .delist_return
+                        .ok_or_else(|| format!("missing_delist_return:{ticker}"))?;
+                    return Ok((ticker.clone(), lost));
+                }
+                let sold = self
+                    .0
+                    .prices
+                    .iter()
+                    .filter(|p| &p.ticker == ticker && p.trade_date.as_str() <= end)
+                    .max_by(|a, b| a.trade_date.cmp(&b.trade_date))
+                    .filter(|p| p.trade_date > bought.trade_date)
+                    .ok_or_else(|| format!("missing_price:{ticker}:{end}"))?;
+                Ok((
+                    ticker.clone(),
+                    sold.for_returns()? / bought.for_returns()? - 1.0,
+                ))
+            })
+            .collect()
     }
 }
 
@@ -233,25 +316,44 @@ pub struct ScopedView {
     market: FixtureMarket,
     markets: Vec<String>,
     calibrations: BTreeMap<String, f64>,
+    /// When not empty, only the latest report from these sources is shown.
+    sources: Vec<String>,
+}
+
+impl ScopedView {
+    /// The same view, showing only the latest report from the official `sources`: what a
+    /// specialist may rest a claim on. Older reports are left out, so a red flag in a report
+    /// filed years ago does not veto a company for good. An empty list shows everything.
+    pub fn official(mut self, sources: &[String]) -> Self {
+        self.sources = sources.to_vec();
+        self
+    }
 }
 
 impl ReadOnlyPitView for ScopedView {
-    fn authorized_markets(&self) -> &[String] {
-        &self.markets
-    }
-
     fn get_pit_filings(
         &self,
         ticker: &str,
         as_of: &AsOfDate,
     ) -> Result<Vec<UntrustedFiling>, String> {
+        // One answer whether the ticker is unknown or in another market, naming neither: a
+        // worker must not learn what lies outside its markets from being refused.
+        let authorised = |m: &str| self.markets.iter().any(|a| a == m);
         match self.market.market_of(ticker) {
-            None => Err(format!("unknown_ticker:{ticker}")),
-            Some(m) if !self.markets.iter().any(|a| a == m) => Err(format!(
-                "permission_denied:{ticker} is in {m}, outside {:?}",
+            Some(m) if authorised(m) => {
+                let mut filings = self.market.filings(ticker, as_of)?;
+                if !self.sources.is_empty() {
+                    // Newest first: keep the texts of the latest official report.
+                    filings.retain(|f| self.sources.contains(&f.source));
+                    let latest = filings.first().map(|f| f.filing_date.clone());
+                    filings.retain(|f| Some(&f.filing_date) == latest.as_ref());
+                }
+                Ok(filings)
+            }
+            _ => Err(format!(
+                "permission_denied:{ticker} is not in the authorised markets {:?}",
                 self.markets
             )),
-            Some(_) => self.market.filings(ticker, as_of),
         }
     }
 
@@ -270,6 +372,18 @@ mod tests {
             "/../../fixtures/market.json"
         ))
         .unwrap()
+    }
+
+    /// Data says what it assumes; data that says nothing is not taken to be unbiased.
+    #[test]
+    fn assumptions_come_from_the_data() {
+        let stated = market().assumptions();
+        assert!(
+            stated.contains(&"survivorship:universe_is_point_in_time_with_delisted".to_string())
+        );
+        let silent = r#"{"securities": [], "financials": [], "prices": [], "filings": []}"#;
+        let silent = FixtureMarket::parse(silent).unwrap();
+        assert_eq!(silent.assumptions(), ["data_assumptions_not_stated"]);
     }
 
     fn tickers(market: &FixtureMarket, day: &str) -> Vec<String> {
@@ -298,10 +412,6 @@ mod tests {
                 );
                 assert!(row.trade_date.as_str() <= day);
             }
-            // Forward returns exist for exactly the securities in the snapshot.
-            let forward = market.get_forward_returns(&as_of, &us).unwrap();
-            let names: Vec<&String> = snapshot.iter().map(|s| &s.ticker).collect();
-            assert_eq!(forward.keys().collect::<Vec<_>>(), names);
         }
         // Delisted on 2026-03-15: present before, gone after.
         assert!(tickers(&market, "2026-02-10").contains(&"DEBT_FAIL".to_string()));
@@ -314,20 +424,109 @@ mod tests {
         );
     }
 
+    /// Returns run from one date to the next, for exactly the securities in the first
+    /// date's snapshot; a delisting in between pays the delisting return.
+    #[test]
+    fn returns_are_what_a_holder_earned_between_two_dates() {
+        let market = market();
+        let us = ["US".to_string()];
+        let day = |d: &str| AsOfDate::new(d).unwrap();
+        let earned = market
+            .get_returns(&day("2026-02-10"), &day("2026-05-01"), &us)
+            .unwrap();
+        assert_eq!(
+            earned.keys().cloned().collect::<Vec<_>>(),
+            tickers(&market, "2026-02-10")
+        );
+        assert!((earned["AAPL_MOAT"] - (242.0 / 225.0 - 1.0)).abs() < 1e-12);
+        assert_eq!(earned["DEBT_FAIL"], -0.9); // delisted on 2026-03-15
+
+        // No price after the first date: an error, not a zero return.
+        let err = market
+            .get_returns(&day("2026-05-01"), &day("2026-08-01"), &us)
+            .unwrap_err();
+        assert!(err.starts_with("missing_price:"), "{err}");
+
+        // The adjusted close, when given, is what returns are measured with.
+        let split = r#"{"securities": [{"ticker": "S", "market": "US", "list_date": "2020-01-01"}],
+            "financials": [{"record_id": "F", "ticker": "S", "filing_date": "2020-02-01",
+                            "period_end": "2019-12-31"}],
+            "prices": [{"ticker": "S", "trade_date": "2024-01-31", "close_price": 300.0, "adj_close": 100.0},
+                       {"ticker": "S", "trade_date": "2024-04-30", "close_price": 110.0, "adj_close": 110.0}],
+            "filings": []}"#;
+        let split = FixtureMarket::parse(split).unwrap();
+        let earned = split
+            .get_returns(&day("2024-01-31"), &day("2024-04-30"), &us)
+            .unwrap();
+        assert!((earned["S"] - 0.10).abs() < 1e-12);
+    }
+
     #[test]
     fn workers_read_filings_only_in_their_markets() {
         let market = market();
         let as_of = AsOfDate::new("2026-02-10").unwrap();
         let us = market.view(vec!["US".into()], BTreeMap::new());
         assert!(!us.get_pit_filings("TRAP_CO", &as_of).unwrap().is_empty());
+        // Refused the same way whether the ticker is in another market or nowhere, and the
+        // refusal never says where a ticker is.
         let other = market.view(vec!["HK".into()], BTreeMap::new());
-        assert!(
-            other
-                .get_pit_filings("TRAP_CO", &as_of)
-                .unwrap_err()
-                .starts_with("permission_denied")
+        let elsewhere = other.get_pit_filings("TRAP_CO", &as_of).unwrap_err();
+        let nowhere = other.get_pit_filings("NOPE", &as_of).unwrap_err();
+        assert!(elsewhere.starts_with("permission_denied") && !elsewhere.contains("US"));
+        assert_eq!(
+            elsewhere.replace("TRAP_CO", "?"),
+            nowhere.replace("NOPE", "?")
         );
-        assert!(us.get_pit_filings("NOPE", &as_of).is_err());
         assert_eq!(us.get_agent_calibration("moat"), 0.75);
+    }
+
+    /// A specialist's view shows official texts only; news is for whoever reads everything.
+    #[test]
+    fn a_view_can_be_limited_to_official_sources() {
+        let data = r#"{"securities": [{"ticker": "S", "market": "US", "list_date": "2020-01-01"}],
+            "financials": [], "prices": [], "filings": [
+              {"record_id": "K", "ticker": "S", "source": "SEC_EDGAR_10K", "section": "mdna",
+               "period_end": "2023-12-31", "filing_date": "2024-02-20", "content": "Sales rose."},
+              {"record_id": "N", "ticker": "S", "source": "Wire", "period_end": "2024-03-01",
+               "filing_date": "2024-03-01", "content": "Rumours."}]}"#;
+        let market = FixtureMarket::parse(data).unwrap();
+        let as_of = AsOfDate::new("2024-06-30").unwrap();
+        let all = market.view(vec!["US".into()], BTreeMap::new());
+        assert_eq!(all.get_pit_filings("S", &as_of).unwrap().len(), 2);
+        let official = all.official(&["SEC_EDGAR_10K".to_string()]);
+        let shown = official.get_pit_filings("S", &as_of).unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(
+            (shown[0].record_id.as_str(), shown[0].section.as_str()),
+            ("K", "mdna")
+        );
+    }
+
+    /// Of the official reports, only the latest one filed by the date is shown, with all
+    /// its sections: an old red flag does not follow a company forever.
+    #[test]
+    fn a_specialist_reads_only_the_latest_official_report() {
+        let data = r#"{"securities": [{"ticker": "S", "market": "US", "list_date": "2010-01-01"}],
+            "financials": [], "prices": [], "filings": [
+              {"record_id": "A12:mdna", "ticker": "S", "source": "SEC_EDGAR_10K", "section": "mdna",
+               "period_end": "2011-12-31", "filing_date": "2012-02-20", "content": "A restatement."},
+              {"record_id": "A24:mdna", "ticker": "S", "source": "SEC_EDGAR_10K", "section": "mdna",
+               "period_end": "2023-12-31", "filing_date": "2024-02-20", "content": "Sales rose."},
+              {"record_id": "A24:controls", "ticker": "S", "source": "SEC_EDGAR_10K",
+               "section": "controls", "period_end": "2023-12-31", "filing_date": "2024-02-20",
+               "content": "Effective."},
+              {"record_id": "N", "ticker": "S", "source": "Wire", "period_end": "2024-03-01",
+               "filing_date": "2024-03-01", "content": "Rumours."}]}"#;
+        let market = FixtureMarket::parse(data).unwrap();
+        let official = market
+            .view(vec!["US".into()], BTreeMap::new())
+            .official(&["SEC_EDGAR_10K".to_string()]);
+        let ids = |date: &str| -> Vec<String> {
+            let as_of = AsOfDate::new(date).unwrap();
+            let shown = official.get_pit_filings("S", &as_of).unwrap();
+            shown.into_iter().map(|f| f.record_id).collect()
+        };
+        assert_eq!(ids("2013-06-30"), ["A12:mdna"]);
+        assert_eq!(ids("2024-06-30"), ["A24:controls", "A24:mdna"]);
     }
 }

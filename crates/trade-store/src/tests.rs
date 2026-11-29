@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 
 use sqlx::Connection;
 use trade_core::{
-    ActionIntentStatus, ApprovalStatus, AsOfDate, AutonomyLevel, BudgetLimits, Completeness,
-    DeliveryManifest, ExecError, GateError, HandoffPackage, IdempotencyKey, PreDispatchError,
-    RiskTier, ShapeLevel, TaskId, TaskRecord, TaskState, TaskTypeConfig, TimeoutAction, UsdCents,
-    WaitMetadata,
+    ActionIntentStatus, ApprovalId, ApprovalRecord, ApprovalStatus, AsOfDate, AutonomyLevel,
+    BudgetLimits, Completeness, CostEntry, DeliveryManifest, ExecError, GateError, HandoffPackage,
+    IdempotencyKey, PreDispatchError, RiskTier, ShapeLevel, TaskId, TaskRecord, TaskState,
+    TaskTypeConfig, TimeoutAction, UsdCents, WaitMetadata,
 };
 use trade_gate::{
     DispatchResult, GateLedger, GateOutcome, GateRequest, Tool, VerifiedGateTicket, run,
@@ -44,6 +44,8 @@ fn config() -> TaskTypeConfig {
         budget_limits: BudgetLimits::default(),
         done_criteria: vec!["weights_delivered".into()],
         waits: Default::default(),
+        plan: Vec::new(),
+        reader: Default::default(),
     }
 }
 
@@ -69,6 +71,21 @@ async fn running(store: &Store, id: &str) -> TaskRecord {
     task.transition(TaskState::Running, store.now()).unwrap();
     store.save(&mut task, "start", "test").await.unwrap();
     task
+}
+
+/// The stored approval with bob's decision on it.
+async fn decided(
+    store: &Store,
+    id: &ApprovalId,
+    status: ApprovalStatus,
+    note: Option<&str>,
+) -> ApprovalRecord {
+    ApprovalRecord {
+        status,
+        approver_id: Some("bob".into()),
+        decision_note: note.map(str::to_string),
+        ..store.approval(id).await.unwrap().unwrap()
+    }
 }
 
 async fn reload(store: &Store, task: &TaskRecord) -> TaskRecord {
@@ -141,14 +158,9 @@ async fn approved_order(store: &Store, task: &TaskRecord, tool: &Order) -> GateR
     };
     let mut task = reload(store, task).await;
     task.transition(TaskState::Running, store.now()).unwrap();
+    let decision = decided(store, &approval_id, ApprovalStatus::Approved, None).await;
     store
-        .decide_approval(
-            &approval_id,
-            ApprovalStatus::Approved,
-            Some("bob"),
-            None,
-            &mut task,
-        )
+        .decide_approval(&decision, &mut task, "bob", None)
         .await
         .unwrap();
     req.approval_id = Some(approval_id);
@@ -281,14 +293,15 @@ async fn a_rejection_after_the_gate_read_wins() {
     // ...then the approver changes their mind. Here the step could be bypassed, so the
     // task keeps running.
     let mut fresh = reload(&store, &task).await;
+    let decision = decided(
+        &store,
+        &approval_id,
+        ApprovalStatus::Rejected,
+        Some("changed my mind"),
+    )
+    .await;
     store
-        .decide_approval(
-            &approval_id,
-            ApprovalStatus::Rejected,
-            Some("bob"),
-            Some("changed my mind"),
-            &mut fresh,
-        )
+        .decide_approval(&decision, &mut fresh, "bob", None)
         .await
         .unwrap();
     let intent = trade_core::ActionIntentRecord {
@@ -360,6 +373,49 @@ async fn unsent_action_returns_its_approval_and_unknown_one_freezes_the_task() {
         .unwrap();
     assert!(store.unsettled_actions().await.unwrap().is_empty());
     assert_eq!(reload(&store, &task).await.state(), &TaskState::Running);
+}
+
+/// An action belongs to the task that registered it. Another task can neither get it
+/// replayed as its own result nor settle it, so it cannot hand back the first task's
+/// approval either.
+#[tokio::test]
+async fn an_action_belongs_to_the_task_that_registered_it() {
+    let store = store().await;
+    let (mine, theirs) = (running(&store, "T1").await, running(&store, "T2").await);
+    let tool = Order::new(vec![Err(ExecError::Unknown("timeout after send".into()))]);
+    let req = approved_order(&store, &mine, &tool).await;
+    let approval_id = req.approval_id.clone().unwrap();
+    assert!(matches!(
+        run(&store, &tool, &req).await,
+        Err(GateError::PostDispatchUnknown { .. })
+    ));
+
+    // The same key from the other task is refused before anything else happens.
+    let reused = run(&store, &tool, &order_request(&theirs, "K1")).await;
+    assert!(
+        matches!(
+            reused,
+            Err(GateError::PreDispatch(
+                PreDispatchError::IdempotencyKeyReused(_)
+            ))
+        ),
+        "{reused:?}"
+    );
+    // Nor can the other task settle it as never sent.
+    let mut other = reload(&store, &theirs).await;
+    let not_sent = DispatchResult::NotSent {
+        detail: "claimed by another task".into(),
+    };
+    let err = store
+        .reconcile(&req.idempotency_key, &not_sent, &mut other, "recovery")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not awaiting a result"), "{err}");
+    assert_eq!(
+        store.approval(&approval_id).await.unwrap().unwrap().status,
+        ApprovalStatus::Consumed
+    );
+    assert_eq!(store.unsettled_actions().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -496,7 +552,6 @@ async fn results_deliveries_and_handoffs_round_trip() {
 
     let manifest = DeliveryManifest {
         task_id: task.task_id.clone(),
-        final_state: TaskState::Verifying,
         completeness: Completeness::Partial,
         criteria_results: BTreeMap::from([("weights_delivered".to_string(), true)]),
         assumptions: vec![],
@@ -505,6 +560,7 @@ async fn results_deliveries_and_handoffs_round_trip() {
         next_owner: "alice".into(),
         draft_id: None,
         weights: BTreeMap::new(),
+        report: None,
     };
     let now = store.now();
     task.transition(TaskState::Verifying, now).unwrap();
@@ -513,7 +569,7 @@ async fn results_deliveries_and_handoffs_round_trip() {
         now,
     )
     .unwrap();
-    store.deliver(&manifest, &mut task).await.unwrap();
+    store.deliver(&manifest, &mut task, "test").await.unwrap();
     let stored = store.delivery(&task.task_id).await.unwrap().unwrap();
     assert_eq!(stored.gaps, manifest.gaps);
 
@@ -525,9 +581,6 @@ async fn results_deliveries_and_handoffs_round_trip() {
         completed_actions: vec![],
         pending_actions: vec![],
         partial_weights: BTreeMap::new(),
-        open_questions: vec!["why".into()],
-        assigned_human_owner: Some("carol".into()),
-        accepted_by_human: false,
     };
     task.transition(
         TaskState::HandedOff(
@@ -536,15 +589,77 @@ async fn results_deliveries_and_handoffs_round_trip() {
         now,
     )
     .unwrap();
-    store.hand_off(&package, &mut task).await.unwrap();
+    store.hand_off(&package, &mut task, "test").await.unwrap();
     assert_eq!(
         store
             .handoff(&task.task_id)
             .await
             .unwrap()
             .unwrap()
-            .open_questions,
-        ["why"]
+            .trigger_reason,
+        "settlement_disputed"
     );
     assert_eq!(reload(&store, &task).await.state().code(), "HANDED_OFF");
+}
+
+/// FRAME writes the task, its contract and its plan together or not at all: a copy of the
+/// task that went stale writes nothing, and a task's contract is pinned once.
+#[tokio::test]
+async fn a_contract_is_pinned_with_its_plan_in_one_step() {
+    let store = store().await;
+    store.put_task_type(&config()).await.unwrap();
+    let (task, _) = store.create_task(&queued("T1"), "test").await.unwrap();
+    let contract = trade_core::TaskContract {
+        task_id: task.task_id.clone(),
+        goal: "rebalance".into(),
+        as_of_date: AsOfDate::new("2026-02-10").unwrap(),
+        universe_markets: vec!["US".into()],
+        portfolio_capital: UsdCents::from_cents(100_000_000),
+        max_positions: 3,
+        expected_outputs: vec!["rebalance_draft".into()],
+        done_checks: vec!["citations_pit_valid".into()],
+        assumptions: vec![],
+        irreversible_steps_deferred: true,
+    };
+    let step = trade_core::PlanStep {
+        id: "draft".into(),
+        tool: "create_rebalance_draft".into(),
+        depends_on: vec![],
+        skippable: false,
+        skipped: false,
+    };
+    let plan = trade_core::Plan::new(vec![step]).unwrap();
+
+    // Someone else moved the task on after this copy was read.
+    let mut stale = task.clone();
+    let mut newer = task.clone();
+    newer.turns_used = 1;
+    store.save(&mut newer, "moved on", "other").await.unwrap();
+    stale.transition(TaskState::Running, store.now()).unwrap();
+    let err = store
+        .pin_contract(&contract, &plan, &mut stale, "frame")
+        .await;
+    assert!(matches!(err, Err(GateError::Conflict(_))), "{err:?}");
+    assert!(store.contract(&task.task_id).await.unwrap().is_none());
+    assert!(store.plan(&task.task_id).await.unwrap().is_none());
+
+    newer.transition(TaskState::Running, store.now()).unwrap();
+    store
+        .pin_contract(&contract, &plan, &mut newer, "frame")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.contract(&task.task_id).await.unwrap(),
+        Some(contract.clone())
+    );
+    assert_eq!(store.plan(&task.task_id).await.unwrap(), Some(plan.clone()));
+    let stored = reload(&store, &newer).await;
+    assert_eq!(stored.state().code(), "RUNNING");
+
+    // A second contract for the same task is refused whole: the version does not move.
+    let again = store
+        .pin_contract(&contract, &plan, &mut newer, "frame")
+        .await;
+    assert!(again.is_err());
+    assert_eq!(reload(&store, &newer).await.version(), stored.version());
 }

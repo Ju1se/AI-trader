@@ -212,8 +212,12 @@ pub trait Tool {
     ) -> impl Future<Output = Result<(), String>>;
 }
 
+/// The identity of an action: what an approval is bound to, and what a replay must match.
+/// The tool and the target are written with their lengths, so no choice of names makes two
+/// different actions read the same.
 pub fn payload_hash(tool: &str, target: &str, canonical_args: &str) -> String {
-    sha256_hex(format!("{tool}|{target}|{canonical_args}").as_bytes())
+    let (tool_len, target_len) = (tool.len(), target.len());
+    sha256_hex(format!("{tool_len}:{tool}|{target_len}:{target}|{canonical_args}").as_bytes())
 }
 
 /// Diagram 3a in its fixed order. Every refusal comes before any request for approval.
@@ -294,11 +298,13 @@ fn evaluate<T: Tool>(
 
     // 7a. An action already registered under this key is replayed or refused, never sent
     // again. Checked before approval so that a replay does not ask for a second approval.
+    // A key belongs to the task that first used it: another task's action is never replayed
+    // to this one, whatever it carries.
     let payload_hash = payload_hash(name, &req.target, &canonical_args);
     if let Some(intent) = &ctx.existing_intent {
         let key = || req.idempotency_key.to_string();
         match (&intent.status, &intent.backend_receipt_id) {
-            _ if intent.payload_hash != payload_hash => {
+            _ if intent.task_id != task.task_id || intent.payload_hash != payload_hash => {
                 return Err(Deny(E::IdempotencyKeyReused(key())));
             }
             (ActionIntentStatus::Verified, Some(receipt_id)) => {
@@ -307,7 +313,7 @@ fn evaluate<T: Tool>(
                     payload_hash,
                 });
             }
-            (ActionIntentStatus::Failed | ActionIntentStatus::Planned, _) => {}
+            (ActionIntentStatus::Failed, _) => {}
             _ => return Err(Stop(E::UnreconciledIntentExists(key()))),
         }
     }
@@ -373,6 +379,15 @@ fn check_approval(
     Ok(())
 }
 
+/// The limits an owner can lift for one task (Diagram 4a): more turns or spend, and the
+/// working time and the run of refusals start again. Reworks and retries cannot be bought.
+pub const GRANTABLE_LIMITS: [&str; 4] = [
+    "max_turns",
+    "max_spend",
+    "max_wall_clock",
+    "max_consecutive_denials",
+];
+
 /// The first limit this task has used up, if any. Execution may not touch the spend
 /// reserved for closing.
 pub fn used_up_limit(
@@ -387,8 +402,15 @@ pub fn used_up_limit(
     });
     let max_wall_ms = i64::try_from(limits.max_wall_ms).unwrap_or(i64::MAX);
     [
-        (task.turns_used >= limits.max_turns, "max_turns"),
-        (task.spend >= limits.usable_execution_spend(), "max_spend"),
+        (
+            task.turns_used >= limits.max_turns + task.granted_turns,
+            "max_turns",
+        ),
+        (
+            task.spend.cents()
+                >= limits.usable_execution_spend().cents() + task.granted_spend.cents(),
+            "max_spend",
+        ),
         (running_ms > max_wall_ms, "max_wall_clock"),
         (
             is_retry && task.retries_used >= limits.max_retries,
@@ -501,12 +523,7 @@ async fn prepare_once<L: GateLedger, T: Tool>(
             Err(reason.into())
         }
         Verdict::Limit(limit) => {
-            task.transition(
-                TaskState::LimitReached {
-                    reason: limit.clone(),
-                },
-                now,
-            )?;
+            task.transition(ctx.config.limit_reached(&limit, now)?, now)?;
             ledger
                 .save_task(&task, &format!("limit_reached:{limit}"))
                 .await?;

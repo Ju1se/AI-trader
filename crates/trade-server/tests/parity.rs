@@ -1,13 +1,17 @@
 //! The Rust port reproduces the Python MVP (`trade_ai@f47db05`) item by item: on every
 //! rebalance date the universe, factor scores and vetoes, committee results and weights,
-//! and the backtest metrics. The golden file was produced by the Python code.
+//! and what the backtest selects. The golden file was produced by the Python code. The
+//! backtest's returns are this code's own (see `golden/backtest.json`).
 
 mod common;
 
 use serde_json::Value;
 use trade_adapters::FixtureMarket;
-use trade_core::{AsOfDate, PitMarketSource};
-use trade_quant::{audit_survivorship_bias_exercise, run_pit_backtest, score_pit_universe};
+use trade_core::{AsOfDate, Bps, PitMarketSource};
+use trade_quant::{
+    BacktestConfig, Rebalance, pitfalls, quant_schedule, score_pit_universe, settle,
+};
+use trade_research::Specialists;
 use trade_server::{ORDER_TOOL, Step, Strategy};
 
 fn golden() -> Value {
@@ -123,13 +127,16 @@ async fn research_matches_the_python_mvp_on_every_rebalance_date() {
     }
 }
 
+/// The quant screen picks and vetoes the same securities as the Python MVP on every date.
+/// The returns are not compared with it: Python credited one month after each rebalance,
+/// and this backtest holds until the next one. They are pinned in `golden/backtest.json`,
+/// which this code produced.
 #[test]
-fn backtest_matches_the_python_mvp() {
-    let golden = golden();
+fn the_backtest_selects_like_the_python_mvp_and_matches_its_own_baseline() {
     let root = common::root();
     let strategy = Strategy::load(root.join("config/strategy.toml")).unwrap();
     let market = FixtureMarket::load(root.join("fixtures/market.json")).unwrap();
-    let bt = run_pit_backtest(
+    let schedule = quant_schedule(
         &market,
         &strategy.rebalance_dates,
         &strategy.backtest,
@@ -137,60 +144,133 @@ fn backtest_matches_the_python_mvp() {
     )
     .unwrap();
 
-    let want = &golden["backtest"]["overall"];
-    let o = &bt.overall;
-    assert_eq!(Value::from(o.periods), want["periods"]);
-    for (rust, key) in [
-        (o.cumulative_return, "cumulative_return"),
-        (o.annualized_return, "annualized_return"),
-        (o.annualized_volatility, "annualized_volatility"),
-        (o.sharpe_ratio, "sharpe_ratio"),
-        (o.max_drawdown, "max_drawdown"),
-        (o.avg_turnover, "avg_turnover"),
-        (o.avg_rank_ic.unwrap(), "avg_rank_ic"),
-    ] {
-        // The Python baseline is rounded to four decimals.
-        let python = want[key].as_f64().unwrap();
-        assert!(
-            (rust - python).abs() <= 5e-5,
-            "{key}: rust {rust} vs python {python}"
-        );
-    }
-    let want_periods = golden["backtest"]["periods"].as_array().unwrap();
-    assert_eq!(bt.periods.len(), want_periods.len());
-    for (p, w) in bt.periods.iter().zip(want_periods) {
-        let date = p.rebalance_date.as_str();
-        assert_eq!(Value::from(date), w["date"]);
-        let mut selected = p.selected_tickers.clone();
-        selected.sort();
-        assert_eq!(selected, sorted(&w["selected"]), "{date} selected");
-        let mut vetoed = p.vetoed_tickers.clone();
+    let python = golden();
+    let python = python["backtest"]["periods"].as_array().unwrap();
+    assert_eq!(schedule.len(), python.len());
+    for (rebalance, want) in schedule.iter().zip(python) {
+        let date = rebalance.date.as_str();
+        assert_eq!(Value::from(date), want["date"]);
+        let selected: Vec<String> = rebalance.weights.keys().cloned().collect();
+        assert_eq!(selected, sorted(&want["selected"]), "{date} selected");
+        let mut vetoed = rebalance.vetoed.clone();
         vetoed.sort();
-        assert_eq!(vetoed, sorted(&w["vetoed"]), "{date} vetoed");
-        for (rust, key) in [(p.net_return, "net_return"), (p.cost_drag, "cost_drag")] {
-            let python = w[key].as_f64().unwrap();
-            assert!(
-                (rust - python).abs() <= 5e-5,
-                "{date} {key}: {rust} vs {python}"
-            );
-        }
+        assert_eq!(vetoed, sorted(&want["vetoed"]), "{date} vetoed");
     }
 
-    let exercise = audit_survivorship_bias_exercise();
-    let want = &golden["survivorship_exercise"];
-    near(
-        exercise.survivors_only_return,
-        &want["survivors_only_return"],
-        "survivors only",
+    let bt = settle(&market, &schedule, &strategy.backtest).unwrap();
+    let pinned: Value = serde_json::from_str(include_str!("golden/backtest.json")).unwrap();
+    let ours = serde_json::json!({
+        "summary": bt.summary,
+        "periods": bt.periods,
+        "pitfalls": pitfalls(&bt, &strategy.backtest, &market.assumptions()),
+    });
+    assert_eq!(
+        ours, pinned,
+        "the backtest moved; if intended, pin it again"
     );
+    // Four dates are three holding periods: too few for a Sharpe ratio, and it says so.
+    assert_eq!(bt.periods.len(), 3);
+    assert!(bt.summary.insufficient_sample && bt.summary.sharpe_ratio.is_none());
+}
+
+/// The survivorship exercise of `docs/资料/8 Common Backtesting Pitfalls Exercise.pdf`, run
+/// on the engine: A gains 30%, B loses 20%, and C is delisted with a 90% loss. A market
+/// that lists only today's survivors reports +5%; the full one reports -26.7%.
+#[test]
+fn the_survivorship_exercise_runs_on_the_engine() {
+    fn market(with_delisted: bool) -> FixtureMarket {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../fixtures/market.json")).unwrap();
+        let like = |table: &str| fixture[table][0].clone();
+        let mut data = serde_json::json!({
+            "securities": [], "financials": [], "prices": [], "filings": [],
+        });
+        let mut add = |table: &str, mut row: Value, fields: Value| {
+            for (key, value) in fields.as_object().unwrap() {
+                row[key] = value.clone();
+            }
+            data[table].as_array_mut().unwrap().push(row);
+        };
+        for (ticker, sold_at) in [("A", Some(130.0)), ("B", Some(80.0)), ("C", None)] {
+            if sold_at.is_none() && !with_delisted {
+                continue;
+            }
+            let delisting = match sold_at {
+                Some(_) => serde_json::json!({"ticker": ticker}),
+                None => serde_json::json!({
+                    "ticker": ticker, "delist_date": "2023-06-30", "delist_return": -0.9,
+                }),
+            };
+            add("securities", like("securities"), delisting);
+            add(
+                "financials",
+                like("financials"),
+                serde_json::json!({
+                    "ticker": ticker, "record_id": format!("FIN-{ticker}"),
+                    "period_end": "2017-12-31", "filing_date": "2018-03-01",
+                }),
+            );
+            let bought = serde_json::json!({
+                "ticker": ticker, "trade_date": "2019-01-02", "close_price": 100.0,
+            });
+            add("prices", like("prices"), bought);
+            if let Some(price) = sold_at {
+                let sold = serde_json::json!({
+                    "ticker": ticker, "trade_date": "2023-12-29", "close_price": price,
+                });
+                add("prices", like("prices"), sold);
+            }
+        }
+        FixtureMarket::parse(&data.to_string()).unwrap()
+    }
+
+    let config = BacktestConfig {
+        one_way_cost: Bps(0),
+        ..Default::default()
+    };
+    let (bought, sold) = (
+        AsOfDate::new("2019-01-02").unwrap(),
+        AsOfDate::new("2023-12-29").unwrap(),
+    );
+    let run = |with_delisted: bool| {
+        let market = market(with_delisted);
+        let universe = market.get_pit_snapshot(&bought, &config.markets).unwrap();
+        let equal = 1.0 / (universe.len() as f64);
+        let hold = |date: &AsOfDate, weights| Rebalance {
+            date: date.clone(),
+            weights,
+            scores: Default::default(),
+            vetoed: Vec::new(),
+        };
+        let all = universe.into_iter().map(|s| (s.ticker, equal)).collect();
+        let schedule = [hold(&bought, all), hold(&sold, Default::default())];
+        settle(&market, &schedule, &config).unwrap()
+    };
+    let (survivors, everyone) = (run(false), run(true));
+    let (kept, real) = (
+        survivors.periods[0].gross_return,
+        everyone.periods[0].gross_return,
+    );
+    let gain_points = ((kept - real) * 1000.0).round() / 10.0;
+
+    // The same three numbers the Python MVP printed for the exercise.
+    let want = &golden()["survivorship_exercise"];
+    near(kept, &want["survivors_only_return"], "survivors only");
     near(
-        exercise.survivor_bias_free_return,
+        (real * 1e4).round() / 1e4,
         &want["survivor_bias_free_return"],
         "bias free",
     );
-    near(
-        exercise.artificial_gain_pct_points,
-        &want["artificial_gain_pct_points"],
-        "gain",
-    );
+    near(gain_points, &want["artificial_gain_pct_points"], "gain");
+    // Only the full market can show that a security left; the survivors' data cannot.
+    assert_eq!(everyone.summary.left_universe, 1);
+    assert_eq!(survivors.summary.left_universe, 0);
+}
+
+/// The specialists' values in `config/strategy.toml` are the Python MVP's, which are also
+/// the defaults, so the comparisons above cover the file and the defaults alike.
+#[test]
+fn the_strategy_file_holds_the_specialists_defaults() {
+    let strategy = Strategy::load(common::root().join("config/strategy.toml")).unwrap();
+    assert_eq!(strategy.specialists, Specialists::default());
 }

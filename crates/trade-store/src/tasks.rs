@@ -3,17 +3,17 @@
 use std::collections::BTreeMap;
 
 use serde::Serialize;
-use sqlx::AnyConnection;
-use sqlx::FromRow;
+use sqlx::{Any, AnyConnection, FromRow, Transaction};
 use trade_core::{
-    DeliveryManifest, GateError, HandoffPackage, IdempotencyKey, PreDispatchError, TaskContract,
-    TaskId, TaskRecord, TaskState, TaskTypeConfig, TimeoutAction, UsdCents, WaitMetadata,
+    DeliveryManifest, GateError, HandoffPackage, IdempotencyKey, Plan, PreDispatchError,
+    TaskContract, TaskId, TaskRecord, TaskState, TaskTypeConfig, TimeoutAction, UsdCents,
+    WaitMetadata,
 };
 
-use crate::{Change, Store, count, db, from_json, not_found, to_json};
+use crate::{Change, Store, all, count, db, from_json, to_json};
 
 /// Statuses of an action that was sent and not yet settled.
-pub(crate) const UNSETTLED: &str = "('DISPATCHED', 'EXECUTED', 'UNKNOWN')";
+pub(crate) const UNSETTLED: &str = "('DISPATCHED', 'UNKNOWN')";
 
 /// One line of a task's audit trail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, FromRow)]
@@ -53,6 +53,8 @@ pub(crate) struct TaskRow {
     consecutive_denials: i64,
     reworks_used: i64,
     reopened_count: i64,
+    granted_turns: i64,
+    granted_spend_cents: i64,
 }
 
 impl TryFrom<TaskRow> for TaskRecord {
@@ -86,12 +88,10 @@ impl TryFrom<TaskRow> for TaskRecord {
         task.consecutive_denials = count(r.consecutive_denials)?;
         task.reworks_used = count(r.reworks_used)?;
         task.reopened_count = count(r.reopened_count)?;
+        task.granted_turns = count(r.granted_turns)?;
+        task.granted_spend = UsdCents::from_cents(r.granted_spend_cents);
         Ok(task)
     }
-}
-
-fn tasks_from(rows: Vec<TaskRow>) -> Result<Vec<TaskRecord>, GateError> {
-    rows.into_iter().map(TaskRecord::try_from).collect()
 }
 
 pub(crate) async fn task_in(
@@ -142,6 +142,41 @@ pub(crate) async fn unsettled_action_in(
 
 /// Save `task` if the stored version is still `task.version()`, and log the change, in
 /// the caller's transaction. Returns the new version.
+pub(crate) async fn insert_plan_in(
+    conn: &mut AnyConnection,
+    task_id: &TaskId,
+    plan: &Plan,
+    reason: &str,
+    now: i64,
+) -> Result<(), GateError> {
+    sqlx::query(
+        "INSERT INTO plans (task_id, version, plan_json, reason, created_epoch_s)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(task_id.as_str())
+    .bind(i64::from(plan.version))
+    .bind(to_json(plan)?)
+    .bind(reason)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+/// Save `task` with `change` in `tx`, commit, and give `task` its new version.
+pub(crate) async fn commit_task(
+    mut tx: Transaction<'static, Any>,
+    task: &mut TaskRecord,
+    change: &Change<'_>,
+    now: i64,
+) -> Result<(), GateError> {
+    let version = save_in(&mut tx, task, change, now).await?;
+    tx.commit().await.map_err(db)?;
+    task.set_persisted_version(version);
+    Ok(())
+}
+
 pub(crate) async fn save_in(
     conn: &mut AnyConnection,
     task: &TaskRecord,
@@ -163,7 +198,7 @@ pub(crate) async fn save_in(
     .fetch_optional(&mut *conn)
     .await
     .map_err(db)?
-    .ok_or_else(|| not_found("task", &task.task_id))?;
+    .ok_or_else(|| GateError::not_found("task", &task.task_id))?;
     if stored_version != task.version() {
         return Err(conflict());
     }
@@ -181,9 +216,9 @@ pub(crate) async fn save_in(
         "UPDATE tasks SET state_code = $1, state_detail = $2, wait_owner = $3,
              wait_deadline_epoch_s = $4, wait_timeout_action = $5, running_since_epoch_s = $6,
              turns_used = $7, spend_cents = $8, retries_used = $9, consecutive_denials = $10,
-             reworks_used = $11, reopened_count = $12, updated_epoch_s = $13,
-             version = version + 1
-         WHERE task_id = $14 AND version = $15",
+             reworks_used = $11, reopened_count = $12, granted_turns = $13,
+             granted_spend_cents = $14, updated_epoch_s = $15, version = version + 1
+         WHERE task_id = $16 AND version = $17",
     )
     .bind(task.state().code())
     .bind(task.state().detail())
@@ -197,6 +232,8 @@ pub(crate) async fn save_in(
     .bind(i64::from(task.consecutive_denials))
     .bind(i64::from(task.reworks_used))
     .bind(i64::from(task.reopened_count))
+    .bind(i64::from(task.granted_turns))
+    .bind(task.granted_spend.cents())
     .bind(now)
     .bind(task.task_id.as_str())
     .bind(task.version())
@@ -205,6 +242,20 @@ pub(crate) async fn save_in(
     .map_err(db)?;
     if updated.rows_affected() != 1 {
         return Err(conflict());
+    }
+    // A task that has ended keeps no open approval: nobody can decide or use one any more,
+    // so it leaves the inbox with the task.
+    if task.state().is_terminal() {
+        sqlx::query(
+            "UPDATE approvals SET status = 'EXPIRED', decision_note = 'task_ended',
+                 decided_epoch_s = $2
+             WHERE task_id = $1 AND status IN ('PENDING', 'APPROVED')",
+        )
+        .bind(task.task_id.as_str())
+        .bind(now)
+        .execute(&mut *conn)
+        .await
+        .map_err(db)?;
     }
     let version = task.version() + 1;
     let to_state = task.state().code();
@@ -396,7 +447,7 @@ impl Store {
         .fetch_one(&self.pool)
         .await
         .map_err(db)?;
-        Ok((tasks_from(rows)?, total))
+        Ok((all(rows)?, total))
     }
 
     /// How many tasks are in each state, and approvals in each status.
@@ -426,11 +477,8 @@ impl Store {
         actor: &str,
     ) -> Result<(), GateError> {
         let now = self.now();
-        let mut tx = self.begin().await?;
-        let version = save_in(&mut tx, task, &Change::new("update", actor, reason), now).await?;
-        tx.commit().await.map_err(db)?;
-        task.set_persisted_version(version);
-        Ok(())
+        let tx = self.begin().await?;
+        commit_task(tx, task, &Change::new("update", actor, reason), now).await
     }
 
     /// Append a line to the task's session log, such as the model's reply or what it was
@@ -461,28 +509,44 @@ impl Store {
     pub async fn due_waits(&self, now: i64) -> Result<Vec<TaskRecord>, GateError> {
         let rows = sqlx::query_as::<_, TaskRow>(
             "SELECT * FROM tasks WHERE wait_deadline_epoch_s <= $1
-             AND state_code IN ('AWAITING_INPUT', 'AWAITING_APPROVAL', 'SETTLING', 'HANDED_OFF')
+             AND state_code IN ('AWAITING_INPUT', 'AWAITING_APPROVAL', 'LIMIT_REACHED',
+                                'SETTLING', 'HANDED_OFF')
              ORDER BY wait_deadline_epoch_s, task_id",
         )
         .bind(now)
         .fetch_all(&self.pool)
         .await
         .map_err(db)?;
-        tasks_from(rows)
+        all(rows)
     }
 
-    pub async fn save_contract(&self, contract: &TaskContract) -> Result<(), GateError> {
+    /// FRAME's result in one transaction: the task, with its contract and version 1 of its
+    /// plan. A task that changed meanwhile writes nothing, and a task has one contract for
+    /// good: pinning a second one is an error.
+    pub async fn pin_contract(
+        &self,
+        contract: &TaskContract,
+        plan: &Plan,
+        task: &mut TaskRecord,
+        actor: &str,
+    ) -> Result<(), GateError> {
         contract.validate()?;
+        let now = self.now();
+        let mut tx = self.begin().await?;
+        let change = Change::new("update", actor, "contract_pinned");
+        let version = save_in(&mut tx, task, &change, now).await?;
         sqlx::query(
-            "INSERT INTO contracts (task_id, contract_json, created_epoch_s) VALUES ($1, $2, $3)
-             ON CONFLICT (task_id) DO UPDATE SET contract_json = EXCLUDED.contract_json",
+            "INSERT INTO contracts (task_id, contract_json, created_epoch_s) VALUES ($1, $2, $3)",
         )
         .bind(contract.task_id.as_str())
         .bind(to_json(contract)?)
-        .bind(self.now())
-        .execute(&self.pool)
+        .bind(now)
+        .execute(&mut *tx)
         .await
         .map_err(db)?;
+        insert_plan_in(&mut tx, &task.task_id, plan, "framed", now).await?;
+        tx.commit().await.map_err(db)?;
+        task.set_persisted_version(version);
         Ok(())
     }
 
@@ -499,6 +563,7 @@ impl Store {
         &self,
         manifest: &DeliveryManifest,
         task: &mut TaskRecord,
+        actor: &str,
     ) -> Result<(), GateError> {
         let now = self.now();
         let mut tx = self.begin().await?;
@@ -516,11 +581,8 @@ impl Store {
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-        let change = Change::new("delivered", "workflow", manifest.completeness.as_str());
-        let version = save_in(&mut tx, task, &change, now).await?;
-        tx.commit().await.map_err(db)?;
-        task.set_persisted_version(version);
-        Ok(())
+        let change = Change::new("delivered", actor, manifest.completeness.as_str());
+        commit_task(tx, task, &change, now).await
     }
 
     pub async fn delivery(&self, task_id: &TaskId) -> Result<Option<DeliveryManifest>, GateError> {
@@ -536,6 +598,7 @@ impl Store {
         &self,
         package: &HandoffPackage,
         task: &mut TaskRecord,
+        actor: &str,
     ) -> Result<(), GateError> {
         let now = self.now();
         let owner = task.state().wait_meta().map_or("", |w| w.owner_id.as_str());
@@ -554,16 +617,33 @@ impl Store {
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-        let change = Change::new("handed_off", "workflow", &package.trigger_reason);
-        let version = save_in(&mut tx, task, &change, now).await?;
-        tx.commit().await.map_err(db)?;
-        task.set_persisted_version(version);
-        Ok(())
+        let change = Change::new("handed_off", actor, &package.trigger_reason);
+        commit_task(tx, task, &change, now).await
     }
 
     pub async fn handoff(&self, task_id: &TaskId) -> Result<Option<HandoffPackage>, GateError> {
         self.json_by_task(
             "SELECT package_json FROM handoffs WHERE task_id = $1",
+            task_id,
+        )
+        .await
+    }
+
+    /// A new version of the task's plan (Diagram 2). Versions are never overwritten.
+    pub async fn save_plan(
+        &self,
+        task_id: &TaskId,
+        plan: &Plan,
+        reason: &str,
+    ) -> Result<(), GateError> {
+        let mut conn = self.pool.acquire().await.map_err(db)?;
+        insert_plan_in(&mut conn, task_id, plan, reason, self.now()).await
+    }
+
+    /// The plan in force: its newest version.
+    pub async fn plan(&self, task_id: &TaskId) -> Result<Option<Plan>, GateError> {
+        self.json_by_task(
+            "SELECT plan_json FROM plans WHERE task_id = $1 ORDER BY version DESC LIMIT 1",
             task_id,
         )
         .await

@@ -7,30 +7,36 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use trade_adapters::{FixtureMarket, PaperBroker};
+use serde::{Deserialize, Serialize};
+use trade_adapters::{FixtureMarket, PaperBroker, ScopedView};
 use trade_core::{
-    ActionIntentRecord, ActionIntentStatus, AgentEvidenceOutput, ApprovalId, ApprovalRecord,
-    ApprovalStatus, AsOfDate, Completeness, DeliveryManifest, GateError, HandoffPackage,
-    IdempotencyKey, PitMarketSource, PitSecuritySnapshot, PortfolioActionPayload, PreDispatchError,
-    RiskTier, TaskContract, TaskId, TaskRecord, TaskState, TaskTypeConfig, TimeoutAction,
-    TransitionError, UsdCents, WaitMetadata, sha256_hex,
+    ActionIntentRecord, ActionIntentStatus, ApprovalId, ApprovalRecord, ApprovalStatus, AsOfDate,
+    CommitteeDecision, Completeness, CostEntry, DeliveryManifest, GateError, HandoffPackage,
+    IdempotencyKey, PitMarketSource, PitSecuritySnapshot, Plan, PortfolioActionPayload,
+    PreDispatchError, ReaderKind, ResearchReport, RiskTier, TaskContract, TaskId, TaskRecord,
+    TaskState, TaskTypeConfig, TimeoutAction, TransitionError, UsdCents, WaitMetadata, sha256_hex,
 };
-use trade_gate::{DispatchResult, GateOutcome, GateRequest, run};
+use trade_gate::{DispatchResult, GRANTABLE_LIMITS, GateOutcome, GateRequest, run};
 use trade_quant::{QuantSecurityResult, score_pit_universe};
-use trade_research::{
-    FootnoteForensicsWorker, ManagementCapAllocWorker, MoatWorker, TargetPortfolio,
-};
-use trade_store::{CostEntry, MemoryItem, Store};
+use trade_research::{TargetPortfolio, candidates, omissions, research_report, review};
+use trade_store::{MemoryItem, Store};
 
-use crate::agent::AgentModel;
+use crate::agent::{AgentModel, cents_up};
 use crate::config::Strategy;
-use crate::tools::{CreateDraft, DRAFT_TOOL, ORDER_TOOL, SubmitOrders, limit_breaches};
+use crate::reader::ReaderModel;
+use crate::tools::{
+    CreateDraft, DRAFT_TOOL, ORDER_TOOL, READ_FILINGS, READ_MARKET, ReadPit, SubmitOrders,
+    action_key, done_steps, invalid_citations, limit_breaches, unofficial_citations,
+};
 
-/// The task type this harness runs.
+/// The task type a request gets when it names none.
 pub const REBALANCE: &str = "value_committee_rebalance";
+/// Research only: a report, with no draft and no orders.
+pub const RESEARCH: &str = "equity_research";
 
 /// The done criteria the verifier knows how to check. Any other name fails closed.
 const CITATIONS: &str = "citations_pit_valid";
+const OFFICIAL: &str = "official_sources_only";
 const HOLDINGS: &str = "no_vetoed_holdings";
 const CONSTRAINTS: &str = "portfolio_constraints_valid";
 const ACTIONS: &str = "executed_actions_readback_verified";
@@ -38,27 +44,31 @@ const ACTIONS: &str = "executed_actions_readback_verified";
 /// `advance` stops after this many rounds; every round either changes the task or returns.
 const MAX_ROUNDS: usize = 64;
 
-/// A trigger arriving at ADMIT.
-#[derive(Debug, Clone)]
-pub struct Intake {
-    /// Deduplicates triggers: the same key always yields the same task.
-    pub trigger_key: String,
-    pub requester_id: String,
-    pub acting_principal: String,
-    pub trigger_source: String,
-    pub markets: Vec<String>,
-}
+/// The identity the task's tools act as, separate from whoever asked.
+const ACTING_PRINCIPAL: &str = "quant_research_svc";
 
-/// What the requester asked for, before FRAME checks it.
-#[derive(Debug, Clone)]
-pub struct FrameRequest {
+/// A new task as the outside asks for it: the API's request body, the command line, a
+/// test. FRAME fills in the strategy's markets and position count; a missing date or
+/// capital stays missing, and FRAME asks the requester for it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskRequest {
+    /// `equity_research` for a report alone; the rebalance when absent.
+    #[serde(default)]
+    pub task_type: Option<String>,
     pub goal: String,
     pub as_of_date: Option<String>,
-    pub markets: Vec<String>,
-    pub portfolio_capital: Option<UsdCents>,
-    pub max_positions: usize,
-    /// May the task finish without placing orders if their approval is refused?
+    pub markets: Option<Vec<String>>,
+    pub portfolio_capital_usd: Option<f64>,
+    pub max_positions: Option<usize>,
+    /// May the task finish without its orders if their approval is refused?
+    #[serde(default = "yes")]
     pub orders_optional: bool,
+    /// The trigger's own ID, for deduplication. Derived from the request when absent.
+    pub trigger_key: Option<String>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -97,9 +107,12 @@ impl Verification {
         self.criteria.values().all(|ok| *ok)
     }
 
+    /// A check of a criterion the task type does not ask for records nothing.
     fn fail(&mut self, criterion: &str, gap: impl Into<String>) {
-        self.criteria.insert(criterion.into(), false);
-        self.gaps.push(gap.into());
+        if let Some(ok) = self.criteria.get_mut(criterion) {
+            *ok = false;
+            self.gaps.push(gap.into());
+        }
     }
 }
 
@@ -108,16 +121,16 @@ pub struct Harness {
     pub market: FixtureMarket,
     pub broker: PaperBroker,
     pub strategy: Strategy,
-    /// The task type version new tasks start with.
+    /// The rebalance, in the version new tasks start with.
     pub task_type: TaskTypeConfig,
+    /// Every task type by name, in the version new tasks start with.
+    pub task_types: BTreeMap<String, TaskTypeConfig>,
     /// The broker credential, held here and never given to workers or models.
-    pub broker_api_key: Option<String>,
+    broker_api_key: Option<String>,
     /// The model that proposes each action. Without one, ACT follows fixed rules.
     pub agent: Option<AgentModel>,
-}
-
-fn not_found(what: &str, id: &str) -> GateError {
-    GateError::Storage(format!("{what}_not_found:{id}"))
+    /// The model that reads for the specialists of a task type that asks for one.
+    pub reader: Option<ReaderModel>,
 }
 
 fn not_now(task: &TaskRecord, to: &'static str) -> GateError {
@@ -162,10 +175,12 @@ impl Harness {
         for config in &task_types {
             store.put_task_type(config).await?;
         }
-        let task_type = task_types
+        let task_types: BTreeMap<String, TaskTypeConfig> = task_types
             .into_iter()
-            .find(|t| t.task_type == REBALANCE)
-            .ok_or_else(|| not_found("task_type", REBALANCE))?;
+            .map(|t| (t.task_type.clone(), t))
+            .collect();
+        let task_type = (task_types.get(REBALANCE).cloned())
+            .ok_or_else(|| GateError::not_found("task_type", REBALANCE))?;
         if store.calibrations().await?.is_empty() {
             for (agent, confidence) in market.seed_calibrations() {
                 store.set_calibration(agent, *confidence, 0.0).await?;
@@ -177,8 +192,10 @@ impl Harness {
             broker,
             strategy,
             task_type,
+            task_types,
             broker_api_key,
             agent: None,
+            reader: None,
         })
     }
 
@@ -187,6 +204,14 @@ impl Harness {
             store: self.store.clone(),
             market: self.market.clone(),
             committee: self.strategy.committee.clone(),
+        }
+    }
+
+    pub fn read_tool(&self, name: &'static str) -> ReadPit {
+        ReadPit {
+            name,
+            store: self.store.clone(),
+            market: self.market.clone(),
         }
     }
 
@@ -204,7 +229,7 @@ impl Harness {
         self.store
             .task(task_id)
             .await?
-            .ok_or_else(|| not_found("task", task_id))
+            .ok_or_else(|| GateError::not_found("task", task_id))
     }
 
     /// Let `agent` propose every action from now on.
@@ -213,41 +238,115 @@ impl Harness {
         self
     }
 
+    /// Let `reader` read for the specialists of task types that read with a model.
+    pub fn with_reader(mut self, reader: ReaderModel) -> Self {
+        self.reader = Some(reader);
+        self
+    }
+
     pub(crate) async fn contract(&self, task_id: &TaskId) -> Result<TaskContract, GateError> {
         self.store
             .contract(task_id)
             .await?
-            .ok_or_else(|| not_found("contract", task_id))
+            .ok_or_else(|| GateError::not_found("contract", task_id))
     }
 
     pub(crate) async fn config_of(&self, task: &TaskRecord) -> Result<TaskTypeConfig, GateError> {
         self.store
             .task_type(&task.task_type, &task.config_version)
             .await?
-            .ok_or_else(|| not_found("task_type", &task.config_version))
+            .ok_or_else(|| GateError::not_found("task_type", &task.config_version))
     }
 
     // ---- ADMIT and FRAME -------------------------------------------------------------
 
-    /// ADMIT: create the task, or return the one this trigger already created.
-    pub async fn admit(&self, intake: &Intake) -> Result<(TaskRecord, bool), GateError> {
-        let id = format!("TASK-{}", &sha256_hex(intake.trigger_key.as_bytes())[..10]);
+    /// ADMIT, then FRAME. The same trigger always gives the same task, framed once. A task
+    /// still in the queue was never framed, because an earlier try stopped part-way, so
+    /// this try frames it. Returns the task as it is afterwards, and whether it is new.
+    pub async fn start(
+        &self,
+        requester: &str,
+        source: &str,
+        req: &TaskRequest,
+    ) -> Result<(TaskRecord, bool), GateError> {
+        // No task is created for a request that could never be pinned.
+        trade_core::require_non_empty(&req.goal, "goal")?;
+        let name = req.task_type.as_deref().unwrap_or(REBALANCE);
+        let config =
+            (self.task_types.get(name)).ok_or_else(|| GateError::not_found("task_type", name))?;
+        let trigger_key = match &req.trigger_key {
+            Some(key) => key.clone(),
+            None => {
+                let basis = serde_json::to_string(&(requester, req))
+                    .map_err(|e| GateError::Storage(e.to_string()))?;
+                format!("{source}:{}", &sha256_hex(basis.as_bytes())[..16])
+            }
+        };
+        let (task, created) = (self.admit_as(&trigger_key, requester, source, config)).await?;
+        if matches!(task.state(), TaskState::Queued) {
+            self.frame(&task.task_id, req).await?;
+        }
+        Ok((self.task(&task.task_id).await?, created))
+    }
+
+    /// A complete rebalance request for `as_of`, with the strategy's capital.
+    pub fn rebalance_request(&self, as_of: &str) -> TaskRequest {
+        TaskRequest {
+            task_type: None,
+            goal: format!("Point-in-time value and quality rebalance for {as_of}"),
+            as_of_date: Some(as_of.into()),
+            markets: None,
+            portfolio_capital_usd: Some(self.strategy.research.portfolio_capital.to_dollars()),
+            max_positions: None,
+            orders_optional: true,
+            trigger_key: None,
+        }
+    }
+
+    /// The same research for `as_of`, delivered as a report: nothing is drafted or placed.
+    pub fn research_request(&self, as_of: &str) -> TaskRequest {
+        TaskRequest {
+            task_type: Some(RESEARCH.into()),
+            goal: format!("Point-in-time value and quality research for {as_of}"),
+            ..self.rebalance_request(as_of)
+        }
+    }
+
+    /// ADMIT a rebalance: create the task, or return the one this trigger already created.
+    /// The same key always gives the same task.
+    pub async fn admit(
+        &self,
+        trigger_key: &str,
+        requester: &str,
+        source: &str,
+    ) -> Result<(TaskRecord, bool), GateError> {
+        (self.admit_as(trigger_key, requester, source, &self.task_type)).await
+    }
+
+    async fn admit_as(
+        &self,
+        trigger_key: &str,
+        requester: &str,
+        source: &str,
+        config: &TaskTypeConfig,
+    ) -> Result<(TaskRecord, bool), GateError> {
+        let id = format!("TASK-{}", &sha256_hex(trigger_key.as_bytes())[..10]);
         let task = TaskRecord::new_queued(
             TaskId::new(id),
-            &intake.trigger_key,
-            &self.task_type.task_type,
-            &self.task_type.version,
-            &intake.requester_id,
-            &intake.acting_principal,
-            &intake.trigger_source,
-            intake.markets.clone(),
+            trigger_key,
+            &config.task_type,
+            &config.version,
+            requester,
+            ACTING_PRINCIPAL,
+            source,
+            self.strategy.markets.clone(),
         )?;
-        self.store.create_task(&task, &intake.trigger_source).await
+        self.store.create_task(&task, source).await
     }
 
     /// FRAME: pin the task contract, or ask the requester when the request is ambiguous.
     /// Also takes the answer to an earlier question.
-    pub async fn frame(&self, task_id: &TaskId, req: &FrameRequest) -> Result<Framing, GateError> {
+    pub async fn frame(&self, task_id: &TaskId, req: &TaskRequest) -> Result<Framing, GateError> {
         let mut task = self.task(task_id).await?;
         if !matches!(
             task.state(),
@@ -257,6 +356,10 @@ impl Harness {
         }
         let config = self.config_of(&task).await?;
         let now = self.store.now();
+        let research = &self.strategy.research;
+        let markets = (req.markets.clone()).unwrap_or_else(|| self.strategy.markets.clone());
+        let max_positions = req.max_positions.unwrap_or(research.max_positions);
+        let capital = req.portfolio_capital_usd.map(UsdCents::from_dollars);
         let mut questions = Vec::new();
         let as_of = match req.as_of_date.as_deref().map(str::trim) {
             None | Some("") => {
@@ -267,25 +370,21 @@ impl Harness {
                 .inspect_err(|_| questions.push("invalid_as_of_date"))
                 .ok(),
         };
-        if req.portfolio_capital.is_none_or(|c| c.cents() <= 0) {
+        if capital.is_none_or(|c| c.cents() <= 0) {
             questions.push("missing_or_non_positive_capital");
         }
-        if req.markets.is_empty() {
+        if markets.is_empty() {
             questions.push("empty_universe_markets");
-        } else if req
-            .markets
-            .iter()
-            .any(|m| !task.authorized_markets.contains(m))
-        {
+        } else if markets.iter().any(|m| !task.authorized_markets.contains(m)) {
             questions.push("market_outside_authorized_scope");
         }
-        if req.max_positions == 0 {
+        if max_positions == 0 {
             questions.push("max_positions_must_be_positive");
         }
 
         task.transition(TaskState::Running, now)?;
         let (Some(as_of_date), Some(portfolio_capital), true) =
-            (as_of, req.portfolio_capital, questions.is_empty())
+            (as_of, capital, questions.is_empty())
         else {
             let deadline = now + config.waits.input_ttl_s;
             let wait = WaitMetadata::new(&task.requester_id, deadline, TimeoutAction::HandOff)?;
@@ -300,25 +399,28 @@ impl Harness {
             task_id: task.task_id.clone(),
             goal: req.goal.clone(),
             as_of_date,
-            universe_markets: req.markets.clone(),
+            universe_markets: markets,
             portfolio_capital,
-            max_positions: req.max_positions,
+            max_positions,
             expected_outputs: vec![
                 "quant_ranking".into(),
                 "committee_decisions".into(),
-                "rebalance_draft".into(),
+                if config.writes() {
+                    "rebalance_draft"
+                } else {
+                    "research_report"
+                }
+                .into(),
                 "delivery_manifest".into(),
             ],
             done_checks: config.done_criteria.clone(),
-            assumptions: vec![
-                "accounting_lag_enforced_by_filing_date".into(),
-                "point_in_time_universe_without_survivor_bias".into(),
-            ],
+            // What the data's builder states about it; the code claims nothing itself.
+            assumptions: self.market.assumptions(),
             irreversible_steps_deferred: req.orders_optional,
         };
-        self.store.save_contract(&contract).await?;
+        let plan = new_plan(&config, &contract)?;
         self.store
-            .save(&mut task, "contract_pinned", "frame")
+            .pin_contract(&contract, &plan, &mut task, "frame")
             .await?;
         Ok(Framing::Ready(contract))
     }
@@ -335,7 +437,6 @@ impl Harness {
                     Some(agent) => self.act_with_model(task, agent).await?,
                     None => self.act(task).await?,
                 },
-                TaskState::LimitReached { .. } => self.close(task).await?,
                 TaskState::OutcomeUnknown { .. } => {
                     if self.reconcile(task_id).await? {
                         None
@@ -346,6 +447,7 @@ impl Harness {
                         )
                     }
                 }
+                // Anything else waits for a person, a budget decision included.
                 other => Some(Step::Waiting(other.code())),
             };
             if let Some(step) = step {
@@ -360,77 +462,96 @@ impl Harness {
     /// One round of ACT: research once, then the draft, then the orders, then CLOSE.
     /// `None` means something changed and the loop should look again.
     async fn act(&self, mut task: TaskRecord) -> Result<Option<Step>, GateError> {
+        if let Some(approval) = self.approved(&task.task_id).await? {
+            let tool = approval.tool_name.clone();
+            let result = self.send(&approved_request(&approval)?, &tool).await;
+            return gated(result, &tool, true);
+        }
         let contract = self.contract(&task.task_id).await?;
-        if self.store.evaluations(&task.task_id).await?.is_empty() {
-            self.research(&mut task, &contract).await?;
-            return Ok(None);
-        }
-        let actions = self.store.actions(&task.task_id).await?;
-        let done = |tool: &str| {
-            actions
-                .iter()
-                .any(|a| a.tool_name == tool && a.status == ActionIntentStatus::Verified)
+        let plan = self.plan_of(&task, &contract).await?;
+        let done = self.progress(&task.task_id, &plan).await?;
+        let Some(step) = plan.next_ready(&done) else {
+            return self.close(task).await;
         };
-        let approvals = self.store.task_approvals(&task.task_id).await?;
-        let approved = |tool: &str| {
-            approvals
-                .iter()
-                .find(|a| a.tool_name == tool && a.status == ApprovalStatus::Approved)
-                .map(|a| a.approval_id.clone())
-        };
-        let as_of = contract.as_of_date.as_str();
-
-        if !done(DRAFT_TOOL) {
-            let request = GateRequest {
-                task_id: task.task_id.clone(),
-                target: format!("portfolio:{as_of}"),
-                args: self.proposal(&task.task_id).await?.0,
-                idempotency_key: IdempotencyKey::new(format!("draft:{}:{as_of}", task.task_id)),
-                approval_id: approved(DRAFT_TOOL),
-            };
-            return gated(
-                run(&self.store, &self.draft_tool(), &request).await,
-                DRAFT_TOOL,
-            );
-        }
-        if !done(ORDER_TOOL) && !refused(&approvals, ORDER_TOOL) {
-            let draft = self
-                .store
-                .latest_draft(&task.task_id)
-                .await?
-                .ok_or_else(|| not_found("draft", &task.task_id))?;
-            let request = GateRequest {
-                task_id: task.task_id.clone(),
-                target: format!("paper_broker:{as_of}"),
-                args: PortfolioActionPayload {
-                    draft_id: draft.draft_id,
-                    as_of_date: contract.as_of_date.clone(),
-                    weights_bps: draft.weights,
-                    markets: contract.universe_markets.clone(),
-                    portfolio_capital_cents: Some(contract.portfolio_capital),
-                },
-                idempotency_key: IdempotencyKey::new(format!("order:{}:{as_of}", task.task_id)),
-                approval_id: approved(ORDER_TOOL),
-            };
-            let result = run(&self.store, &self.order_tool(), &request).await;
-            if let Ok(GateOutcome::Executed {
-                receipt_id,
-                replayed: false,
-                ..
-            }) = &result
-            {
-                let cost = CostEntry {
-                    stage: "ACT".into(),
-                    category: "broker".into(),
-                    amount: UsdCents::from_cents(1),
-                    human_minutes: 0.0,
-                    note: receipt_id.clone(),
-                };
-                self.store.record_cost(&task.task_id, &cost).await?;
+        let request = match step.tool.as_str() {
+            DRAFT_TOOL => {
+                CreateDraft::request(&task.task_id, self.proposal(&task.task_id).await?.0)
             }
-            return gated(result, ORDER_TOOL);
+            ORDER_TOOL => {
+                let draft = self.store.latest_draft(&task.task_id).await?;
+                SubmitOrders::request(
+                    &contract,
+                    draft.ok_or_else(|| GateError::not_found("draft", &task.task_id))?,
+                )
+            }
+            // The research step: the fixed rules read and score the universe themselves.
+            _ => {
+                self.research(&mut task, &contract).await?;
+                return Ok(None);
+            }
+        };
+        gated(self.send(&request, &step.tool).await, &step.tool, true)
+    }
+
+    /// The plan in force. A task framed before plans existed gets its version 1 now.
+    pub(crate) async fn plan_of(
+        &self,
+        task: &TaskRecord,
+        contract: &TaskContract,
+    ) -> Result<Plan, GateError> {
+        if let Some(plan) = self.store.plan(&task.task_id).await? {
+            return Ok(plan);
         }
-        self.close(task).await
+        let plan = new_plan(&self.config_of(task).await?, contract)?;
+        self.store.save_plan(&task.task_id, &plan, "framed").await?;
+        Ok(plan)
+    }
+
+    /// The steps of `plan` already done, from stored facts.
+    pub(crate) async fn progress(
+        &self,
+        task_id: &TaskId,
+        plan: &Plan,
+    ) -> Result<BTreeSet<String>, GateError> {
+        let researched = !self.store.evaluations(task_id).await?.is_empty();
+        Ok(done_steps(
+            plan,
+            researched,
+            &self.store.actions(task_id).await?,
+        ))
+    }
+
+    /// The approval a person gave and the gate has not used yet, if any.
+    pub(crate) async fn approved(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Option<ApprovalRecord>, GateError> {
+        let approvals = self.store.task_approvals(task_id).await?;
+        Ok(approvals
+            .into_iter()
+            .find(|a| a.status == ApprovalStatus::Approved))
+    }
+
+    /// A write through the gate. A fresh broker fill also books its cost.
+    pub(crate) async fn send(
+        &self,
+        request: &GateRequest<PortfolioActionPayload>,
+        tool: &str,
+    ) -> Result<GateOutcome, GateError> {
+        if tool != ORDER_TOOL {
+            return run(&self.store, &self.draft_tool(), request).await;
+        }
+        let result = run(&self.store, &self.order_tool(), request).await;
+        if let Ok(GateOutcome::Executed {
+            receipt_id,
+            replayed: false,
+            ..
+        }) = &result
+        {
+            let cost = CostEntry::new("ACT", "broker", UsdCents::from_cents(1), receipt_id);
+            self.store.record_cost(&request.task_id, &cost).await?;
+        }
+        result
     }
 
     /// The quant screen on the contract's date: what was public then, scored. Pure and
@@ -442,7 +563,7 @@ impl Harness {
         let snapshots = self
             .market
             .get_pit_snapshot(&contract.as_of_date, &contract.universe_markets)
-            .map_err(GateError::Storage)?;
+            .map_err(GateError::External)?;
         let quant = score_pit_universe(&snapshots, &contract.as_of_date, &self.strategy.factors);
         Ok((snapshots, quant))
     }
@@ -455,47 +576,63 @@ impl Harness {
         task: &mut TaskRecord,
         contract: &TaskContract,
     ) -> Result<(), GateError> {
-        let params = &self.strategy.research;
+        let (params, strategy) = (&self.strategy.research, &self.strategy);
         let (snapshots, quant) = self.screen(contract)?;
-        let mut examine: BTreeSet<&str> = quant
-            .iter()
-            .filter(|q| !q.hard_veto)
-            .take(params.max_candidates)
-            .map(|q| q.ticker.as_str())
-            .collect();
-        examine.extend(
-            params
-                .audit_tickers
-                .iter()
-                .map(String::as_str)
-                .filter(|t| quant.iter().any(|q| q.ticker == *t)),
-        );
-        let snapshot_of: BTreeMap<&str, &PitSecuritySnapshot> =
-            snapshots.iter().map(|s| (s.ticker.as_str(), s)).collect();
-        let view = self.market.view(
-            task.authorized_markets.clone(),
-            self.store.calibrations().await?,
-        );
+        let examine = candidates(&quant, params.max_candidates, &params.audit_tickers);
+        let view = self.specialist_view(task).await?;
         let as_of = &contract.as_of_date;
-
-        let mut decisions = Vec::with_capacity(quant.len());
-        for q in &quant {
-            let mut outputs: Vec<AgentEvidenceOutput> = Vec::new();
-            if examine.contains(q.ticker.as_str()) {
-                let snap = snapshot_of[q.ticker.as_str()];
-                outputs.push(MoatWorker.evaluate(&view, snap, q, as_of, None)?);
-                outputs.push(ManagementCapAllocWorker.evaluate(&view, snap, q, as_of, None)?);
-                outputs.push(FootnoteForensicsWorker.evaluate(&view, snap, q, as_of, None)?);
-                let cost = CostEntry {
-                    stage: "FRAME".into(),
-                    category: "specialists".into(),
-                    amount: params.worker_cost,
-                    human_minutes: 0.0,
-                    note: q.ticker.clone(),
-                };
+        // Diagram 2 ROUTE: a task type that reads with a model has it read first; the
+        // formulas then run on what the code checked.
+        let reader = match (self.config_of(task).await?.reader, &self.reader) {
+            (ReaderKind::Keywords, _) | (_, None) => None,
+            (kind, Some(reader)) => Some((kind == ReaderKind::ModelNegatives, reader)),
+        };
+        let read = match reader {
+            Some((negatives_only, reader)) => Some(
+                (reader.read_all(
+                    &strategy.specialists,
+                    &view,
+                    as_of,
+                    &examine,
+                    negatives_only,
+                ))
+                .await
+                .map_err(GateError::External)?,
+            ),
+            None => None,
+        };
+        let panel = (&strategy.specialists, &strategy.committee);
+        let readings = read.as_ref().map(|(readings, _)| readings);
+        let decisions = review(
+            (&quant, &snapshots),
+            &examine,
+            &view,
+            as_of,
+            panel,
+            readings,
+        )?;
+        match &read {
+            // The model is metered: one entry for the round, rounded up once.
+            Some((_, stats)) if stats.replies > 0 => {
+                let seconds: f64 = stats.seconds.iter().sum();
+                let note = format!(
+                    "{}: {} replies, {} kept from before, {} read by the keywords, {seconds:.0} s",
+                    readings.map_or("", |r| r.model.as_str()),
+                    stats.replies,
+                    stats.cached,
+                    stats.not_read
+                );
+                let cost = CostEntry::new("FRAME", "reader", cents_up(stats.usd), note);
                 self.store.record_cost(&task.task_id, &cost).await?;
             }
-            decisions.push(self.strategy.committee.evaluate_security(q, outputs, &view));
+            Some(_) => {}
+            // The keyword specialists are not metered: a set cost for each one examined.
+            None => {
+                for &ticker in &examine {
+                    let cost = CostEntry::new("FRAME", "specialists", params.worker_cost, ticker);
+                    self.store.record_cost(&task.task_id, &cost).await?;
+                }
+            }
         }
         self.store
             .save_evaluations(&task.task_id, &decisions)
@@ -506,22 +643,80 @@ impl Harness {
         self.store.save(task, "committee_scored", "research").await
     }
 
+    /// The specialists' view: the task's markets, the current calibration, and the official
+    /// sources only.
+    async fn specialist_view(&self, task: &TaskRecord) -> Result<ScopedView, GateError> {
+        let calibrations = self.store.calibrations().await?;
+        let view = self
+            .market
+            .view(task.authorized_markets.clone(), calibrations);
+        Ok(view.official(&self.strategy.research.official_sources))
+    }
+
+    /// What the committee would hold given `decisions`, on the contract's date and capital.
+    fn committee_portfolio(
+        &self,
+        contract: &TaskContract,
+        decisions: &[CommitteeDecision],
+    ) -> Result<TargetPortfolio, GateError> {
+        let (_, quant) = self.screen(contract)?;
+        let quant_by_ticker: BTreeMap<String, QuantSecurityResult> =
+            quant.into_iter().map(|q| (q.ticker.clone(), q)).collect();
+        Ok(self.strategy.committee.build_target_weights(
+            decisions,
+            &quant_by_ticker,
+            contract.portfolio_capital,
+            contract.max_positions,
+        ))
+    }
+
+    /// The report a research task delivers. Read by a model, it carries the same research as
+    /// the keywords read it, recomputed now as the screen is, and what the keywords found
+    /// that the model did not report. Verification checks the stored, model-read one.
+    async fn research_delivery(
+        &self,
+        task: &TaskRecord,
+        contract: &TaskContract,
+        config: &TaskTypeConfig,
+    ) -> Result<ResearchReport, GateError> {
+        let decisions = self.store.evaluations(&task.task_id).await?;
+        let as_of = &contract.as_of_date;
+        let portfolio = self.committee_portfolio(contract, &decisions)?;
+        let mut report = research_report(&decisions, &portfolio, as_of);
+        if config.reader == ReaderKind::Keywords {
+            return Ok(report);
+        }
+        let model_read = (decisions.iter().flat_map(|d| &d.worker_outputs)).any(|o| {
+            (o.assumptions.iter())
+                .any(|a| a.starts_with("read_by:") && !a.starts_with("read_by:keywords:"))
+        });
+        // No model read: the report is the keywords' own, so there is nothing to set beside it.
+        if !model_read {
+            report.data_gaps.push("no_model_reading".into());
+            return Ok(report);
+        }
+        let (params, strategy) = (&self.strategy.research, &self.strategy);
+        let (snapshots, quant) = self.screen(contract)?;
+        let examine = candidates(&quant, params.max_candidates, &params.audit_tickers);
+        let view = self.specialist_view(task).await?;
+        let panel = (&strategy.specialists, &strategy.committee);
+        let keywords = review((&quant, &snapshots), &examine, &view, as_of, panel, None)?;
+        report
+            .open_hypotheses
+            .extend(omissions(&decisions, &keywords));
+        let baseline = self.committee_portfolio(contract, &keywords)?;
+        report.baseline = Some(Box::new(research_report(&keywords, &baseline, as_of)));
+        Ok(report)
+    }
+
     /// The committee's portfolio from the stored evaluations, and the draft payload for it.
     pub async fn proposal(
         &self,
         task_id: &TaskId,
     ) -> Result<(PortfolioActionPayload, TargetPortfolio), GateError> {
         let contract = self.contract(task_id).await?;
-        let (_, quant) = self.screen(&contract)?;
-        let quant_by_ticker: BTreeMap<String, QuantSecurityResult> =
-            quant.into_iter().map(|q| (q.ticker.clone(), q)).collect();
         let decisions = self.store.evaluations(task_id).await?;
-        let portfolio = self.strategy.committee.build_target_weights(
-            &decisions,
-            &quant_by_ticker,
-            contract.portfolio_capital,
-            contract.max_positions,
-        );
+        let portfolio = self.committee_portfolio(&contract, &decisions)?;
         let payload = PortfolioActionPayload {
             draft_id: format!("DRAFT-{task_id}"),
             as_of_date: contract.as_of_date,
@@ -539,18 +734,17 @@ impl Harness {
     /// rework: the loop goes round again.
     pub(crate) async fn close(&self, mut task: TaskRecord) -> Result<Option<Step>, GateError> {
         let from_limit = match task.state() {
-            TaskState::LimitReached { reason } => Some(reason.clone()),
+            TaskState::LimitReached { reason, .. } => Some(reason.clone()),
             _ => None,
         };
         task.transition(TaskState::Verifying, self.store.now())?;
         self.store.save(&mut task, "verifying", "close").await?;
-        let cost = CostEntry {
-            stage: "CLOSE".into(),
-            category: "verifier".into(),
-            amount: UsdCents::from_cents(1),
-            human_minutes: 0.0,
-            note: "independent_verification".into(),
-        };
+        let cost = CostEntry::new(
+            "CLOSE",
+            "verifier",
+            UsdCents::from_cents(1),
+            "independent_verification",
+        );
         self.store.record_cost(&task.task_id, &cost).await?;
 
         let mut task = self.task(&task.task_id).await?;
@@ -571,27 +765,33 @@ impl Harness {
             return self.hand_off(&task.task_id, &reason).await.map(Some);
         }
 
-        let actions = self.store.actions(&task.task_id).await?;
-        let orders_placed = actions
-            .iter()
-            .any(|a| a.tool_name == ORDER_TOOL && a.status == ActionIntentStatus::Verified);
-        if !orders_placed {
-            let approvals = self.store.task_approvals(&task.task_id).await?;
-            check.gaps.push(if refused(&approvals, ORDER_TOOL) {
-                "orders_not_placed:approval_refused".into()
+        // Every step of the plan not done is a gap; one a person refused says so.
+        let plan = self.plan_of(&task, &contract).await?;
+        let done = self.progress(&task.task_id, &plan).await?;
+        for step in plan.steps.iter().filter(|s| !done.contains(&s.id)) {
+            check.gaps.push(if step.skipped {
+                format!("{}_not_placed:approval_refused", step.id)
             } else {
-                "orders_not_placed".into()
+                format!("{}_not_placed", step.id)
             });
         }
+        let all_done = done.len() == plan.steps.len();
         if let Some(limit) = &from_limit {
             check.gaps.push(format!("stopped_by_limit:{limit}"));
         }
-        let completeness = if orders_placed && from_limit.is_none() {
+        let completeness = if all_done && from_limit.is_none() {
             Completeness::Complete
         } else {
             Completeness::Partial
         };
         let draft = self.store.latest_draft(&task.task_id).await?;
+        // A task that may change nothing delivers what its research found.
+        let report = if config.writes() {
+            None
+        } else {
+            let report = self.research_delivery(&task, &contract, &config).await?;
+            Some(Box::new(report))
+        };
         let wait = WaitMetadata::new(
             &task.requester_id,
             now + config.waits.settle_window_s,
@@ -600,7 +800,6 @@ impl Harness {
         task.transition(TaskState::Settling(wait), now)?;
         let manifest = DeliveryManifest {
             task_id: task.task_id.clone(),
-            final_state: task.state().clone(),
             completeness,
             criteria_results: check.criteria,
             assumptions: contract.assumptions,
@@ -609,13 +808,15 @@ impl Harness {
             next_owner: task.requester_id.clone(),
             draft_id: draft.as_ref().map(|d| d.draft_id.clone()),
             weights: draft.map(|d| d.weights).unwrap_or_default(),
+            report,
         };
-        self.store.deliver(&manifest, &mut task).await?;
+        self.store.deliver(&manifest, &mut task, "verifier").await?;
         Ok(Some(Step::Delivered(manifest)))
     }
 
-    /// The done criteria, checked against the store, the market data and the broker only;
-    /// nothing comes from the workers' or the proposer's say-so. An empty result fails.
+    /// The task type's done criteria, checked against the store, the market data and the
+    /// broker only; nothing comes from the workers' or the proposer's say-so. An empty
+    /// result fails.
     pub async fn verify(
         &self,
         task: &TaskRecord,
@@ -626,29 +827,31 @@ impl Harness {
             criteria: BTreeMap::new(),
             gaps: Vec::new(),
         };
+        let known = [CITATIONS, OFFICIAL, HOLDINGS, CONSTRAINTS, ACTIONS];
         for criterion in &config.done_criteria {
             check.criteria.insert(criterion.clone(), true);
-            if ![CITATIONS, HOLDINGS, CONSTRAINTS, ACTIONS].contains(&criterion.as_str()) {
+            if !known.contains(&criterion.as_str()) {
                 check.fail(criterion, format!("unknown_criterion:{criterion}"));
             }
         }
-        let as_of = &contract.as_of_date;
         let decisions = self.store.evaluations(&task.task_id).await?;
 
         // Every record a specialist cites existed and was public on the as-of date.
-        let outputs: Vec<&AgentEvidenceOutput> =
-            decisions.iter().flat_map(|d| &d.worker_outputs).collect();
-        if outputs.is_empty() {
+        if !decisions.iter().any(|d| d.reviewed()) {
             check.fail(CITATIONS, "no_specialist_evidence");
         }
-        for out in &outputs {
-            for record in &out.cited_record_ids {
-                if !self.market.record_public(record, as_of) {
-                    check.fail(
-                        CITATIONS,
-                        format!("invalid_or_future_citation:{}:{record}", out.ticker),
-                    );
-                }
+        for bad in invalid_citations(&self.market, &decisions, &contract.as_of_date) {
+            check.fail(CITATIONS, bad);
+        }
+
+        // Every filing a specialist cites came from an official source; with none named,
+        // nothing counts as official.
+        let official = &self.strategy.research.official_sources;
+        if official.is_empty() {
+            check.fail(OFFICIAL, "no_official_sources_named");
+        } else {
+            for bad in unofficial_citations(&self.market, &decisions, official) {
+                check.fail(OFFICIAL, bad);
             }
         }
 
@@ -659,19 +862,13 @@ impl Harness {
                 check.fail(CONSTRAINTS, "missing_rebalance_draft");
             }
             Some(draft) => {
-                let vetoed: BTreeMap<&str, bool> = decisions
-                    .iter()
-                    .map(|d| (d.ticker.as_str(), d.hard_veto))
-                    .collect();
                 for ticker in draft.weights.keys() {
-                    match vetoed.get(ticker.as_str()) {
-                        None => {
-                            check.fail(HOLDINGS, format!("unevaluated_ticker_in_draft:{ticker}"))
-                        }
-                        Some(true) => {
+                    match decisions.iter().find(|d| &d.ticker == ticker) {
+                        Some(d) if d.hard_veto => {
                             check.fail(HOLDINGS, format!("vetoed_ticker_in_draft:{ticker}"))
                         }
-                        Some(false) => {}
+                        Some(d) if d.reviewed() => {}
+                        _ => check.fail(HOLDINGS, format!("unevaluated_ticker_in_draft:{ticker}")),
                     }
                 }
                 let (universe, _) = self.screen(contract)?;
@@ -742,15 +939,8 @@ impl Harness {
             (true, false) => ApprovalStatus::Approved,
             (false, false) => ApprovalStatus::Rejected,
         };
-        self.settle_approval(
-            &mut task,
-            &approval,
-            status,
-            Some(approver_id),
-            note,
-            &config,
-        )
-        .await?;
+        self.settle_approval(&mut task, &approval, status, Some(approver_id), note)
+            .await?;
         if expired {
             return Err(PreDispatchError::ApprovalExpired(approval_id.to_string()).into());
         }
@@ -764,14 +954,18 @@ impl Harness {
         status: ApprovalStatus,
         approver_id: Option<&str>,
         note: Option<&str>,
-        config: &TaskTypeConfig,
     ) -> Result<(), GateError> {
-        let skippable = config.lookup_tool_risk(&approval.tool_name) == Some(RiskTier::R3)
-            && self
-                .contract(&task.task_id)
-                .await?
-                .irreversible_steps_deferred;
-        let next = if status == ApprovalStatus::Approved || skippable {
+        // REPLAN (Diagram 2): a refused step the plan may skip is dropped in a new version,
+        // and the task goes on without it; any other refusal ends the task as DECLINED.
+        let plan = self
+            .plan_of(task, &self.contract(&task.task_id).await?)
+            .await?;
+        let step = plan.for_tool(&approval.tool_name).filter(|s| s.skippable);
+        let replan = match step {
+            Some(s) if status != ApprovalStatus::Approved => Some(plan.skip(&s.id)?),
+            _ => None,
+        };
+        let next = if status == ApprovalStatus::Approved || step.is_some() {
             TaskState::Running
         } else {
             TaskState::Declined {
@@ -783,13 +977,83 @@ impl Harness {
             }
         };
         task.transition(next, self.store.now())?;
+        let decision = ApprovalRecord {
+            status,
+            approver_id: approver_id.map(str::to_string),
+            decision_note: note.map(str::to_string),
+            ..approval.clone()
+        };
+        let actor = approver_id.unwrap_or("sweeper");
         self.store
-            .decide_approval(&approval.approval_id, status, approver_id, note, task)
+            .decide_approval(&decision, task, actor, replan.as_ref())
             .await
+    }
+
+    /// Diagram 4a: the owner of a task out of budget grants more turns and spend, and the
+    /// task runs again. The run of refusals starts over; working time does by itself.
+    pub async fn grant_budget(
+        &self,
+        task_id: &TaskId,
+        owner: &str,
+        extra_turns: u32,
+        extra_spend: UsdCents,
+        reason: &str,
+    ) -> Result<TaskRecord, GateError> {
+        let mut task = self.task(task_id).await?;
+        let TaskState::LimitReached { reason: limit, .. } = task.state() else {
+            return Err(not_now(&task, "RUNNING"));
+        };
+        if !GRANTABLE_LIMITS.contains(&limit.as_str()) {
+            return Err(not_now(&task, "RUNNING"));
+        }
+        // Separation of duties, as for approvals: nobody raises the budget of their own task.
+        if owner == task.requester_id {
+            return Err(PreDispatchError::SeparationOfDutiesViolation(owner.into()).into());
+        }
+        task.granted_turns += extra_turns;
+        task.granted_spend = UsdCents::from_cents(task.granted_spend.cents() + extra_spend.cents());
+        task.consecutive_denials = 0;
+        task.transition(TaskState::Running, self.store.now())?;
+        let note = format!(
+            "budget_granted:+{extra_turns}_turns,+{}_cents:{reason}",
+            extra_spend.cents()
+        );
+        self.store.save(&mut task, &note, owner).await?;
+        Ok(task)
+    }
+
+    /// Diagram 4a: the owner of a task out of budget has what is done verified and
+    /// delivered, as the deadline would.
+    pub async fn deliver_what_is_done(&self, task_id: &TaskId) -> Result<Step, GateError> {
+        let task = self.task(task_id).await?;
+        if !matches!(task.state(), TaskState::LimitReached { .. }) {
+            return Err(not_now(&task, "VERIFYING"));
+        }
+        // From a limit, CLOSE delivers or hands over; it never sends the task back to work.
+        Ok(self.close(task).await?.unwrap_or(Step::Waiting("RUNNING")))
     }
 
     /// SETTLE: the requester accepts the delivery.
     pub async fn confirm_settlement(
+        &self,
+        task_id: &TaskId,
+        confirmer_id: &str,
+        review_minutes: f64,
+    ) -> Result<TaskRecord, GateError> {
+        // Only the person the delivery waits for accepts it, whoever calls this.
+        let task = self.task(task_id).await?;
+        if let TaskState::Settling(wait) = task.state()
+            && wait.owner_id != confirmer_id
+        {
+            let why = format!("{confirmer_id} is not the person this delivery waits for");
+            return Err(PreDispatchError::SeparationOfDutiesViolation(why).into());
+        }
+        self.complete(task_id, confirmer_id, review_minutes).await
+    }
+
+    /// Complete a settling task: by its requester's acceptance, or by the sweeper when the
+    /// settlement window passes without a dispute.
+    async fn complete(
         &self,
         task_id: &TaskId,
         confirmer_id: &str,
@@ -806,11 +1070,8 @@ impl Harness {
             .await?;
         if review_minutes > 0.0 {
             let cost = CostEntry {
-                stage: "CLOSE".into(),
-                category: "human_review".into(),
-                amount: UsdCents::ZERO,
                 human_minutes: review_minutes,
-                note: confirmer_id.into(),
+                ..CostEntry::new("CLOSE", "human_review", UsdCents::ZERO, confirmer_id)
             };
             self.store.record_cost(task_id, &cost).await?;
         }
@@ -850,13 +1111,19 @@ impl Harness {
         .await
     }
 
-    /// A later check finds a completed task's outcome wrong.
+    /// A later check finds a completed task's outcome wrong. Reopening is a rework, so a
+    /// task that has used its reworks stays completed and the caller is told why.
     pub async fn reopen(
         &self,
         task_id: &TaskId,
         reason: &str,
         by: &str,
     ) -> Result<TaskRecord, GateError> {
+        let task = self.task(task_id).await?;
+        let limits = self.config_of(&task).await?.budget_limits;
+        if matches!(task.state(), TaskState::Completed) && task.reworks_used >= limits.max_reworks {
+            return Err(PreDispatchError::LimitReached("max_reworks".into()).into());
+        }
         self.move_to(
             task_id,
             TaskState::Running,
@@ -940,9 +1207,6 @@ impl Harness {
                 .await?
                 .map(|d| d.weights)
                 .unwrap_or_default(),
-            open_questions: vec![reason.into()],
-            assigned_human_owner: Some(owner.clone()),
-            accepted_by_human: false,
         };
         let now = self.store.now();
         let wait = WaitMetadata::new(
@@ -951,7 +1215,7 @@ impl Harness {
             TimeoutAction::Escalate,
         )?;
         task.transition(TaskState::HandedOff(wait), now)?;
-        self.store.hand_off(&package, &mut task).await?;
+        self.store.hand_off(&package, &mut task, "workflow").await?;
         Ok(Step::HandedOff(owner))
     }
 
@@ -997,7 +1261,6 @@ impl Harness {
                             ApprovalStatus::Expired,
                             None,
                             note,
-                            &config,
                         )
                         .await?;
                     }
@@ -1008,8 +1271,12 @@ impl Harness {
                 }
             }
             TaskState::Settling(_) => {
-                self.confirm_settlement(&task.task_id, "settlement_window", 0.0)
+                self.complete(&task.task_id, "settlement_window", 0.0)
                     .await?;
+            }
+            // Nobody gave more budget: verify and deliver what is done.
+            TaskState::LimitReached { .. } => {
+                self.close(task).await?;
             }
             TaskState::HandedOff(wait) => {
                 let waits = &config.waits;
@@ -1037,6 +1304,10 @@ impl Harness {
             let result = match action.tool_name.as_str() {
                 DRAFT_TOOL => self.draft_tool().reconcile(action).await?,
                 ORDER_TOOL => self.order_tool().reconcile(action).await?,
+                // A read changed nothing outside; it only has to be marked as read.
+                READ_MARKET | READ_FILINGS => DispatchResult::Verified {
+                    receipt_id: action.idempotency_key.to_string(),
+                },
                 other => DispatchResult::Unknown {
                     receipt_id: None,
                     detail: format!("no_reconciler_for:{other}"),
@@ -1067,37 +1338,114 @@ impl Harness {
             .map(|a| a.task_id)
             .collect();
         for task_id in &tasks {
-            if !self.reconcile(task_id).await? {
+            if self.reconcile(task_id).await? {
+                continue;
+            }
+            // A task already with a person from an earlier run stays with them.
+            let with_a_person =
+                matches!(self.task(task_id).await?.state(), TaskState::HandedOff(_));
+            if !with_a_person {
                 self.hand_off(task_id, "outcome_unknown_at_restart").await?;
             }
         }
         Ok(tasks.into_iter().collect())
     }
+
+    /// Diagram 4b's last branch: the person who took over records what they found about an
+    /// action the system could not settle. With the target system's receipt it went
+    /// through; without one it was never sent, and its approval can be used again. Then
+    /// the task can be handed back or cancelled. Verification still reads the target
+    /// system itself, so a wrong entry here does not pass.
+    pub async fn resolve_action(
+        &self,
+        task_id: &TaskId,
+        key: &IdempotencyKey,
+        by: &str,
+        receipt_id: Option<&str>,
+    ) -> Result<TaskRecord, GateError> {
+        let mut task = self.task(task_id).await?;
+        if !matches!(task.state(), TaskState::HandedOff(_)) {
+            return Err(not_now(&task, "RUNNING"));
+        }
+        let unsettled = self.store.unsettled_actions().await?;
+        if !unsettled
+            .iter()
+            .any(|a| &a.task_id == task_id && &a.idempotency_key == key)
+        {
+            return Err(GateError::not_found("action", key));
+        }
+        let result = match receipt_id {
+            Some(receipt_id) => DispatchResult::Verified {
+                receipt_id: receipt_id.into(),
+            },
+            None => DispatchResult::NotSent {
+                detail: format!("resolved_by:{by}"),
+            },
+        };
+        self.store.reconcile(key, &result, &mut task, by).await?;
+        Ok(task)
+    }
 }
 
-fn refused(approvals: &[ApprovalRecord], tool: &str) -> bool {
-    approvals.iter().any(|a| {
-        a.tool_name == tool
-            && matches!(a.status, ApprovalStatus::Rejected | ApprovalStatus::Expired)
-    })
-}
-
-/// What a gate result means for the loop: carry on, stop for a person, or report a denial.
-fn gated(result: Result<GateOutcome, GateError>, tool: &str) -> Result<Option<Step>, GateError> {
+/// What a gate result means for the loop: carry on, stop for a person, or, for the fixed
+/// rules, report a denial (the model is told it and proposes again instead).
+pub(crate) fn gated(
+    result: Result<GateOutcome, GateError>,
+    tool: &str,
+    report_denials: bool,
+) -> Result<Option<Step>, GateError> {
     match result {
         Ok(GateOutcome::Executed { .. }) => Ok(None),
         Ok(GateOutcome::NeedsApproval { approval_id, .. }) => Ok(Some(Step::NeedsApproval {
             approval_id,
             tool: tool.into(),
         })),
-        // The gate moved the task to LIMIT_REACHED; the next round closes it.
+        // The gate moved the task to LIMIT_REACHED; the next round handles it.
         Err(GateError::PreDispatch(PreDispatchError::LimitReached(_))) => Ok(None),
-        Err(GateError::PreDispatch(reason)) => Ok(Some(Step::Denied(reason.code()))),
+        Err(GateError::PreDispatch(reason)) if report_denials => {
+            Ok(Some(Step::Denied(reason.code())))
+        }
         // Not sent: the next round retries, within the retry limit. Unknown outcome: the
         // next round reconciles. Conflict: the next round reads again.
         Err(
-            GateError::NotSent(_) | GateError::PostDispatchUnknown { .. } | GateError::Conflict(_),
+            GateError::PreDispatch(_)
+            | GateError::NotSent(_)
+            | GateError::PostDispatchUnknown { .. }
+            | GateError::Conflict(_),
         ) => Ok(None),
         Err(other) => Err(other),
     }
+}
+
+/// Version 1 of a task's plan from its type's template. An R3 step may be skipped when the
+/// contract lets a person do it instead.
+fn new_plan(config: &TaskTypeConfig, contract: &TaskContract) -> Result<Plan, GateError> {
+    let steps = config
+        .plan
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            s.skippable = config.lookup_tool_risk(&s.tool) == Some(RiskTier::R3)
+                && contract.irreversible_steps_deferred;
+            s.skipped = false;
+            s
+        })
+        .collect();
+    Ok(Plan::new(steps)?)
+}
+
+/// What a person approved, ready to send exactly as approved, under the key the proposal
+/// had.
+pub(crate) fn approved_request(
+    approval: &ApprovalRecord,
+) -> Result<GateRequest<PortfolioActionPayload>, GateError> {
+    let args: PortfolioActionPayload = serde_json::from_str(&approval.args_json)
+        .map_err(|e| GateError::Storage(format!("corrupt_approval_args:{e}")))?;
+    Ok(GateRequest {
+        task_id: approval.task_id.clone(),
+        target: approval.target.clone(),
+        idempotency_key: action_key(&approval.tool_name, &args),
+        args,
+        approval_id: Some(approval.approval_id.clone()),
+    })
 }

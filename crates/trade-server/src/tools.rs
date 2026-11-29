@@ -1,4 +1,5 @@
-//! The two governed write tools: the rebalance draft (R2) and paper orders (R3).
+//! The governed tools: the point-in-time reads the model asks for (R0, R1), the rebalance
+//! draft (R2) and paper orders (R3).
 //!
 //! Business rules are checked against facts the store and the market data hold (the stored
 //! veto list, the contract, the stored draft, the as-of date's market data), never against
@@ -7,18 +8,26 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::Serialize;
 use trade_adapters::{BrokerOrderReceipt, FixtureMarket, PaperBroker};
 use trade_core::{
-    ActionIntentRecord, ExecError, GateError, IdempotencyKey, PitMarketSource, PitSecuritySnapshot,
-    PortfolioActionPayload, PreDispatchError, RiskTier, TaskContract, TaskId, TaskRecord, UsdCents,
-    WeightBps,
+    ActionIntentRecord, ActionIntentStatus, AsOfDate, CommitteeDecision, ExecError, GateError,
+    IdempotencyKey, PitMarketSource, PitSecuritySnapshot, Plan, PortfolioActionPayload,
+    PreDispatchError, RiskTier, StepStatus, StoredDraft, TaskContract, TaskId, TaskRecord,
+    UsdCents, WeightBps,
 };
-use trade_gate::{DispatchResult, Tool, VerifiedGateTicket};
+use trade_gate::{DispatchResult, GateRequest, Tool, VerifiedGateTicket};
 use trade_research::InvestmentCommittee;
-use trade_store::{Store, StoredDraft};
+use trade_store::Store;
 
 pub const DRAFT_TOOL: &str = "create_rebalance_draft";
 pub const ORDER_TOOL: &str = "submit_paper_orders";
+pub const READ_MARKET: &str = "read_pit_market";
+pub const READ_FILINGS: &str = "read_pit_filings";
+
+pub fn is_read(tool: &str) -> bool {
+    tool == READ_MARKET || tool == READ_FILINGS
+}
 
 /// A backstop independent of the strategy settings: no single position above 45%.
 const MAX_POSITION_BPS: u16 = 4_500;
@@ -26,13 +35,126 @@ const MAX_POSITION_BPS: u16 = 4_500;
 /// What the portfolio rules are checked against.
 #[derive(Debug, Clone)]
 pub struct PortfolioFacts {
-    pub evaluated: BTreeSet<String>,
+    /// The securities the specialists examined. Only these may be held.
+    pub reviewed: BTreeSet<String>,
     pub vetoed: BTreeSet<String>,
+    /// Records the specialists cite that did not exist or were not public on the contract's
+    /// date. Any of them stops every write: the research cannot be trusted.
+    pub bad_citations: Vec<String>,
     pub contract: TaskContract,
     /// The market data of the contract's date, for the liquidity and industry limits.
     pub universe: Vec<PitSecuritySnapshot>,
     /// The stored draft the orders must match. Read only for orders.
     pub draft: Option<StoredDraft>,
+    /// The plan in force and the steps already done, which decide whether a write may run.
+    pub plan: Option<Plan>,
+    pub done: BTreeSet<String>,
+    /// The keys of this task's verified actions, and the one that placed its orders.
+    pub verified: Vec<IdempotencyKey>,
+    pub orders_placed: Option<IdempotencyKey>,
+}
+
+/// Every citation of a record that did not exist or was not public on `as_of`. The gate
+/// checks this before a write and the verifier checks it again at CLOSE.
+pub fn invalid_citations(
+    market: &FixtureMarket,
+    decisions: &[CommitteeDecision],
+    as_of: &AsOfDate,
+) -> Vec<String> {
+    let outputs = decisions.iter().flat_map(|d| &d.worker_outputs);
+    outputs
+        .flat_map(|out| {
+            let invalid = |record: &&String| !market.record_public(record, as_of);
+            out.cited_record_ids
+                .iter()
+                .filter(invalid)
+                .map(move |record| format!("invalid_or_future_citation:{}:{record}", out.ticker))
+        })
+        .collect()
+}
+
+/// Each filing a specialist cites that came from none of the `official` sources
+/// (Diagram 5), once however many specialists cite it. Records that are not filings, such
+/// as statement figures, are not judged.
+pub fn unofficial_citations(
+    market: &FixtureMarket,
+    decisions: &[CommitteeDecision],
+    official: &[String],
+) -> Vec<String> {
+    let outputs = decisions.iter().flat_map(|d| &d.worker_outputs);
+    let cited = outputs.flat_map(|out| out.cited_record_ids.iter().map(|r| (&out.ticker, r)));
+    let unofficial: BTreeSet<String> = cited
+        .filter_map(|(ticker, record)| {
+            let source = market.filing_source(record)?;
+            let ok = official.iter().any(|o| o == source);
+            (!ok).then(|| format!("unofficial_source:{ticker}:{record}:{source}"))
+        })
+        .collect();
+    unofficial.into_iter().collect()
+}
+
+/// The plan steps already done, worked out from stored facts: a read step once research
+/// results are stored, any other once an action of its tool is verified.
+pub fn done_steps(
+    plan: &Plan,
+    researched: bool,
+    actions: &[ActionIntentRecord],
+) -> BTreeSet<String> {
+    let verified = |tool: &str| {
+        actions
+            .iter()
+            .any(|a| a.tool_name == tool && a.status == ActionIntentStatus::Verified)
+    };
+    plan.steps
+        .iter()
+        .filter(|s| {
+            if is_read(&s.tool) {
+                researched
+            } else {
+                verified(&s.tool)
+            }
+        })
+        .map(|s| s.id.clone())
+        .collect()
+}
+
+/// Diagram 2: a write runs only when its step of the plan is ready, and never once a person
+/// refused the step. A tool outside the plan is not ordered by it.
+///
+/// Once the orders are placed the task writes nothing more: another draft would no longer
+/// be what was ordered, and another set of orders would double the position. Sending again
+/// the very action already done is not a new write; the gate replays its receipt.
+fn check_step(
+    tool: &str,
+    args: &PortfolioActionPayload,
+    facts: &PortfolioFacts,
+) -> Result<(), PreDispatchError> {
+    use PreDispatchError::BusinessRuleViolation as Rule;
+    if let Some(placed) = &facts.orders_placed
+        && !facts.verified.contains(&action_key(tool, args))
+    {
+        return Err(Rule(format!("orders_already_placed:{placed}")));
+    }
+    let Some(plan) = &facts.plan else {
+        return Ok(());
+    };
+    let Some(step) = plan.for_tool(tool) else {
+        return Ok(());
+    };
+    match plan.status_of(step, &facts.done) {
+        StepStatus::Skipped => Err(Rule(format!("step_skipped:{}", step.id))),
+        StepStatus::Blocked => Err(Rule(format!(
+            "step_waits_for:{}",
+            plan.waiting_for(step, &facts.done).join(",")
+        ))),
+        StepStatus::Ready | StepStatus::Done => Ok(()),
+    }
+}
+
+/// One idempotency key per write: the tool and the draft it is about. It is rebuilt from
+/// the payload alone, so sending what a person approved repeats the very same action.
+pub fn action_key(tool: &str, args: &PortfolioActionPayload) -> IdempotencyKey {
+    IdempotencyKey::new(format!("{tool}:{}", args.draft_id))
 }
 
 /// Each way `weights` breaks the strategy's portfolio limits, given the market data of the
@@ -95,24 +217,42 @@ async fn load_portfolio_facts(
     let contract = store
         .contract(&task.task_id)
         .await?
-        .ok_or_else(|| GateError::Storage(format!("contract_not_found:{}", task.task_id)))?;
+        .ok_or_else(|| GateError::not_found("contract", &task.task_id))?;
     let universe = market
         .get_pit_snapshot(&contract.as_of_date, &contract.universe_markets)
-        .map_err(GateError::Storage)?;
+        .map_err(GateError::External)?;
     let draft = match draft_id {
         Some(id) => store.draft(id).await?,
         None => None,
     };
-    Ok(PortfolioFacts {
-        evaluated: decisions.iter().map(|d| d.ticker.clone()).collect(),
-        vetoed: decisions
+    let plan = store.plan(&task.task_id).await?;
+    let actions = store.actions(&task.task_id).await?;
+    let done = plan
+        .as_ref()
+        .map(|p| done_steps(p, !decisions.is_empty(), &actions))
+        .unwrap_or_default();
+    let verified = || {
+        actions
             .iter()
-            .filter(|d| d.hard_veto)
-            .map(|d| d.ticker.clone())
-            .collect(),
+            .filter(|a| a.status == ActionIntentStatus::Verified)
+    };
+    let tickers = |keep: fn(&&CommitteeDecision) -> bool| {
+        let kept = decisions.iter().filter(keep);
+        kept.map(|d| d.ticker.clone()).collect()
+    };
+    Ok(PortfolioFacts {
+        reviewed: tickers(|d| d.reviewed()),
+        vetoed: tickers(|d| d.hard_veto),
+        bad_citations: invalid_citations(market, &decisions, &contract.as_of_date),
         contract,
         universe,
         draft,
+        plan,
+        done,
+        verified: verified().map(|a| a.idempotency_key.clone()).collect(),
+        orders_placed: verified()
+            .find(|a| a.tool_name == ORDER_TOOL)
+            .map(|a| a.idempotency_key.clone()),
     })
 }
 
@@ -147,15 +287,17 @@ fn check_portfolio(
     {
         return Err(Rule("single_position_exceeds_45pct_cap".into()));
     }
-    if facts.evaluated.is_empty() {
-        return Err(Rule("missing_db_security_evaluations".into()));
+    // Evidence first: nothing is written, least of all ordered, on research that cites a
+    // record from the future or one that does not exist.
+    if let Some(bad) = facts.bad_citations.first() {
+        return Err(Rule(bad.clone()));
     }
     for ticker in args.weights_bps.keys() {
-        if !facts.evaluated.contains(ticker) {
-            return Err(Rule(format!("unevaluated_ticker:{ticker}")));
-        }
         if facts.vetoed.contains(ticker) {
             return Err(Rule(format!("vetoed_ticker_in_portfolio:{ticker}")));
+        }
+        if !facts.reviewed.contains(ticker) {
+            return Err(Rule(format!("unevaluated_ticker:{ticker}")));
         }
     }
     let breaches = limit_breaches(
@@ -180,6 +322,84 @@ fn payload_of(action: &ActionIntentRecord) -> Result<PortfolioActionPayload, Gat
         .map_err(|e| GateError::Storage(format!("corrupt_action_args:{e}")))
 }
 
+/// A read the model asks for. The date comes from the contract, not from the model.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReadRequest {
+    pub as_of_date: String,
+    /// The security whose filings to read; `None` reads the market data of the date.
+    pub ticker: Option<String>,
+}
+
+/// R0 and R1: what the model reads passes the same gate as a write (Diagram 3a) and is
+/// registered like one. A read changes nothing, so `execute` only issues a receipt; the
+/// harness reads the point-in-time data once the gate has let the call through.
+pub struct ReadPit {
+    pub name: &'static str,
+    pub store: Store,
+    pub market: FixtureMarket,
+}
+
+impl Tool for ReadPit {
+    type Args = ReadRequest;
+    type Facts = PortfolioFacts;
+
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn min_tier(&self) -> RiskTier {
+        RiskTier::R0
+    }
+
+    fn canonical_args(&self, args: &Self::Args) -> Result<String, PreDispatchError> {
+        if self.name == READ_FILINGS && args.ticker.is_none() {
+            return Err(PreDispatchError::InvalidArguments("missing_ticker".into()));
+        }
+        serde_json::to_string(args).map_err(|e| PreDispatchError::InvalidArguments(e.to_string()))
+    }
+
+    async fn load_facts(
+        &self,
+        task: &TaskRecord,
+        _: &Self::Args,
+    ) -> Result<Self::Facts, GateError> {
+        load_portfolio_facts(&self.store, &self.market, task, None).await
+    }
+
+    /// Only the contract's date, and only securities of the markets the task may see.
+    fn check(
+        &self,
+        args: &Self::Args,
+        _: &TaskRecord,
+        facts: &Self::Facts,
+    ) -> Result<(), PreDispatchError> {
+        use PreDispatchError::BusinessRuleViolation as Rule;
+        if args.as_of_date != facts.contract.as_of_date.as_str() {
+            return Err(Rule("read_outside_contract_date".into()));
+        }
+        match &args.ticker {
+            Some(t) if !facts.universe.iter().any(|s| &s.ticker == t) => {
+                Err(Rule(format!("ticker_outside_universe:{t}")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn execute(
+        &self,
+        _: &VerifiedGateTicket,
+        _: &TaskId,
+        key: &IdempotencyKey,
+        _: &Self::Args,
+    ) -> Result<String, ExecError> {
+        Ok(key.to_string())
+    }
+
+    async fn readback(&self, _: &Self::Args, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// R2: write the rebalance draft. Reversible, so it needs approval only when the task
 /// type's autonomy level asks for it.
 pub struct CreateDraft {
@@ -189,6 +409,20 @@ pub struct CreateDraft {
 }
 
 impl CreateDraft {
+    /// The request that writes `args` as the task's draft.
+    pub fn request(
+        task_id: &TaskId,
+        args: PortfolioActionPayload,
+    ) -> GateRequest<PortfolioActionPayload> {
+        GateRequest {
+            task_id: task_id.clone(),
+            target: format!("portfolio:{}", args.as_of_date.as_str()),
+            idempotency_key: action_key(DRAFT_TOOL, &args),
+            args,
+            approval_id: None,
+        }
+    }
+
     fn matches(draft: &StoredDraft, task_id: &TaskId, args: &PortfolioActionPayload) -> bool {
         &draft.task_id == task_id
             && draft.as_of_date == args.as_of_date
@@ -246,6 +480,7 @@ impl Tool for CreateDraft {
         task: &TaskRecord,
         facts: &Self::Facts,
     ) -> Result<(), PreDispatchError> {
+        check_step(DRAFT_TOOL, args, facts)?;
         check_portfolio(args, task, facts, &self.committee)
     }
 
@@ -284,10 +519,39 @@ pub struct SubmitOrders {
 }
 
 impl SubmitOrders {
-    /// The broker shows exactly the requested orders: same tickers, weights and amounts.
+    /// The request that places orders for `draft`, exactly as drafted, with the contract's
+    /// capital.
+    pub fn request(
+        contract: &TaskContract,
+        draft: StoredDraft,
+    ) -> GateRequest<PortfolioActionPayload> {
+        let args = PortfolioActionPayload {
+            draft_id: draft.draft_id,
+            as_of_date: contract.as_of_date.clone(),
+            weights_bps: draft.weights,
+            markets: contract.universe_markets.clone(),
+            portfolio_capital_cents: Some(contract.portfolio_capital),
+        };
+        GateRequest {
+            task_id: contract.task_id.clone(),
+            target: format!("paper_broker:{}", contract.as_of_date.as_str()),
+            idempotency_key: action_key(ORDER_TOOL, &args),
+            args,
+            approval_id: None,
+        }
+    }
+
+    /// The broker shows exactly the requested orders, placed for this action: same key (and
+    /// so the same draft and task), same tickers, weights and amounts.
     fn matches(receipt: &BrokerOrderReceipt, args: &PortfolioActionPayload) -> Result<(), String> {
         if receipt.status != "FILLED" {
             return Err(format!("order_status:{}", receipt.status));
+        }
+        if receipt.idempotency_key != action_key(ORDER_TOOL, args).as_str() {
+            return Err(format!(
+                "order_of_another_action:{}",
+                receipt.idempotency_key
+            ));
         }
         let capital = args
             .portfolio_capital_cents
@@ -382,6 +646,7 @@ impl Tool for SubmitOrders {
         task: &TaskRecord,
         facts: &Self::Facts,
     ) -> Result<(), PreDispatchError> {
+        check_step(ORDER_TOOL, args, facts)?;
         check_portfolio(args, task, facts, &self.committee)?;
         if args.portfolio_capital_cents.is_none_or(|c| c.cents() <= 0) {
             return Err(PreDispatchError::InvalidArguments(

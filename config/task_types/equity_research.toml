@@ -1,0 +1,50 @@
+# Task type profile (Diagram 8 TASK_TYPE_PROFILE, D2): research only. The same screen,
+# specialists and committee as the rebalance, delivered as a report (Diagram 5 RESEARCH):
+# conclusions, citations, data gaps and open hypotheses. Nothing is drafted or placed, so
+# nothing waits for an approver. A version never changes once stored: to change a rule,
+# edit it here and bump `version`.
+#
+# The specialists' filings are read by a model when one is given (`--reader-model`), and
+# the report then sets the keywords' reading beside it (R5, Diagram 2 ROUTE and DELEGATE).
+# Only a task type that writes nothing may read with a model.
+
+task_type = "equity_research"
+version = "1.1.0"
+shape_level = "MultiAgent"
+shape_rationale = "The rebalance's research on its own. Its reports, kept dated, are the forward record that later evidence for more autonomy, or for model specialists, is drawn from."
+autonomy_level = "Shadow"
+config_admin_id = "platform_admin"
+done_criteria = [
+    "citations_pit_valid",
+    "official_sources_only",
+]
+# keywords, model, or model_negatives (the model reads only what went wrong).
+reader = "model"
+
+# Reads only. Any other tool is refused, a draft or an order included.
+[allowed_tools]
+read_pit_market = "R0"
+read_pit_filings = "R1"
+
+[budget_limits]
+max_turns = 30
+max_spend = 300           # cents
+reserved_close_spend = 25 # cents kept back for verifying and delivering
+max_wall_ms = 1_800_000   # working time since the task last started running
+max_retries = 3
+max_consecutive_denials = 6
+max_reworks = 2
+
+[waits]
+input_ttl_s = 172_800     # 48 h for the requester to clarify, then a person takes over
+approval_ttl_s = 86_400   # no step asks for one
+settle_window_s = 259_200 # 72 h to dispute the report, then it completes
+handoff_ack_ttl_s = 14_400
+limit_ttl_s = 14_400
+approver_role = "portfolio_approver"
+escalation_owner_id = "risk_committee_lead"
+backup_owner_id = "operations_on_call"
+
+[[plan]]
+id = "research"
+tool = "read_pit_market"
