@@ -863,4 +863,50 @@ mod tests {
         assert!((measured - 2.0).abs() < 0.1, "{measured}");
         assert_eq!(beta(&stock, &index, "2020-06-30"), 1.0); // under a year of months
     }
+
+    /// No row depends on what came after its date. The data is built again from only what
+    /// was known on 2023-09-29 (prices to that day, reports filed by then), and every price
+    /// row, report and text it has is in the full build unchanged: market value, momentum,
+    /// liquidity, the cost of capital and the accounting scores alike.
+    #[test]
+    fn nothing_changes_when_the_future_is_cut_off() {
+        let moving = |base: f64| {
+            let mut history = flat_prices(base, &[("2021-03-01", 2.0)]);
+            for (k, day) in history.days.iter_mut().enumerate() {
+                let k = k as f64;
+                day.close = base * (1.0 + 0.2 * (k / 37.0).sin() + 0.001 * k);
+                day.adj_close = day.close * (1.0 + 0.0001 * k);
+                day.volume = 1e6 * (1.5 + (k / 11.0).cos());
+            }
+            history
+        };
+        let with_texts = |mut company: Company| {
+            for report in &mut company.reports {
+                report.texts = [("mdna".to_string(), "Sales rose. ".repeat(60))].into();
+            }
+            company
+        };
+        let cut = "2023-09-29"; // the last trading day of its month
+        let known = |mut history: PriceHistory| {
+            history.days.retain(|d| d.date.as_str() <= cut);
+            history
+        };
+        let full = build(
+            &[with_texts(acme(moving(10.0)))],
+            &moving(100.0),
+            &json!({}),
+            4,
+        );
+        let mut then = with_texts(acme(known(moving(10.0))));
+        then.reports.retain(|r| r.filing.filed.as_str() <= cut);
+        let then = build(&[then], &known(moving(100.0)), &json!({}), 4);
+        for table in ["prices", "financials", "filings"] {
+            let (rows, all) = (&then.market[table], &full.market[table]);
+            let (rows, all) = (rows.as_array().unwrap(), all.as_array().unwrap());
+            assert!(!rows.is_empty() && rows.len() < all.len(), "{table}");
+            for row in rows {
+                assert!(all.contains(row), "{table} changed: {row}");
+            }
+        }
+    }
 }

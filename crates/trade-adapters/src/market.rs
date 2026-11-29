@@ -336,13 +336,11 @@ impl ReadOnlyPitView for ScopedView {
         ticker: &str,
         as_of: &AsOfDate,
     ) -> Result<Vec<UntrustedFiling>, String> {
+        // One answer whether the ticker is unknown or in another market, naming neither: a
+        // worker must not learn what lies outside its markets from being refused.
+        let authorised = |m: &str| self.markets.iter().any(|a| a == m);
         match self.market.market_of(ticker) {
-            None => Err(format!("unknown_ticker:{ticker}")),
-            Some(m) if !self.markets.iter().any(|a| a == m) => Err(format!(
-                "permission_denied:{ticker} is in {m}, outside {:?}",
-                self.markets
-            )),
-            Some(_) => {
+            Some(m) if authorised(m) => {
                 let mut filings = self.market.filings(ticker, as_of)?;
                 if !self.sources.is_empty() {
                     // Newest first: keep the texts of the latest official report.
@@ -352,6 +350,10 @@ impl ReadOnlyPitView for ScopedView {
                 }
                 Ok(filings)
             }
+            _ => Err(format!(
+                "permission_denied:{ticker} is not in the authorised markets {:?}",
+                self.markets
+            )),
         }
     }
 
@@ -465,14 +467,16 @@ mod tests {
         let as_of = AsOfDate::new("2026-02-10").unwrap();
         let us = market.view(vec!["US".into()], BTreeMap::new());
         assert!(!us.get_pit_filings("TRAP_CO", &as_of).unwrap().is_empty());
+        // Refused the same way whether the ticker is in another market or nowhere, and the
+        // refusal never says where a ticker is.
         let other = market.view(vec!["HK".into()], BTreeMap::new());
-        assert!(
-            other
-                .get_pit_filings("TRAP_CO", &as_of)
-                .unwrap_err()
-                .starts_with("permission_denied")
+        let elsewhere = other.get_pit_filings("TRAP_CO", &as_of).unwrap_err();
+        let nowhere = other.get_pit_filings("NOPE", &as_of).unwrap_err();
+        assert!(elsewhere.starts_with("permission_denied") && !elsewhere.contains("US"));
+        assert_eq!(
+            elsewhere.replace("TRAP_CO", "?"),
+            nowhere.replace("NOPE", "?")
         );
-        assert!(us.get_pit_filings("NOPE", &as_of).is_err());
         assert_eq!(us.get_agent_calibration("moat"), 0.75);
     }
 
