@@ -22,6 +22,17 @@ const MONTH: usize = 21; // trading days
 const YEAR: usize = 252;
 const TAX_RATE: f64 = 0.21;
 
+/// Registrants a company filed its annual reports under before it reorganized under a new
+/// one, by ticker. The SEC's ticker list names only the newest registrant, so without these
+/// the earlier years would be missing, or all of them for a registrant that has not filed a
+/// 10-K yet. Written by hand; a report taken from one is noted with the registrant's name.
+pub const PREDECESSORS: [(&str, u64); 4] = [
+    ("DIS", 1_001_039),   // The Walt Disney Company before the 2019 Fox deal
+    ("GOOGL", 1_288_776), // Google Inc. before Alphabet (2015)
+    ("MDT", 64_670),      // Medtronic, Inc. before Medtronic plc (2015)
+    ("XOM", 34_088),      // Exxon Mobil Corporation before ExxonMobil Holdings (2026)
+];
+
 /// One 10-K: when it was filed, what it states, and the sections the specialists read.
 #[derive(Debug, Clone)]
 pub struct Report {
@@ -95,30 +106,19 @@ impl Sources {
         fetch_prices(&self.sec.http, &self.raw, ticker, since, until).await
     }
 
-    /// A company's prices and its 10-Ks from `since` to `until`, with the text of the 10-Ks
-    /// for periods from `text_since`. `section_chars` is the length each text section is
-    /// cut to.
-    pub async fn company(
+    /// One registrant's XBRL facts and its pages of filings back to `since`, cached under
+    /// `name`.
+    async fn registrant(
         &self,
-        ticker: &str,
+        name: &str,
         cik: u64,
-        (since, text_since, until): (&str, &str, &str),
-        section_chars: usize,
-    ) -> Result<Company, String> {
+        since: &str,
+    ) -> Result<(Value, Vec<Value>), String> {
         let (sec, api) = (&self.sec, "https://data.sec.gov");
-        let prices = self.prices(ticker, since, until).await?;
-        let facts = sec
-            .json(
-                &format!("{api}/api/xbrl/companyfacts/CIK{cik:010}.json"),
-                &format!("{ticker}-facts.json"),
-            )
-            .await?;
-        let newest = sec
-            .json(
-                &format!("{api}/submissions/CIK{cik:010}.json"),
-                &format!("{ticker}-submissions.json"),
-            )
-            .await?;
+        let facts_url = format!("{api}/api/xbrl/companyfacts/CIK{cik:010}.json");
+        let facts = sec.json(&facts_url, &format!("{name}-facts.json")).await?;
+        let submissions_url = format!("{api}/submissions/CIK{cik:010}.json");
+        let newest = (sec.json(&submissions_url, &format!("{name}-submissions.json"))).await?;
         // The first page holds the latest thousand filings; older ones are on pages it names.
         let mut pages = vec![newest.clone()];
         for older in newest
@@ -133,9 +133,31 @@ impl Sources {
                 pages.push(sec.json(&format!("{api}/submissions/{name}"), name).await?);
             }
         }
-        let sic = newest["sic"]
-            .as_str()
-            .and_then(|code| code.parse().ok())
+        Ok((facts, pages))
+    }
+
+    /// A company's prices and its 10-Ks from `since` to `until`, with the text of the 10-Ks
+    /// for periods from `text_since`. `section_chars` is the length each text section is
+    /// cut to. Years before the company's present registrant filed its first 10-K come from
+    /// the registrants it succeeded ([`PREDECESSORS`]).
+    pub async fn company(
+        &self,
+        ticker: &str,
+        cik: u64,
+        (since, text_since, until): (&str, &str, &str),
+        section_chars: usize,
+    ) -> Result<Company, String> {
+        let prices = self.prices(ticker, since, until).await?;
+        let (facts, pages) = self.registrant(ticker, cik, since).await?;
+        let mut earlier = Vec::new();
+        for &(_, old) in PREDECESSORS.iter().filter(|(t, _)| *t == ticker) {
+            let name = format!("{ticker}-{old}");
+            earlier.push((old, self.registrant(&name, old, since).await?));
+        }
+        let code = |page: &Value| page["sic"].as_str().and_then(|code| code.parse().ok());
+        let newest = &pages[0];
+        let sic = (code(newest))
+            .or_else(|| earlier.iter().find_map(|(_, (_, pages))| code(&pages[0])))
             .unwrap_or(0);
         let mut company = Company {
             ticker: ticker.into(),
@@ -147,14 +169,41 @@ impl Sources {
             reports: Vec::new(),
             notes: Vec::new(),
         };
-        for filing in annual_filings(&pages) {
+        // A predecessor's reports count only for years before this registrant's first: after
+        // a reorganization the old company may go on filing as a subsidiary, with other
+        // figures.
+        let mut filed: Vec<(u64, &Value, AnnualFiling)> = annual_filings(&pages)
+            .into_iter()
+            .map(|filing| (cik, &facts, filing))
+            .collect();
+        let first = filed.first().map(|(_, _, filing)| filing.period.clone());
+        for (old, (old_facts, old_pages)) in &earlier {
+            let before = |f: &AnnualFiling| first.as_ref().is_none_or(|p| f.period < *p);
+            let kept: Vec<AnnualFiling> = annual_filings(old_pages)
+                .into_iter()
+                .filter(|f| before(f) && f.period.as_str() >= since)
+                .collect();
+            if let (Some(from), Some(to)) = (kept.first(), kept.last()) {
+                company.notes.push(format!(
+                    "FY{} to FY{}: reports of the predecessor {} (CIK {old})",
+                    &from.period[..4],
+                    &to.period[..4],
+                    old_pages[0]["name"].as_str().unwrap_or("?"),
+                ));
+            }
+            filed.extend(kept.into_iter().map(|filing| (*old, old_facts, filing)));
+        }
+        filed.sort_by(|a, b| a.2.filed.cmp(&b.2.filed));
+        for (filer, facts, filing) in filed {
             if filing.period.as_str() < since {
                 continue;
             }
             let texts = if filing.period.as_str() < text_since {
                 Ok(BTreeMap::new())
             } else {
-                sec.report_sections(cik, &filing, section_chars).await
+                self.sec
+                    .report_sections(filer, &filing, section_chars)
+                    .await
             };
             let texts = match texts {
                 Ok(texts) => texts,
@@ -169,7 +218,7 @@ impl Sources {
                 }
             };
             company.reports.push(Report {
-                stated: statement(&facts, &filing),
+                stated: statement(facts, &filing),
                 filing,
                 texts,
             });

@@ -274,3 +274,77 @@ async fn a_data_folder_is_built_from_cached_answers_and_runs_like_any_other() {
     assert_eq!(last["data_sha256"].as_str().unwrap().len(), 64);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// A company that reorganized under a new registrant keeps the annual reports it filed under
+/// the old one, for the years before the new one's first. The SEC lists the ticker under the
+/// new registrant only.
+#[tokio::test]
+async fn reports_filed_under_a_predecessor_registrant_are_kept() {
+    let root = scratch("predecessor");
+    let (raw, sec) = (root.join("raw"), root.join("raw/sec"));
+    let until = "2024-12-31";
+    let since = date_of_day(day_number(until) - (6.0_f64 * 365.25) as i64);
+    let prices = |ticker: &str| format!("{ticker}-prices-{since}-{until}.json");
+    let mut listed = serde_json::Map::new();
+    for (k, ticker) in ["AAA", "BBB", "XOM"].into_iter().enumerate() {
+        let row = json!({"cik_str": 1000 + k, "ticker": ticker, "title": ticker});
+        listed.insert(k.to_string(), row);
+        put(&raw, &prices(ticker), &chart(50.0 + 10.0 * k as f64, 0.05));
+    }
+    for ticker in ["AAA", "BBB"] {
+        let (facts, submissions, _) = company(ticker, 1.0, 0.12);
+        put(&sec, &format!("{ticker}-facts.json"), &facts);
+        put(&sec, &format!("{ticker}-submissions.json"), &submissions);
+    }
+    // The old registrant filed for 2021 to 2023; the new one only for 2023, the same year.
+    let (old_facts, old_submissions, _) = company("XOM", 2.0, 0.10);
+    put(&sec, "XOM-34088-facts.json", &old_facts);
+    put(&sec, "XOM-34088-submissions.json", &old_submissions);
+    let (facts, mut submissions, _) = company("XOMH", 2.0, 0.10);
+    let recent = &mut submissions["filings"]["recent"];
+    for column in [
+        "form",
+        "accessionNumber",
+        "filingDate",
+        "reportDate",
+        "primaryDocument",
+    ] {
+        recent[column].as_array_mut().unwrap().drain(..2);
+    }
+    put(&sec, "XOM-facts.json", &facts);
+    put(&sec, "XOM-submissions.json", &submissions);
+    put(&sec, "company_tickers.json", &Value::Object(listed));
+    put(&raw, &prices("SPY"), &chart(300.0, 0.08));
+
+    let summary = build_root(&DataArgs {
+        root: root.clone(),
+        repo: common::root(),
+        tickers: ["AAA", "BBB", "XOM"].map(String::from).to_vec(),
+        years: 6,
+        text_years: 6,
+        positions: 2,
+        section_chars: 6_000,
+        benchmark: "SPY".into(),
+        sec_contact: None,
+        refresh: false,
+        until: Some(until.into()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(summary["securities"], 3);
+    let path = root.join("fixtures/market.json");
+    let market: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut records: Vec<&str> = market["financials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["ticker"] == "XOM")
+        .map(|f| f["record_id"].as_str().unwrap())
+        .collect();
+    records.sort();
+    assert_eq!(records, ["XOM-2021", "XOM-2022", "XOMH-2023"]);
+    let notes = summary["notes"]["XOM"].to_string();
+    let named = "FY2021 to FY2022: reports of the predecessor XOM Corporation (CIK 34088)";
+    assert!(notes.contains(named), "{notes}");
+    std::fs::remove_dir_all(&root).unwrap();
+}

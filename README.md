@@ -87,6 +87,7 @@ cargo run -p trade-server --bin trade -- backtest --root /tmp/edgar
 - 默认 50 只非金融的大盘股、16 年历史,用 `--tickers A,B,C`、`--years N`、`--positions N` 改。10-K 原文默认取同样的年数,`--text-years N` 可以少取。
 - 两个来源的回答都缓存在 `/tmp/edgar/raw` 下,重跑不重复请求。10-K 只存纯文本;公司数据、申报列表和价格会更新,加 `--refresh` 重新取。
 - 一只股票取不到时记下来,接着取别的;SEC 拒绝访问时整个停下。
+- SEC 的代码表只认公司现在的注册主体。改组换过主体的公司(例如 Google 改为 Alphabet),之前的年报在旧主体名下:`trade-adapters` 里的 `PREDECESSORS` 表列出 GOOGL、DIS、MDT、XOM 的旧主体,新主体第一份 10-K 之前的年份从旧主体读,说明里写明旧主体的名字。表是手写的,加新公司时要查 EDGAR。
 - 调仓日期、每只股票缺了什么、每个数是怎么来的、属于哪个行业组(Fama-French 5 大行业),写在 `/tmp/edgar/run.json` 里。
 - 股票池是今天还在上市的公司,有幸存者偏差;数据里照实写明,回测的陷阱清单会列出来。
 - 在数据目录上跑的每次 `backtest` 和 `evaluate` 都记进 `experiments.jsonl`,带数据和策略的哈希,输出里写明这是同一份数据上的第几次试验。

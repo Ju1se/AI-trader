@@ -187,7 +187,7 @@ M7 结束时在 Colab 的 L4 上用 qwen3.8:27b 跑了一遍:固定规则和模�
 | 迁移有没有改变行为 | Python 版的基准文件 `crates/trade-server/tests/golden/python-mvp.json` | 每次 `cargo test` 自动比对 |
 | 前端联调 | `/v1/dev` 下的载入演示任务、拨快时钟、券商故障 | 不需要真的 Agent |
 
-测试分四层,共 131 个:
+测试分四层,共 132 个:
 
 | 层 | 测什么 | 怎么测 |
 |---|---|---|
@@ -506,6 +506,7 @@ SEC 要求自动程序报上联系方式:
 - 同一天有几个股数(多类股份)时相加并记下;没有拆股却跳变超过一半的股数记下。
 - 调仓日要求至少 80% 的公司已有一年价格和已公开的年报。
 - `--text-years` 默认等于 `--years`。
+- 改组换了注册主体的公司,旧主体的年报也读进来(`PREDECESSORS` 表:GOOGL、DIS、MDT、XOM)。SEC 的代码表只认现在的主体:在 Colab 上第一次连 SEC 的小样本里,XOM 指向 2026 年新设的 ExxonMobil Holdings,它还没交过 10-K,整家公司被漏掉;Google 改为 Alphabet、Disney 收购 Fox 后的改组、Medtronic 改为爱尔兰的 plc,也各漏掉改组前的年份。只用新主体第一份 10-K 之前的旧年报:改组后旧主体可能作为子公司继续申报,数字不同。
 - 行业按 SIC 代码分到 Fama-French 5 大行业(消费、制造和能源公用、高科技、医疗、其他),每个调仓日各组的大小写进 `run.json`。范围是照 Kenneth French 数据库的定义手抄的;那份定义只提供压缩包下载,还没对照原文件核对。
 - 数据目录可以放在不能建链接的盘上(Colab 里的 Google Drive):任务类型和提示词改为复制。
 - 笔记本第 6 节:从 Colab 密钥读 `SEC_CONTACT`,只交给 `trade data` 这一个子进程;数据放在 Google Drive;`SAMPLE = True` 时只取 5 只、6 年。
