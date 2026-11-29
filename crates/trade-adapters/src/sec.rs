@@ -458,13 +458,20 @@ pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
 }
 
 /// The parts of a 10-K the specialists read: our name, the item number, how its title starts.
-/// Controls and procedures (Item 9A) is where a material weakness is disclosed.
-const SECTIONS: [(&str, &str, &str); 4] = [
+/// Controls and procedures (Item 9A) is where a material weakness is disclosed, and legal
+/// proceedings (Item 3) where an investigation by the SEC is.
+const SECTIONS: [(&str, &str, &str); 5] = [
     ("business", "1", r"(?i)^\s*business"),
     ("risk_factors", "1a", r"(?i)^\s*risk\s+factors"),
+    ("legal", "3", r"(?i)^\s*legal\s+proceedings"),
     ("mdna", "7", r"(?i)^\s*management"),
     ("controls", "9a", r"(?i)^\s*controls\s+and\s+procedures"),
 ];
+/// Sections cut to twice the length of the others. Item 9A ends with the auditor's opinion
+/// on internal control: at the others' length it stopped inside that opinion ("expressed an
+/// unqualified opin"). Item 3 is a list of cases, each as likely as the last to be the one
+/// that matters: at twice the length nine in ten of them are whole.
+const LONG_SECTIONS: [&str; 2] = ["controls", "legal"];
 
 fn pattern(source: &str) -> Regex {
     Regex::new(source).expect("a valid pattern")
@@ -568,9 +575,10 @@ fn printable(text: &str) -> String {
     SPACE.replace_all(&text, " ").into_owned()
 }
 
-/// The business, risk-factor, management-discussion and controls sections of a 10-K as plain
-/// text, each cut to `limit` characters (controls to twice that). A section that cannot be
-/// found is left out.
+/// The business, risk-factor, legal-proceedings, management-discussion and controls sections
+/// of a 10-K as plain text, each cut to `limit` characters (controls and legal proceedings
+/// to twice that). A section that cannot be found, or that only points elsewhere ("see
+/// Note 12"), is left out.
 ///
 /// A section runs from its heading to the next item heading. The table of contents repeats
 /// every heading, so of several candidates the longest is the section itself.
@@ -606,9 +614,8 @@ fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
             .max_by_key(|body| body.len())
             .unwrap_or_default();
         if best.len() > 500 {
-            // Item 9A ends with the auditor's opinion on internal control: at the others'
-            // length it stopped inside that opinion ("expressed an unqualified opin").
-            let limit = if name == "controls" { 2 * limit } else { limit };
+            let long = LONG_SECTIONS.contains(&name);
+            let limit = if long { 2 * limit } else { limit };
             found.insert(name.to_string(), cut_to(best.trim(), limit));
         }
     }
@@ -943,6 +950,39 @@ pub(crate) mod tests {
         assert!(short["controls"].ends_with("No material weakness was identified."));
         // A document without the headings yields nothing rather than a guess.
         assert!(sections("<p>Annual report. See exhibit 13.</p>", 200).is_empty());
+    }
+
+    /// Legal proceedings (Item 3) are read at twice the length, so a case far down the list
+    /// is still there. An item that only points to a note is not a section.
+    #[test]
+    fn legal_proceedings_are_a_section_unless_they_only_point_elsewhere() {
+        let report = |legal: &str| {
+            format!(
+                "<p>Item 3. Legal Proceedings 21</p><h2>Item 2. Properties</h2><p>One plant.</p>\
+                 <h2>Item 3. Legal Proceedings</h2><p>{legal}</p>\
+                 <h2>Item 4. Mine Safety Disclosures</h2><p>Not applicable.</p>\
+                 <h2>Item 7. Management's Discussion and Analysis</h2><p>{}</p>\
+                 <h2>Item 7A. Market Risk</h2><p>Little.</p>",
+                "Sales rose. ".repeat(80),
+            )
+        };
+        let cases = format!(
+            "{}In May the staff of the SEC issued a subpoena to the company. {}",
+            "A customer sued over a late delivery. ".repeat(30),
+            "A supplier sued over a bill. ".repeat(40),
+        );
+        let found = sections(&report(&cases), 700);
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["legal", "mdna"]);
+        assert!(found["legal"].starts_with("Legal Proceedings A customer sued"));
+        assert!(found["legal"].contains("issued a subpoena to the company."));
+        assert!(found["legal"].chars().count() > 1_200 && found["mdna"].chars().count() <= 700);
+        assert!(!found["legal"].contains("Mine Safety"));
+
+        let pointer = "For our legal proceedings see Note 12 to the financial statements.";
+        assert_eq!(
+            sections(&report(pointer), 700).keys().collect::<Vec<_>>(),
+            ["mdna"]
+        );
     }
 
     /// The text reads as the page does: a tag inside a line leaves no gap, a block does,

@@ -729,7 +729,7 @@ pub fn build(
             "operating_income": "as tagged, or income before taxes plus interest expense",
             "wacc": "4% plus 5.5% times the stock's three-year monthly beta to the benchmark before the filing, kept between 6% and 12%",
             "roic": format!("EBIT after a {:.0}% tax rate, over equity plus debt minus cash", TAX_RATE * 100.0),
-            "texts": "the business, risk-factor and management-discussion sections of each 10-K, cut to a fixed length",
+            "texts": "the business, risk-factor, legal-proceedings, management-discussion and controls sections of each 10-K, cut to a fixed length",
         },
     });
     let market = json!({
