@@ -218,7 +218,8 @@ pub struct Statement {
 const TAGS: &[(&str, &[&str])] = &[
     ("revenue", &["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet",
                   "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueGoodsNet"]),
-    ("net_income", &["NetIncomeLoss", "ProfitLoss"]),
+    // Target, for one, tags its net earnings only as what is available to common holders.
+    ("net_income", &["NetIncomeLoss", "ProfitLoss", "NetIncomeLossAvailableToCommonStockholdersBasic"]),
     ("cost_of_revenue", &["CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfGoodsSold"]),
     ("gross_profit", &["GrossProfit"]),
     ("operating_income", &["OperatingIncomeLoss"]),
@@ -369,22 +370,43 @@ pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
                 .push("total_debt: summed from its tagged parts".into());
         }
     }
-    for (rank, (taxonomy, tag)) in SHARE_TAGS.iter().enumerate() {
-        if let Some((date, shares, classes)) =
-            shares_in_filing(facts, taxonomy, tag, &filing.accession)
-        {
-            out.shares = Some(shares);
-            out.share_date = date;
-            if rank > 0 {
-                out.notes
-                    .push(format!("shares: read from {tag}, not the cover page"));
-            }
-            if classes > 1 {
-                out.notes
-                    .push(format!("shares: {classes} share classes added up"));
-            }
-            break;
+    // The cover page first. A count that is not positive is not a count, and one more than
+    // three times off the year's average in the same filing has a misplaced scale: the
+    // average is restated for splits, so it agrees with the cover.
+    let found: Vec<(&str, (String, f64, usize))> = SHARE_TAGS
+        .iter()
+        .filter_map(|(taxonomy, tag)| {
+            let count = shares_in_filing(facts, taxonomy, tag, &filing.accession)?;
+            Some((*tag, count))
+        })
+        .collect();
+    let average = (found.iter())
+        .find(|(tag, _)| *tag == "WeightedAverageNumberOfSharesOutstandingBasic")
+        .map(|(_, (_, shares, _))| *shares)
+        .filter(|shares| *shares > 0.0);
+    for (tag, (date, shares, classes)) in found {
+        let off = average.is_some_and(|avg| !(avg / 3.0..=avg * 3.0).contains(&shares));
+        if shares <= 0.0 || off {
+            let why = if shares <= 0.0 {
+                "not a count"
+            } else {
+                "over three times off the year's average"
+            };
+            out.notes
+                .push(format!("shares: {tag} gives {shares:.0}, {why}; not used"));
+            continue;
         }
+        out.shares = Some(shares);
+        out.share_date = date;
+        if tag != SHARE_TAGS[0].1 {
+            out.notes
+                .push(format!("shares: read from {tag}, not the cover page"));
+        }
+        if classes > 1 {
+            out.notes
+                .push(format!("shares: {classes} share classes added up"));
+        }
+        break;
     }
     out
 }
@@ -626,6 +648,63 @@ pub(crate) mod tests {
                 .notes
                 .contains(&"shares: 2 share classes added up".to_string())
         );
+    }
+
+    /// Two errors seen in real filings: a cover count a thousand times too large (Qualcomm,
+    /// FY2011) and a cover count of zero (AT&T, FY2010). The year's average count in the
+    /// same filing decides.
+    #[test]
+    fn share_counts_that_cannot_be_right_are_not_used() {
+        let mut facts = facts();
+        let rows = [
+            year("2022-12-31", 1_100.0, "A22"),
+            year("2023-12-31", 2_900.0, "A23"),
+        ];
+        facts["facts"]["us-gaap"]["WeightedAverageNumberOfSharesOutstandingBasic"] =
+            json!({"units": {"shares": rows}});
+        let cover = facts
+            .pointer_mut("/facts/dei/EntityCommonStockSharesOutstanding/units/shares")
+            .and_then(Value::as_array_mut)
+            .unwrap();
+        cover[0]["val"] = json!(1_000_000.0); // A22: a thousand times its real count
+        cover[1]["val"] = json!(0.0); // A23: no count at all
+        let filings = annual_filings(&[submissions()]);
+        let (first, second) = (
+            statement(&facts, &filings[0]),
+            statement(&facts, &filings[1]),
+        );
+        assert_eq!(
+            (first.shares, second.shares),
+            (Some(1_100.0), Some(2_900.0))
+        );
+        let said = format!("{:?} {:?}", first.notes, second.notes);
+        assert!(said.contains("EntityCommonStockSharesOutstanding gives 1000000, over three times off the year's average; not used"), "{said}");
+        assert!(
+            said.contains("EntityCommonStockSharesOutstanding gives 0, not a count; not used"),
+            "{said}"
+        );
+        // Untouched, the cover count stands: 3,000 is within three times of 2,900.
+        let mut fine = facts.clone();
+        fine["facts"]["dei"]["EntityCommonStockSharesOutstanding"]["units"]["shares"][1]["val"] =
+            json!(3_000.0);
+        assert_eq!(statement(&fine, &filings[1]).shares, Some(3_000.0));
+    }
+
+    #[test]
+    fn net_income_may_be_what_is_available_to_common_holders() {
+        let mut facts = facts();
+        let gaap = facts["facts"]["us-gaap"].as_object_mut().unwrap();
+        let income = gaap.remove("NetIncomeLoss").unwrap();
+        gaap.insert(
+            "NetIncomeLossAvailableToCommonStockholdersBasic".into(),
+            income,
+        );
+        let filings = annual_filings(&[submissions()]);
+        let stated = statement(&facts, &filings[1]);
+        assert_eq!(stated.this.get("net_income"), Some(&12.0));
+        let fallback =
+            "net_income: read from the tag NetIncomeLossAvailableToCommonStockholdersBasic";
+        assert!(stated.notes.contains(&fallback.to_string()));
     }
 
     #[test]
