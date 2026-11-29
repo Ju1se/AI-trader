@@ -246,6 +246,7 @@ async fn a_data_folder_is_built_from_cached_answers_and_runs_like_any_other() {
         &view,
         &as_of,
         (&s.specialists, &s.committee),
+        None,
     )
     .unwrap();
     again.sort_by(|a, b| a.ticker.cmp(&b.ticker)); // the store keeps them by ticker

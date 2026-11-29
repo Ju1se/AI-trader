@@ -318,6 +318,20 @@ impl UntrustedFiling {
     /// do not count. This is a word rule, not understanding: a sentence it misreads is
     /// possible.
     pub fn states_term_ci(&self, term: &str) -> bool {
+        self.sentence_stating(term).is_some()
+    }
+
+    /// Whether `quote` is in the text, compared the way a person compares two passages:
+    /// case, runs of white space, curly quotes and the escapes of [`Self::to_xml_envelope`]
+    /// do not matter. A model quotes from the envelope; this checks it read what it says.
+    pub fn contains_quote(&self, quote: &str) -> bool {
+        let quote = normalized(quote);
+        !quote.is_empty() && normalized(&self.content).contains(&quote)
+    }
+
+    /// The first sentence that states `term` (see [`Self::states_term_ci`]), as written.
+    pub fn sentence_stating(&self, term: &str) -> Option<&str> {
+        const ENDS: [char; 5] = ['.', ';', '!', '?', '\n'];
         // Words that deny the term, then words that only make it possible.
         const NEGATIONS: [&str; 17] = [
             "no",
@@ -338,24 +352,76 @@ impl UntrustedFiling {
             "could",
             "would",
         ];
+        // Lower-casing ASCII keeps every byte where it was, so positions carry over.
         let (text, term) = (self.content.to_ascii_lowercase(), term.to_ascii_lowercase());
-        text.match_indices(&term).any(|(at, _)| {
+        text.match_indices(&term).find_map(|(at, _)| {
             let before = &text[..at];
-            let sentence = before
-                .rfind(['.', ';', '!', '?', '\n'])
-                .map_or(0, |end| end + 1);
-            let negated = before[sentence..]
+            let start = before.rfind(ENDS).map_or(0, |end| end + 1);
+            let negated = before[start..]
                 .split(|c: char| !c.is_alphanumeric() && c != '\'')
                 .filter(|word| !word.is_empty())
                 .rev()
                 .take(5)
                 .any(|word| NEGATIONS.contains(&word) || word.ends_with("n't"));
-            !negated
+            let end = text[at..].find(ENDS).map_or(text.len(), |end| at + end + 1);
+            (!negated).then(|| self.content[start..end].trim())
         })
     }
+}
+
+/// Lower case, straight quotes, the envelope's escapes undone, white space collapsed.
+fn normalized(text: &str) -> String {
+    let unescaped = (text.replace("&lt;", "<").replace("&gt;", ">")).replace("&amp;", "&");
+    let straight: String = unescaped
+        .chars()
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' => '\'',
+            '\u{201C}' | '\u{201D}' => '"',
+            c => c,
+        })
+        .collect();
+    let words: Vec<&str> = straight.split_whitespace().collect();
+    words.join(" ").to_lowercase()
 }
 
 /// Rounded to four decimals, the precision every score and weight is reported in.
 pub fn round4(x: f64) -> f64 {
     (x * 10_000.0).round() / 10_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filing(content: &str) -> UntrustedFiling {
+        let period = PeriodEndDate::new("2025-12-31").unwrap();
+        let filed = FilingDate::new("2026-02-10").unwrap();
+        UntrustedFiling::new("R1", "AAA", "SEC_EDGAR_10K", period, filed, content).unwrap()
+    }
+
+    /// A model quotes from the escaped envelope, and may straighten quotes or re-wrap lines.
+    #[test]
+    fn a_quote_is_found_however_it_was_copied() {
+        let f =
+            filing("Management\u{2019}s conclusion:  controls\nwere not effective. R&D <rose>.");
+        assert!(f.contains_quote("management's conclusion: controls were not effective."));
+        assert!(f.contains_quote("R&amp;D &lt;rose&gt;."));
+        assert!(!f.contains_quote("controls were effective"));
+        assert!(!f.contains_quote("   "));
+    }
+
+    #[test]
+    fn the_sentence_that_states_a_term_is_the_one_returned() {
+        let text = "We assessed the risk that a material weakness exists. During the year we \
+                    identified a material weakness in revenue controls. It was remediated.";
+        let f = filing(text);
+        assert_eq!(
+            f.sentence_stating("material weakness"),
+            Some("During the year we identified a material weakness in revenue controls.")
+        );
+        assert_eq!(
+            filing("No material weakness was found.").sentence_stating("material weakness"),
+            None
+        );
+    }
 }

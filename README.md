@@ -96,6 +96,18 @@ cargo run -p trade-server --bin trade -- backtest --root /tmp/edgar
 
 在 Colab 上:笔记本第 6 节从 Colab 密钥 `SEC_CONTACT` 读联系方式,数据放在你的 Google Drive 上,换运行时后缓存还在。
 
+## 模型来当专家
+
+只研究、不下单的任务里,三个专家可以由模型来读年报原文:模型只说原文里写了哪些事项确有其事,每一条抄一句原句;代码核对原句确实在那份年报里,再按原来的公式算分、定否决。调仓任务永远用关键词。
+
+```bash
+cargo run -p trade-server --bin trade -- research --root /tmp/edgar --model-url http://127.0.0.1:11434/v1 --reader-model qwen3:8b
+```
+
+- 报告里同时有模型读的和关键词读的两份结论(`baseline`),台账里两份选股并排;关键词报了、模型没报的负面事项列在未决假设里。
+- 读过的回答存在数据目录的 `readings.jsonl`,同一份年报每个模型只读一次。
+- 换模型之前先量:`trade read-check --root /tmp/edgar [--model-url ... --reader-model M]` 用关键词和模型各读 40 份年报,和 `fixtures/reading_labels.jsonl` 的人工标注比准确率和召回,并列出没标过的。
+
 ## 失败场景
 
 `notebooks/scenarios.py` 通过接口跑两个成功案例(调仓,和只研究、不下单)和十三个对抗案例:人否决、批准过期、违反规则的要求(包括下完单再下一次)、资料里的提示注入、请求不完整、券商出错、运行超时后负责人加额度或没人管。每个场景按系统状态判定,并统计被拒、人否决、改正的次数和每个完成任务的成本。要在一个刚启动的服务上跑,先固定规则,再接模型,两边比较:

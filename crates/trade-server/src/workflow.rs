@@ -8,21 +8,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use trade_adapters::{FixtureMarket, PaperBroker};
+use trade_adapters::{FixtureMarket, PaperBroker, ScopedView};
 use trade_core::{
     ActionIntentRecord, ActionIntentStatus, ApprovalId, ApprovalRecord, ApprovalStatus, AsOfDate,
-    Completeness, CostEntry, DeliveryManifest, GateError, HandoffPackage, IdempotencyKey,
-    PitMarketSource, PitSecuritySnapshot, Plan, PortfolioActionPayload, PreDispatchError, RiskTier,
-    TaskContract, TaskId, TaskRecord, TaskState, TaskTypeConfig, TimeoutAction, TransitionError,
-    UsdCents, WaitMetadata, sha256_hex,
+    CommitteeDecision, Completeness, CostEntry, DeliveryManifest, GateError, HandoffPackage,
+    IdempotencyKey, PitMarketSource, PitSecuritySnapshot, Plan, PortfolioActionPayload,
+    PreDispatchError, ReaderKind, ResearchReport, RiskTier, TaskContract, TaskId, TaskRecord,
+    TaskState, TaskTypeConfig, TimeoutAction, TransitionError, UsdCents, WaitMetadata, sha256_hex,
 };
 use trade_gate::{DispatchResult, GRANTABLE_LIMITS, GateOutcome, GateRequest, run};
 use trade_quant::{QuantSecurityResult, score_pit_universe};
-use trade_research::{TargetPortfolio, candidates, research_report, review};
+use trade_research::{TargetPortfolio, candidates, omissions, research_report, review};
 use trade_store::{MemoryItem, Store};
 
-use crate::agent::AgentModel;
+use crate::agent::{AgentModel, cents_up};
 use crate::config::Strategy;
+use crate::reader::ReaderModel;
 use crate::tools::{
     CreateDraft, DRAFT_TOOL, ORDER_TOOL, READ_FILINGS, READ_MARKET, ReadPit, SubmitOrders,
     action_key, done_steps, invalid_citations, limit_breaches, unofficial_citations,
@@ -128,6 +129,8 @@ pub struct Harness {
     broker_api_key: Option<String>,
     /// The model that proposes each action. Without one, ACT follows fixed rules.
     pub agent: Option<AgentModel>,
+    /// The model that reads for the specialists of a task type that asks for one.
+    pub reader: Option<ReaderModel>,
 }
 
 fn not_now(task: &TaskRecord, to: &'static str) -> GateError {
@@ -192,6 +195,7 @@ impl Harness {
             task_types,
             broker_api_key,
             agent: None,
+            reader: None,
         })
     }
 
@@ -231,6 +235,12 @@ impl Harness {
     /// Let `agent` propose every action from now on.
     pub fn with_agent(mut self, agent: AgentModel) -> Self {
         self.agent = Some(agent);
+        self
+    }
+
+    /// Let `reader` read for the specialists of task types that read with a model.
+    pub fn with_reader(mut self, reader: ReaderModel) -> Self {
+        self.reader = Some(reader);
         self
     }
 
@@ -569,23 +579,60 @@ impl Harness {
         let (params, strategy) = (&self.strategy.research, &self.strategy);
         let (snapshots, quant) = self.screen(contract)?;
         let examine = candidates(&quant, params.max_candidates, &params.audit_tickers);
-        let view = self
-            .market
-            .view(
-                task.authorized_markets.clone(),
-                self.store.calibrations().await?,
-            )
-            .official(&params.official_sources);
+        let view = self.specialist_view(task).await?;
+        let as_of = &contract.as_of_date;
+        // Diagram 2 ROUTE: a task type that reads with a model has it read first; the
+        // formulas then run on what the code checked.
+        let reader = match (self.config_of(task).await?.reader, &self.reader) {
+            (ReaderKind::Keywords, _) | (_, None) => None,
+            (kind, Some(reader)) => Some((kind == ReaderKind::ModelNegatives, reader)),
+        };
+        let read = match reader {
+            Some((negatives_only, reader)) => Some(
+                (reader.read_all(
+                    &strategy.specialists,
+                    &view,
+                    as_of,
+                    &examine,
+                    negatives_only,
+                ))
+                .await
+                .map_err(GateError::External)?,
+            ),
+            None => None,
+        };
+        let panel = (&strategy.specialists, &strategy.committee);
+        let readings = read.as_ref().map(|(readings, _)| readings);
         let decisions = review(
             (&quant, &snapshots),
             &examine,
             &view,
-            &contract.as_of_date,
-            (&strategy.specialists, &strategy.committee),
+            as_of,
+            panel,
+            readings,
         )?;
-        for &ticker in &examine {
-            let cost = CostEntry::new("FRAME", "specialists", params.worker_cost, ticker);
-            self.store.record_cost(&task.task_id, &cost).await?;
+        match &read {
+            // The model is metered: one entry for the round, rounded up once.
+            Some((_, stats)) if stats.replies > 0 => {
+                let seconds: f64 = stats.seconds.iter().sum();
+                let note = format!(
+                    "{}: {} replies, {} kept from before, {} read by the keywords, {seconds:.0} s",
+                    readings.map_or("", |r| r.model.as_str()),
+                    stats.replies,
+                    stats.cached,
+                    stats.not_read
+                );
+                let cost = CostEntry::new("FRAME", "reader", cents_up(stats.usd), note);
+                self.store.record_cost(&task.task_id, &cost).await?;
+            }
+            Some(_) => {}
+            // The keyword specialists are not metered: a set cost for each one examined.
+            None => {
+                for &ticker in &examine {
+                    let cost = CostEntry::new("FRAME", "specialists", params.worker_cost, ticker);
+                    self.store.record_cost(&task.task_id, &cost).await?;
+                }
+            }
         }
         self.store
             .save_evaluations(&task.task_id, &decisions)
@@ -596,22 +643,80 @@ impl Harness {
         self.store.save(task, "committee_scored", "research").await
     }
 
+    /// The specialists' view: the task's markets, the current calibration, and the official
+    /// sources only.
+    async fn specialist_view(&self, task: &TaskRecord) -> Result<ScopedView, GateError> {
+        let calibrations = self.store.calibrations().await?;
+        let view = self
+            .market
+            .view(task.authorized_markets.clone(), calibrations);
+        Ok(view.official(&self.strategy.research.official_sources))
+    }
+
+    /// What the committee would hold given `decisions`, on the contract's date and capital.
+    fn committee_portfolio(
+        &self,
+        contract: &TaskContract,
+        decisions: &[CommitteeDecision],
+    ) -> Result<TargetPortfolio, GateError> {
+        let (_, quant) = self.screen(contract)?;
+        let quant_by_ticker: BTreeMap<String, QuantSecurityResult> =
+            quant.into_iter().map(|q| (q.ticker.clone(), q)).collect();
+        Ok(self.strategy.committee.build_target_weights(
+            decisions,
+            &quant_by_ticker,
+            contract.portfolio_capital,
+            contract.max_positions,
+        ))
+    }
+
+    /// The report a research task delivers. Read by a model, it carries the same research as
+    /// the keywords read it, recomputed now as the screen is, and what the keywords found
+    /// that the model did not report. Verification checks the stored, model-read one.
+    async fn research_delivery(
+        &self,
+        task: &TaskRecord,
+        contract: &TaskContract,
+        config: &TaskTypeConfig,
+    ) -> Result<ResearchReport, GateError> {
+        let decisions = self.store.evaluations(&task.task_id).await?;
+        let as_of = &contract.as_of_date;
+        let portfolio = self.committee_portfolio(contract, &decisions)?;
+        let mut report = research_report(&decisions, &portfolio, as_of);
+        if config.reader == ReaderKind::Keywords {
+            return Ok(report);
+        }
+        let model_read = (decisions.iter().flat_map(|d| &d.worker_outputs)).any(|o| {
+            (o.assumptions.iter())
+                .any(|a| a.starts_with("read_by:") && !a.starts_with("read_by:keywords:"))
+        });
+        // No model read: the report is the keywords' own, so there is nothing to set beside it.
+        if !model_read {
+            report.data_gaps.push("no_model_reading".into());
+            return Ok(report);
+        }
+        let (params, strategy) = (&self.strategy.research, &self.strategy);
+        let (snapshots, quant) = self.screen(contract)?;
+        let examine = candidates(&quant, params.max_candidates, &params.audit_tickers);
+        let view = self.specialist_view(task).await?;
+        let panel = (&strategy.specialists, &strategy.committee);
+        let keywords = review((&quant, &snapshots), &examine, &view, as_of, panel, None)?;
+        report
+            .open_hypotheses
+            .extend(omissions(&decisions, &keywords));
+        let baseline = self.committee_portfolio(contract, &keywords)?;
+        report.baseline = Some(Box::new(research_report(&keywords, &baseline, as_of)));
+        Ok(report)
+    }
+
     /// The committee's portfolio from the stored evaluations, and the draft payload for it.
     pub async fn proposal(
         &self,
         task_id: &TaskId,
     ) -> Result<(PortfolioActionPayload, TargetPortfolio), GateError> {
         let contract = self.contract(task_id).await?;
-        let (_, quant) = self.screen(&contract)?;
-        let quant_by_ticker: BTreeMap<String, QuantSecurityResult> =
-            quant.into_iter().map(|q| (q.ticker.clone(), q)).collect();
         let decisions = self.store.evaluations(task_id).await?;
-        let portfolio = self.strategy.committee.build_target_weights(
-            &decisions,
-            &quant_by_ticker,
-            contract.portfolio_capital,
-            contract.max_positions,
-        );
+        let portfolio = self.committee_portfolio(&contract, &decisions)?;
         let payload = PortfolioActionPayload {
             draft_id: format!("DRAFT-{task_id}"),
             as_of_date: contract.as_of_date,
@@ -684,10 +789,8 @@ impl Harness {
         let report = if config.writes() {
             None
         } else {
-            let (_, portfolio) = self.proposal(&task.task_id).await?;
-            let decisions = self.store.evaluations(&task.task_id).await?;
-            let as_of = &contract.as_of_date;
-            Some(Box::new(research_report(&decisions, &portfolio, as_of)))
+            let report = self.research_delivery(&task, &contract, &config).await?;
+            Some(Box::new(report))
         };
         let wait = WaitMetadata::new(
             &task.requester_id,

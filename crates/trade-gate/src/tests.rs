@@ -42,6 +42,7 @@ fn config(autonomy: AutonomyLevel) -> TaskTypeConfig {
         done_criteria: vec!["ok".into()],
         waits: Default::default(),
         plan: Vec::new(),
+        reader: Default::default(),
     }
 }
 

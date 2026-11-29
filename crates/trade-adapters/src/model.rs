@@ -47,6 +47,7 @@ pub struct ChatModel {
     endpoint: String,
     model: String,
     api_key: Option<String>,
+    max_tokens: u32,
 }
 
 impl ChatModel {
@@ -62,7 +63,15 @@ impl ChatModel {
             endpoint: format!("{}/chat/completions", base_url.trim_end_matches('/')),
             model: model.into(),
             api_key,
+            // Reasoning models think before they answer: leave room for both.
+            max_tokens: 4096,
         })
+    }
+
+    /// The same model with room for longer replies.
+    pub fn with_max_tokens(mut self, max_tokens: u32) -> Self {
+        self.max_tokens = max_tokens;
+        self
     }
 
     pub fn name(&self) -> &str {
@@ -75,8 +84,7 @@ impl ChatModel {
             "model": self.model,
             "messages": messages,
             "temperature": 0,
-            // Reasoning models think before they answer: leave room for both.
-            "max_tokens": 4096,
+            "max_tokens": self.max_tokens,
             "response_format": {"type": "json_object"},
         });
         let mut request = self.http.post(&self.endpoint).json(&body);

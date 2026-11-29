@@ -408,6 +408,8 @@ fn task_type_view(t: &TaskTypeConfig) -> Value {
         "allowed_tools": tools,
         "budget_limits": t.budget_limits,
         "done_criteria": t.done_criteria,
+        // Who reads the specialists' filings: the keywords, or a model the code checks.
+        "reader": t.reader.as_str(),
         "waits": t.waits,
         // The template. Whether a task may skip a step is decided when its contract is
         // pinned; the task's own plan says so.

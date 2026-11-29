@@ -162,6 +162,7 @@ pub fn evaluate(market: &FixtureMarket, strategy: &Strategy) -> Result<Value, St
             &view,
             date,
             (&s.specialists, &s.committee),
+            None, // history is never judged by a model: it has read what came next
         )
         .map_err(|e| e.0)?;
         let adv: BTreeMap<&str, f64> = scored

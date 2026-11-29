@@ -293,8 +293,9 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | `selection` | 委员会会持有的股票和权重(基点)。只是结论,不下单 |
 | `conclusions` | 每只审过的股票:`ticker`、`quant_score`、`consensus_score`、`dispersion`、`veto_reasons`(空表示能持有)。按共识分从高到低 |
 | `citations` | 专家引用的全部记录 |
-| `data_gaps` | 看不到的:`screened_not_examined:A,B`(只筛没审)、`X:no_filing_text`(没有申报原文)、`X:stale_financials`(财报过期) |
-| `open_hypotheses` | 没定论的:专家意见分歧大的,和专家的每一次否决。规则命中的原句有人核对之前,否决都算未决 |
+| `data_gaps` | 看不到的:`screened_not_examined:A,B`(只筛没审)、`X:no_filing_text`(没有申报原文)、`X:stale_financials`(财报过期)、`model_reading_fell_back_to_keywords:N`(模型没读成、改用关键词的次数)、`no_model_reading`(任务类型要模型读,但服务没配阅读模型) |
+| `open_hypotheses` | 没定论的:专家意见分歧大的,专家的每一次否决(规则命中的原句有人核对之前都算未决),以及模型读的时候关键词报了、模型没报的负面事项 |
+| `baseline` | 模型读年报时才有:同一天关键词读的完整报告,格式相同,供并排比较 |
 
 研究任务的验收标准是 `citations_pit_valid`(引用的记录当时已公开)和 `official_sources_only`(引用的申报都来自策略指定的官方来源)。它不建批准,不下单,`draft` 为空。
 
@@ -309,6 +310,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | `plan` | 计划模板:每一步的 `id`、`tool`、`depends_on`。一个任务能不能跳过某一步,在定合约时决定,见任务详情的 `plan` |
 | `budget_limits` | 上限:`max_turns`、`max_spend` 和 `reserved_close_spend`(分)、`max_wall_ms`(毫秒,每段运行时间)、`max_retries`、`max_consecutive_denials`、`max_reworks` |
 | `done_criteria` | 验收标准 |
+| `reader` | 谁读专家的年报原文:`keywords`(关键词)、`model`(模型读,代码核对原句)、`model_negatives`(模型只读负面事项)。只有不写东西的任务类型能用模型;调仓是 `keywords`,只研究的是 `model`,服务没配阅读模型时照旧用关键词 |
 | `waits` | 各种等待的期限(秒):`input_ttl_s`、`approval_ttl_s`、`settle_window_s`、`handoff_ack_ttl_s`、`limit_ttl_s`;以及 `approver_role`、`escalation_owner_id`、`backup_owner_id` |
 
 ## 实时事件

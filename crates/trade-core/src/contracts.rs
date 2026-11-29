@@ -151,6 +151,32 @@ pub struct TaskTypeConfig {
     /// not allowed stops the server.
     #[serde(default)]
     pub plan: Vec<PlanStep>,
+    /// Who reads the specialists' filings.
+    #[serde(default)]
+    pub reader: ReaderKind,
+}
+
+/// Who reads the specialists' filings (Diagram 2 ROUTE): the keyword rules, or a model whose
+/// findings the code checks before any formula uses them. Only a task type that changes
+/// nothing may use a model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReaderKind {
+    #[default]
+    Keywords,
+    Model,
+    /// The model reads only what went wrong; good signs are still found by the keywords.
+    ModelNegatives,
+}
+
+impl ReaderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Keywords => "keywords",
+            Self::Model => "model",
+            Self::ModelNegatives => "model_negatives",
+        }
+    }
 }
 
 /// How long each kind of wait may last, and who takes over when nobody acts.
@@ -203,6 +229,11 @@ impl TaskTypeConfig {
             )));
         }
         Plan::new(self.plan.clone())?;
+        if self.reader != ReaderKind::Keywords && self.writes() {
+            return Err(SchemaError(
+                "a task type that writes reads with the keywords only".into(),
+            ));
+        }
         self.budget_limits.validate()
     }
 
@@ -499,6 +530,10 @@ pub struct ResearchReport {
     pub data_gaps: Vec<String>,
     /// What it could not settle: claims a person, or a later record, should check.
     pub open_hypotheses: Vec<String>,
+    /// When a model read the filings: the same research as the keyword rules read it, for
+    /// side-by-side comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Box<ResearchReport>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

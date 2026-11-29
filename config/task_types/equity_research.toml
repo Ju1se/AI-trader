@@ -3,9 +3,13 @@
 # conclusions, citations, data gaps and open hypotheses. Nothing is drafted or placed, so
 # nothing waits for an approver. A version never changes once stored: to change a rule,
 # edit it here and bump `version`.
+#
+# The specialists' filings are read by a model when one is given (`--reader-model`), and
+# the report then sets the keywords' reading beside it (R5, Diagram 2 ROUTE and DELEGATE).
+# Only a task type that writes nothing may read with a model.
 
 task_type = "equity_research"
-version = "1.0.0"
+version = "1.1.0"
 shape_level = "MultiAgent"
 shape_rationale = "The rebalance's research on its own. Its reports, kept dated, are the forward record that later evidence for more autonomy, or for model specialists, is drawn from."
 autonomy_level = "Shadow"
@@ -14,6 +18,8 @@ done_criteria = [
     "citations_pit_valid",
     "official_sources_only",
 ]
+# keywords, model, or model_negatives (the model reads only what went wrong).
+reader = "model"
 
 # Reads only. Any other tool is refused, a draft or an order included.
 [allowed_tools]

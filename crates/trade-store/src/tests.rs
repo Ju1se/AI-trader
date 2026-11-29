@@ -45,6 +45,7 @@ fn config() -> TaskTypeConfig {
         done_criteria: vec!["weights_delivered".into()],
         waits: Default::default(),
         plan: Vec::new(),
+        reader: Default::default(),
     }
 }
 

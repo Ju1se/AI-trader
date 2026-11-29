@@ -104,12 +104,21 @@ impl ModelPrice {
     /// One reply's cost in whole cents, rounded up: the books keep whole cents, so a reply
     /// that costs anything is booked at a cent or more, and at most a cent above its cost.
     pub fn cents(&self, prompt_tokens: u64, completion_tokens: u64, seconds: f64) -> UsdCents {
+        cents_up(self.usd(prompt_tokens, completion_tokens, seconds))
+    }
+
+    /// One reply's cost in dollars, unrounded, for adding up many replies first.
+    pub fn usd(&self, prompt_tokens: u64, completion_tokens: u64, seconds: f64) -> f64 {
         let tokens = prompt_tokens as f64 * self.usd_per_mtok_prompt
             + completion_tokens as f64 * self.usd_per_mtok_completion;
-        let usd = tokens / 1e6 + seconds * self.usd_per_hour / 3_600.0;
-        // A whole number of cents stays itself, whatever the floating point does.
-        UsdCents::from_cents((usd * 100.0 - 1e-9).ceil().max(0.0) as i64)
+        tokens / 1e6 + seconds * self.usd_per_hour / 3_600.0
     }
+}
+
+/// Dollars in whole cents, rounded up. A whole number of cents stays itself, whatever the
+/// floating point does.
+pub fn cents_up(usd: f64) -> UsdCents {
+    UsdCents::from_cents((usd * 100.0 - 1e-9).ceil().max(0.0) as i64)
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,19 +130,19 @@ struct Proposal {
 
 /// The first JSON object in a reply. Models sometimes wrap it in prose or a code fence, and
 /// reasoning models may think aloud first (`<think>...</think>`); that part is skipped.
-fn parse(reply: &str) -> Result<Proposal, String> {
+pub(crate) fn json_object(reply: &str) -> Result<&str, String> {
     let reply = reply
         .rsplit_once("</think>")
         .map_or(reply, |(_, answer)| answer);
-    let (start, end) = (reply.find('{'), reply.rfind('}'));
-    let (Some(start), Some(end)) = (start, end) else {
-        return Err("no JSON object in the reply".into());
-    };
-    if end < start {
-        return Err("no JSON object in the reply".into());
+    match (reply.find('{'), reply.rfind('}')) {
+        (Some(start), Some(end)) if start <= end => Ok(&reply[start..=end]),
+        _ => Err("no JSON object in the reply".into()),
     }
+}
+
+fn parse(reply: &str) -> Result<Proposal, String> {
     let proposal: Proposal =
-        serde_json::from_str(&reply[start..=end]).map_err(|e| format!("bad JSON: {e}"))?;
+        serde_json::from_str(json_object(reply)?).map_err(|e| format!("bad JSON: {e}"))?;
     if proposal.tool.trim().is_empty() {
         return Err("the reply names no tool".into());
     }

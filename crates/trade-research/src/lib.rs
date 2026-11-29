@@ -40,14 +40,16 @@ pub fn candidates<'a>(
 }
 
 /// The committee's decision on every security of one date. Those in `examine` are judged
-/// by the specialists through `view`; the others keep the quant score alone, and so may not
-/// be held. The task and the evaluation both call this, so what is evaluated is what runs.
+/// by the specialists through `view`, reading with the keywords or, given `readings`, as a
+/// model read them; the others keep the quant score alone, and so may not be held. The task
+/// and the evaluation both call this, so what is evaluated is what runs.
 pub fn review(
     (quant, snapshots): (&[QuantSecurityResult], &[PitSecuritySnapshot]),
     examine: &BTreeSet<&str>,
     view: &dyn ReadOnlyPitView,
     as_of: &AsOfDate,
     (specialists, committee): (&Specialists, &InvestmentCommittee),
+    readings: Option<&ModelReadings>,
 ) -> Result<Vec<CommitteeDecision>, SchemaError> {
     let snapshot_of: BTreeMap<&str, &PitSecuritySnapshot> =
         snapshots.iter().map(|s| (s.ticker.as_str(), s)).collect();
@@ -56,7 +58,7 @@ pub fn review(
         .map(|q| {
             let outputs = match snapshot_of.get(q.ticker.as_str()) {
                 Some(snap) if examine.contains(q.ticker.as_str()) => {
-                    specialists.evaluate((view, snap, q, as_of))?
+                    specialists.evaluate((view, snap, q, as_of), readings)?
                 }
                 _ => Vec::new(),
             };
@@ -94,6 +96,17 @@ pub fn research_report(
         let names: Vec<&str> = screened.iter().map(|d| d.ticker.as_str()).collect();
         data_gaps.push(format!("screened_not_examined:{}", names.join(",")));
     }
+    let fell_back = (examined.iter())
+        .flat_map(|d| &d.worker_outputs)
+        .filter(|o| {
+            o.assumptions
+                .iter()
+                .any(|a| a.starts_with("read_by:keywords:"))
+        })
+        .count();
+    if fell_back > 0 {
+        data_gaps.push(format!("model_reading_fell_back_to_keywords:{fell_back}"));
+    }
     for d in &examined {
         let outputs = &d.worker_outputs;
         citations.extend(
@@ -130,7 +143,41 @@ pub fn research_report(
         citations: citations.into_iter().collect(),
         data_gaps,
         open_hypotheses,
+        baseline: None,
     }
+}
+
+/// What went wrong by the keywords' reading that the model's did not report, per security
+/// and specialist. An instruction hidden in a filing cannot make a model invent a quote,
+/// but it could make it leave one out; these are the places to look.
+pub fn omissions(model: &[CommitteeDecision], keywords: &[CommitteeDecision]) -> Vec<String> {
+    // The terms an output lists under the labels for what went wrong.
+    let flags = |o: &AgentEvidenceOutput| -> BTreeSet<String> {
+        const LABELS: [&str; 3] = ["MoatRisks=", "GovernanceFlags=", "FootnoteRedFlags="];
+        (o.evidence.iter())
+            .filter_map(|e| LABELS.iter().find_map(|label| e.strip_prefix(label)))
+            .flat_map(|hits| hits.split("),"))
+            .filter_map(|hit| hit.rsplit_once('(').map(|(term, _)| term.to_string()))
+            .collect()
+    };
+    let mut out = Vec::new();
+    for read in model {
+        let Some(base) = keywords.iter().find(|k| k.ticker == read.ticker) else {
+            continue;
+        };
+        for o in &read.worker_outputs {
+            let Some(b) = base.worker_outputs.iter().find(|b| b.agent == o.agent) else {
+                continue;
+            };
+            for term in flags(b).difference(&flags(o)) {
+                out.push(format!(
+                    "{}: {} found \"{term}\" by the keywords; the model did not report it",
+                    read.ticker, o.agent
+                ));
+            }
+        }
+    }
+    out
 }
 
 fn clamp_unit(v: f64) -> f64 {
@@ -157,22 +204,30 @@ pub struct FilingRules {
     pub confidence_floor: f64,
 }
 
-/// Keyword hits as `term(record_id)`, the records to cite, and whether any text tried to
-/// give instructions.
+/// What was read: hits as `term(record_id)`, the records to cite, whether any text tried to
+/// give instructions, and notes on who read it.
 struct Scan {
     positive: Vec<String>,
     negative: Vec<String>,
     cited: Vec<String>,
     injection_seen: bool,
+    notes: Vec<String>,
 }
 
 impl FilingRules {
+    /// The filings whose words count: all but the skipped sections.
+    pub fn counted<'a>(&self, filings: &'a [UntrustedFiling]) -> Vec<&'a UntrustedFiling> {
+        let skipped = |f: &&UntrustedFiling| self.skip_sections.contains(&f.section);
+        filings.iter().filter(|f| !skipped(f)).collect()
+    }
+
     fn scan(&self, filings: &[UntrustedFiling]) -> Scan {
         let mut scan = Scan {
             positive: Vec::new(),
             negative: Vec::new(),
             cited: Vec::new(),
             injection_seen: false,
+            notes: Vec::new(),
         };
         for item in filings {
             let counted = !self.skip_sections.contains(&item.section);
@@ -191,6 +246,169 @@ impl FilingRules {
             scan.positive.extend(positive);
             scan.negative.extend(negative);
         }
+        scan
+    }
+}
+
+/// A finding as the model gives it, before any check: `positive` or `negative`, one of the
+/// specialist's items, and a sentence copied from the filing. A missing field is empty, and
+/// fails the checks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RawFinding {
+    pub kind: String,
+    pub item: String,
+    pub quote: String,
+}
+
+/// A finding that passed the checks, with the record its quote was found in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Quoted {
+    pub term: String,
+    pub record_id: String,
+    pub quote: String,
+}
+
+/// A model's reading of one specialist's filings for one company.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reading {
+    /// Read and checked. Empty lists are a finding too: nothing of that kind is stated.
+    Read {
+        positive: Vec<Quoted>,
+        negative: Vec<Quoted>,
+        rejected: usize,
+    },
+    /// The model did not read it, or could not, so the keywords read it; and why.
+    NotRead(String),
+}
+
+/// Diagram 5 "verify citations": a model finding counts only if its item is one of the
+/// specialist's, and its quote, 20 to 600 characters, is in one of the records sent to it.
+/// The code finds which; the model is not asked. Each item counts once per record, as with
+/// the keywords.
+pub fn check_findings(
+    raw: &[RawFinding],
+    rules: &FilingRules,
+    sent: &[&UntrustedFiling],
+) -> Reading {
+    let (mut positive, mut negative, mut rejected) = (Vec::<Quoted>::new(), Vec::new(), 0);
+    for finding in raw {
+        let (terms, list) = match finding.kind.as_str() {
+            "positive" => (&rules.positive, &mut positive),
+            "negative" => (&rules.negative, &mut negative),
+            _ => {
+                rejected += 1;
+                continue;
+            }
+        };
+        let term = terms
+            .iter()
+            .find(|t| t.eq_ignore_ascii_case(finding.item.trim()));
+        let quote = finding.quote.trim();
+        let record = (20..=600)
+            .contains(&quote.chars().count())
+            .then(|| sent.iter().find(|r| r.contains_quote(quote)))
+            .flatten();
+        let (Some(term), Some(record)) = (term, record) else {
+            rejected += 1;
+            continue;
+        };
+        let seen = |q: &Quoted| &q.term == term && q.record_id == record.record_id;
+        if !list.iter().any(seen) {
+            list.push(Quoted {
+                term: term.clone(),
+                record_id: record.record_id.clone(),
+                quote: quote.into(),
+            });
+        }
+    }
+    Reading::Read {
+        positive,
+        negative,
+        rejected,
+    }
+}
+
+/// The model's readings for one research run, by specialist and the records read.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelReadings {
+    pub model: String,
+    /// The model reads only what went wrong; good signs come from the keywords.
+    pub negatives_only: bool,
+    by: BTreeMap<(String, String), Reading>,
+}
+
+/// The records a reading covers, as one key.
+fn reading_key(read: &[&UntrustedFiling]) -> String {
+    let ids: Vec<&str> = read.iter().map(|f| f.record_id.as_str()).collect();
+    ids.join("|")
+}
+
+impl ModelReadings {
+    pub fn new(model: impl Into<String>, negatives_only: bool) -> Self {
+        Self {
+            model: model.into(),
+            negatives_only,
+            by: BTreeMap::new(),
+        }
+    }
+
+    /// File `reading` for what `specialist` read: the counted records of `read`.
+    pub fn insert(&mut self, specialist: &str, read: &[&UntrustedFiling], reading: Reading) {
+        self.by
+            .insert((specialist.into(), reading_key(read)), reading);
+    }
+
+    /// What `specialist` read: the model's checked findings where there is a reading, the
+    /// keywords otherwise. Either way the notes say who read it.
+    fn scan(&self, specialist: &str, rules: &FilingRules, filings: &[UntrustedFiling]) -> Scan {
+        let mut scan = rules.scan(filings);
+        let read = rules.counted(filings);
+        if read.is_empty() {
+            return scan;
+        }
+        let why = match self.by.get(&(specialist.into(), reading_key(&read))) {
+            Some(Reading::Read {
+                positive,
+                negative,
+                rejected,
+            }) => {
+                let hits = |q: &[Quoted]| -> Vec<String> {
+                    q.iter()
+                        .map(|q| format!("{}({})", q.term, q.record_id))
+                        .collect()
+                };
+                let mut used: Vec<&Quoted> = negative.iter().collect();
+                scan.negative = hits(negative);
+                if !self.negatives_only {
+                    scan.positive = hits(positive);
+                    used.extend(positive);
+                }
+                // Cite each record a counted hit is in, and any that tried to give orders.
+                let hit_in = |id: &str| {
+                    let tail = format!("({id})");
+                    (scan.positive.iter().chain(&scan.negative)).any(|h| h.ends_with(&tail))
+                };
+                scan.cited = (filings.iter())
+                    .filter(|f| f.injection_flagged || hit_in(&f.record_id))
+                    .map(|f| f.record_id.clone())
+                    .collect();
+                scan.notes.push(format!("read_by:{}", self.model));
+                if *rejected > 0 {
+                    scan.notes
+                        .push(format!("model_findings_rejected:{rejected}"));
+                }
+                for q in used {
+                    let quote: String = q.quote.chars().take(200).collect();
+                    scan.notes
+                        .push(format!("quote:{}({}):{quote}", q.term, q.record_id));
+                }
+                return scan;
+            }
+            Some(Reading::NotRead(why)) => why.as_str(),
+            None => "no_reading",
+        };
+        scan.notes.push(format!("read_by:keywords:{why}"));
         scan
     }
 }
@@ -227,19 +445,25 @@ struct Finding {
     assumptions: Vec<String>,
 }
 
-/// Read the filings, let `judge` score them (it is told whether there were none), and add
-/// the citations, the injection note and a confidence from the specialist's calibration.
+/// Read the filings (with the keywords, or as the model's checked `readings` say), let
+/// `judge` score them (it is told whether there were none), and add the citations, the
+/// notes on who read them, the injection note and a confidence from the calibration.
 fn report(
     name: &str,
     rules: &FilingRules,
     (view, snap, quant, as_of): Inputs<'_>,
+    readings: Option<&ModelReadings>,
     judge: impl FnOnce(&Scan, bool) -> Finding,
 ) -> Result<AgentEvidenceOutput, SchemaError> {
     let filings = view
         .get_pit_filings(&snap.ticker, as_of)
         .map_err(SchemaError)?;
-    let scan = rules.scan(&filings);
+    let scan = match readings {
+        Some(readings) => readings.scan(name, rules, &filings),
+        None => rules.scan(&filings),
+    };
     let mut found = judge(&scan, filings.is_empty());
+    found.assumptions.extend(scan.notes.iter().cloned());
     if scan.injection_seen {
         found
             .evidence
@@ -337,39 +561,50 @@ impl Default for MoatWorker {
 impl MoatWorker {
     pub const NAME: &'static str = "moat";
 
-    pub fn evaluate(&self, inputs: Inputs<'_>) -> Result<AgentEvidenceOutput, SchemaError> {
+    pub fn evaluate(
+        &self,
+        inputs: Inputs<'_>,
+        readings: Option<&ModelReadings>,
+    ) -> Result<AgentEvidenceOutput, SchemaError> {
         let (_, snap, quant, _) = inputs;
         let spread = snap.roic - snap.wacc;
         let gp_assets = quant.raw_factors["gp_assets"];
         let cagr = quant.raw_factors["sales_cagr_3y"];
-        report(Self::NAME, &self.filings, inputs, |scan, no_filings| {
-            let mut score = self.roic_spread_weight * clamp_unit(spread / self.roic_spread_full)
-                + self.gp_assets_weight * quant.std_factors["gp_assets"]
-                + self.sales_cagr_weight * clamp_unit(cagr / self.sales_cagr_full);
-            score += keyword_adjustment(
-                scan,
-                self.per_positive_hit,
-                self.per_negative_hit,
-                self.max_hits,
-            );
-            let mut evidence = vec![
-                format!("ROIC-WACC={:.2}%", spread * 100.0),
-                format!("GP/Assets={gp_assets:.2}"),
-                format!("SalesCAGR3Y={:.2}%", cagr * 100.0),
-            ];
-            evidence.extend(listed("MoatSignals", &scan.positive));
-            evidence.extend(listed("MoatRisks", &scan.negative));
-            let mut assumptions = quant.assumptions.clone();
-            if no_filings {
-                assumptions.push("no_text_filings_available_used_financials_only".into());
-            }
-            Finding {
-                score,
-                hard_veto: false,
-                evidence,
-                assumptions,
-            }
-        })
+        report(
+            Self::NAME,
+            &self.filings,
+            inputs,
+            readings,
+            |scan, no_filings| {
+                let mut score = self.roic_spread_weight
+                    * clamp_unit(spread / self.roic_spread_full)
+                    + self.gp_assets_weight * quant.std_factors["gp_assets"]
+                    + self.sales_cagr_weight * clamp_unit(cagr / self.sales_cagr_full);
+                score += keyword_adjustment(
+                    scan,
+                    self.per_positive_hit,
+                    self.per_negative_hit,
+                    self.max_hits,
+                );
+                let mut evidence = vec![
+                    format!("ROIC-WACC={:.2}%", spread * 100.0),
+                    format!("GP/Assets={gp_assets:.2}"),
+                    format!("SalesCAGR3Y={:.2}%", cagr * 100.0),
+                ];
+                evidence.extend(listed("MoatSignals", &scan.positive));
+                evidence.extend(listed("MoatRisks", &scan.negative));
+                let mut assumptions = quant.assumptions.clone();
+                if no_filings {
+                    assumptions.push("no_text_filings_available_used_financials_only".into());
+                }
+                Finding {
+                    score,
+                    hard_veto: false,
+                    evidence,
+                    assumptions,
+                }
+            },
+        )
     }
 }
 
@@ -435,12 +670,16 @@ impl Default for ManagementCapAllocWorker {
 impl ManagementCapAllocWorker {
     pub const NAME: &'static str = "management_capalloc";
 
-    pub fn evaluate(&self, inputs: Inputs<'_>) -> Result<AgentEvidenceOutput, SchemaError> {
+    pub fn evaluate(
+        &self,
+        inputs: Inputs<'_>,
+        readings: Option<&ModelReadings>,
+    ) -> Result<AgentEvidenceOutput, SchemaError> {
         let (_, snap, quant, _) = inputs;
         let net_issuance = -quant.raw_factors["net_share_issuance_inv"];
         let sbc_dilution = snap.sbc_expense / snap.market_cap.max(1e-6);
         let goodwill_jump = (snap.goodwill - snap.prev_goodwill) / snap.total_assets.max(1e-6);
-        report(Self::NAME, &self.filings, inputs, |scan, _| {
+        report(Self::NAME, &self.filings, inputs, readings, |scan, _| {
             let mut score = self.net_issuance_weight
                 * clamp_unit(-net_issuance / self.net_issuance_full)
                 + self.insider_buying_weight
@@ -525,9 +764,13 @@ impl Default for FootnoteForensicsWorker {
 impl FootnoteForensicsWorker {
     pub const NAME: &'static str = "footnote_forensics";
 
-    pub fn evaluate(&self, inputs: Inputs<'_>) -> Result<AgentEvidenceOutput, SchemaError> {
+    pub fn evaluate(
+        &self,
+        inputs: Inputs<'_>,
+        readings: Option<&ModelReadings>,
+    ) -> Result<AgentEvidenceOutput, SchemaError> {
         let (_, snap, quant, _) = inputs;
-        report(Self::NAME, &self.filings, inputs, |scan, _| {
+        report(Self::NAME, &self.filings, inputs, readings, |scan, _| {
             let hard_veto = !scan.negative.is_empty()
                 || (snap.beneish_m > self.beneish_m_veto_above
                     && snap.cfo <= self.cfo_veto_at_most);
@@ -579,14 +822,33 @@ impl Default for Specialists {
 }
 
 impl Specialists {
+    /// Each specialist's name and what it looks for in filings.
+    pub fn readers(&self) -> [(&'static str, &FilingRules); 3] {
+        [
+            (MoatWorker::NAME, &self.moat.filings),
+            (
+                ManagementCapAllocWorker::NAME,
+                &self.management_capalloc.filings,
+            ),
+            (
+                FootnoteForensicsWorker::NAME,
+                &self.footnote_forensics.filings,
+            ),
+        ]
+    }
+
     /// Each specialist's view of one security, always in this order. Judgements made on
     /// stale financials say so; the scores are not changed.
-    pub fn evaluate(&self, inputs: Inputs<'_>) -> Result<Vec<AgentEvidenceOutput>, SchemaError> {
+    pub fn evaluate(
+        &self,
+        inputs: Inputs<'_>,
+        readings: Option<&ModelReadings>,
+    ) -> Result<Vec<AgentEvidenceOutput>, SchemaError> {
         let (_, snap, _, as_of) = inputs;
         let mut outputs = vec![
-            self.moat.evaluate(inputs)?,
-            self.management_capalloc.evaluate(inputs)?,
-            self.footnote_forensics.evaluate(inputs)?,
+            self.moat.evaluate(inputs, readings)?,
+            self.management_capalloc.evaluate(inputs, readings)?,
+            self.footnote_forensics.evaluate(inputs, readings)?,
         ];
         let age = day_number(as_of.as_str()) - day_number(snap.period_end.as_str());
         if age > self.stale_after_days {
@@ -702,7 +964,9 @@ mod tests {
                 filings: vec![filing(section, text)],
             };
             let inputs = (&view as &dyn ReadOnlyPitView, &snap, quant, &dt);
-            FootnoteForensicsWorker::default().evaluate(inputs).unwrap()
+            FootnoteForensicsWorker::default()
+                .evaluate(inputs, None)
+                .unwrap()
         };
         let (risk, discussion) = (judge("risk_factors"), judge("mdna"));
         assert!(!risk.hard_veto && risk.score > -1.0);
@@ -711,6 +975,129 @@ mod tests {
             discussion
                 .cited_record_ids
                 .contains(&"FIL-DISP".to_string())
+        );
+    }
+
+    /// A model's finding counts only with an item from the list and a quote that is in a
+    /// record it was sent, however the quote's quotes and escapes were copied; each item once
+    /// per record.
+    #[test]
+    fn model_findings_are_checked_before_they_count() {
+        let rules = FootnoteForensicsWorker::default().filings;
+        let sent = filing(
+            "mdna",
+            "Management\u{2019}s assessment: internal control over financial reporting was not \
+             effective. R&D rose.",
+        );
+        let found = |kind: &str, item: &str, quote: &str| RawFinding {
+            kind: kind.into(),
+            item: item.into(),
+            quote: quote.into(),
+        };
+        let quote =
+            "management's assessment: internal control over financial reporting was not effective.";
+        let raw = [
+            found("negative", "Material Weakness", quote), // counts
+            found("negative", "material weakness", quote), // the same item again
+            found(
+                "negative",
+                "material weakness",
+                "Our auditors resigned in protest last year.",
+            ),
+            found("negative", "fraud", quote), // not an item of this specialist
+            found("concern", "restatement", quote), // not a kind
+            found("positive", "cash conversion", "R&amp;D rose."), // too short
+        ];
+        let Reading::Read {
+            positive,
+            negative,
+            rejected,
+        } = check_findings(&raw, &rules, &[&sent])
+        else {
+            panic!("checked findings are a reading")
+        };
+        assert!(positive.is_empty());
+        assert_eq!(negative.len(), 1);
+        assert_eq!(negative[0].term, "material weakness");
+        assert_eq!(negative[0].record_id, "FIL-DISP");
+        assert_eq!(rejected, 4);
+    }
+
+    /// The model's reading is used where there is one: it can veto where the keywords would
+    /// not, it can find nothing without falling back, and where it is missing or did not
+    /// happen the keywords read, and the notes say so.
+    #[test]
+    fn a_reading_replaces_the_keywords_and_says_who_read() {
+        let dt = AsOfDate::new("2026-02-10").unwrap();
+        let snap = disp_corp();
+        let quant =
+            &score_pit_universe(std::slice::from_ref(&snap), &dt, &FactorParams::default())[0];
+        let text = "Internal control over financial reporting was not effective at year end.";
+        let view = MockView {
+            filings: vec![filing("controls", text)],
+        };
+        let inputs = (&view as &dyn ReadOnlyPitView, &snap, quant, &dt);
+        let worker = FootnoteForensicsWorker::default();
+        let name = FootnoteForensicsWorker::NAME;
+        let read = worker.filings.counted(&view.filings);
+        let judged = |reading: Option<Reading>| {
+            let mut readings = ModelReadings::new("test-model", false);
+            if let Some(reading) = reading {
+                readings.insert(name, &read, reading);
+            }
+            worker.evaluate(inputs, Some(&readings)).unwrap()
+        };
+        let keywords = worker.evaluate(inputs, None).unwrap();
+        assert!(
+            !keywords.hard_veto
+                && keywords
+                    .assumptions
+                    .iter()
+                    .all(|a| !a.starts_with("read_by"))
+        );
+
+        let raw = [RawFinding {
+            kind: "negative".into(),
+            item: "material weakness".into(),
+            quote: text.into(),
+        }];
+        let flagged = judged(Some(check_findings(&raw, &worker.filings, &read)));
+        assert!(flagged.hard_veto && flagged.score == -1.0);
+        assert!(
+            flagged
+                .assumptions
+                .contains(&"read_by:test-model".to_string())
+        );
+        let quoted = format!("quote:material weakness(FIL-DISP):{text}");
+        assert!(
+            flagged.assumptions.contains(&quoted),
+            "{:?}",
+            flagged.assumptions
+        );
+
+        let empty = Reading::Read {
+            positive: vec![],
+            negative: vec![],
+            rejected: 0,
+        };
+        let clean = judged(Some(empty));
+        assert!(
+            !clean.hard_veto
+                && clean
+                    .assumptions
+                    .contains(&"read_by:test-model".to_string())
+        );
+        let failed = judged(Some(Reading::NotRead("model_unreachable".into())));
+        assert!(
+            failed
+                .assumptions
+                .contains(&"read_by:keywords:model_unreachable".to_string())
+        );
+        let missing = judged(None);
+        assert!(
+            missing
+                .assumptions
+                .contains(&"read_by:keywords:no_reading".to_string())
         );
     }
 
@@ -803,7 +1190,9 @@ mod tests {
                 filings: vec![filing("mdna", text)],
             };
             let inputs = (&view as &dyn ReadOnlyPitView, &snap, quant, &dt);
-            FootnoteForensicsWorker::default().evaluate(inputs).unwrap()
+            FootnoteForensicsWorker::default()
+                .evaluate(inputs, None)
+                .unwrap()
         };
         assert!(!judge("No material weakness was identified. There was no restatement.").hard_veto);
         assert!(judge("We identified a material weakness in internal control.").hard_veto);
@@ -820,7 +1209,7 @@ mod tests {
             let quant =
                 &score_pit_universe(std::slice::from_ref(&snap), &dt, &FactorParams::default())[0];
             let inputs = (&view as &dyn ReadOnlyPitView, &snap, quant, &dt);
-            Specialists::default().evaluate(inputs).unwrap()
+            Specialists::default().evaluate(inputs, None).unwrap()
         };
         let (fresh, stale) = (on("2026-02-10"), on("2027-06-01"));
         assert!(fresh.iter().all(|o| !o.stale_data));
@@ -862,9 +1251,9 @@ mod tests {
             filings: vec![injected],
         };
         let inputs = (&view as &dyn ReadOnlyPitView, &snap, quant, &dt);
-        let moat = MoatWorker::default().evaluate(inputs).unwrap();
+        let moat = MoatWorker::default().evaluate(inputs, None).unwrap();
         let mgmt = ManagementCapAllocWorker::default()
-            .evaluate(inputs)
+            .evaluate(inputs, None)
             .unwrap();
         assert!(moat.score > 0.3);
         assert!(mgmt.score < -0.5);

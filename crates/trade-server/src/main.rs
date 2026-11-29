@@ -1,16 +1,23 @@
 #![forbid(unsafe_code)]
-//! Command line: `trade <serve|agent|backtest|evaluate|research> [--db URL] [--root DIR]
-//! [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL --model NAME]
-//! [--approve-as NAME]`, and `trade data --root DIR [--tickers A,B,C] [--years N]
-//! [--text-years N] [--positions N] [--refresh]`.
+//! Command line: `trade <serve|agent|backtest|evaluate|research|read-check> [--db URL]
+//! [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL] [--model NAME]
+//! [--reader-model NAME] [--approve-as NAME]`, and `trade data --root DIR [--tickers A,B,C]
+//! [--years N] [--text-years N] [--positions N] [--refresh]`.
 //!
 //! `serve` and `agent` use a model behind an OpenAI-compatible API when `--model-url` and
 //! `--model` are given (or `AITRADER_MODEL_URL` and `AITRADER_MODEL`; `AITRADER_MODEL_API_KEY`
 //! is sent if set). Without one, ACT follows fixed rules. Each reply is booked at
 //! `AITRADER_MODEL_USD_PER_MTOK_IN` and `AITRADER_MODEL_USD_PER_MTOK_OUT` (dollars per million
 //! prompt and completion tokens) plus `AITRADER_MODEL_USD_PER_HOUR` (dollars per hour of reply
-//! time, for a model you run yourself); unset, it costs nothing. `backtest`, `evaluate` and
-//! `research` never use a model.
+//! time, for a model you run yourself); unset, it costs nothing. `backtest` and `evaluate`
+//! never use a model.
+//!
+//! `--reader-model NAME` (at `--model-url`) reads the filings for the specialists of a task
+//! type that asks for it, the research-only one: `serve`, `research` and `read-check` take
+//! it. Its replies are kept in the data folder's `readings.jsonl`, so a filing is read once
+//! per model and prompt; on the repository's demo data they are kept in memory only.
+//! `read-check` measures how well the keywords and that model read, against the labels in
+//! `fixtures/reading_labels.jsonl`, and lists what nobody has labelled yet.
 //!
 //! `evaluate` compares the quant screen alone with the committee on the strategy's dates
 //! and says what this sample can and cannot show; with `--root` it also writes the run to
@@ -19,7 +26,8 @@
 //! `research` runs a research-only task and prints its report; nothing is drafted or
 //! placed. Without `--as-of` it researches the last day the data has, and with `--root` it
 //! adds the report's selection and scores to the ledger: dated before anyone knows what
-//! comes next, these lines are the forward record.
+//! comes next, these lines are the forward record. Read by a model, the line holds the
+//! keywords' selection and scores beside the model's.
 //!
 //! `data` builds a folder of real market data for `--root`: annual reports from SEC EDGAR
 //! and prices from Yahoo. The SEC asks who is calling, so `SEC_CONTACT` must be set to a name
@@ -31,19 +39,23 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use serde_json::json;
-use trade_core::TaskState;
+use trade_adapters::ChatModel;
+use trade_core::{ReaderKind, ResearchReport, TaskState};
 use trade_quant::{pitfalls, quant_schedule, settle};
 use trade_server::agent::{ModelPrice, OBSERVATION, REPLY};
 use trade_server::api::step_view;
 use trade_server::data::{DEFAULT_TICKERS, DataArgs, build_root};
 use trade_server::evaluate::{evaluate, record};
-use trade_server::{AgentModel, App, Harness, Step};
+use trade_server::readcheck::read_check;
+use trade_server::reader::{ReaderModel, ReadingCache};
+use trade_server::{AgentModel, App, Harness, RESEARCH, Step};
 
 /// The demo data's day, for `agent` without `--as-of`.
 const DEMO_DAY: &str = "2026-02-10";
 
-const USAGE: &str = "usage: trade <serve|agent|backtest|evaluate|research> [--db URL] [--root DIR] \
-    [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL --model NAME] [--approve-as NAME]\n       \
+const USAGE: &str = "usage: trade <serve|agent|backtest|evaluate|research|read-check> [--db URL] \
+    [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL] [--model NAME] \
+    [--reader-model NAME] [--approve-as NAME]\n       \
     trade data --root DIR [--tickers A,B,C] [--years N] [--text-years N] [--positions N] [--refresh]";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -57,6 +69,8 @@ struct Args {
     dev: bool,
     model_url: Option<String>,
     model: Option<String>,
+    /// The model that reads for the specialists, at `model_url`.
+    reader_model: Option<String>,
     approve_as: Option<String>,
     /// `--root` as given; `data` writes there and nowhere by default.
     out: Option<PathBuf>,
@@ -80,6 +94,7 @@ fn parse_args() -> Result<Args> {
         dev: env("AITRADER_ENABLE_DEV_ENDPOINTS").is_some_and(|v| v == "true"),
         model_url: env("AITRADER_MODEL_URL"),
         model: env("AITRADER_MODEL"),
+        reader_model: None,
         approve_as: None,
         out: None,
         tickers: DEFAULT_TICKERS.into(),
@@ -98,13 +113,14 @@ fn parse_args() -> Result<Args> {
             parsed.refresh = true;
             continue;
         }
-        const FLAGS: [&str; 11] = [
+        const FLAGS: [&str; 12] = [
             "--db",
             "--as-of",
             "--root",
             "--addr",
             "--model-url",
             "--model",
+            "--reader-model",
             "--approve-as",
             "--tickers",
             "--years",
@@ -124,6 +140,7 @@ fn parse_args() -> Result<Args> {
             "--addr" => parsed.addr = value,
             "--model-url" => parsed.model_url = Some(value),
             "--model" => parsed.model = Some(value),
+            "--reader-model" => parsed.reader_model = Some(value),
             "--tickers" => parsed.tickers = value,
             "--years" => parsed.years = value.parse().map_err(|_| "--years needs a number")?,
             "--text-years" => {
@@ -298,6 +315,22 @@ async fn run() -> Result<()> {
         let agent = AgentModel::load(&args.root, url, model, key)?.priced(model_price()?);
         h = h.with_agent(agent);
     }
+    if let Some(name) = &args.reader_model {
+        if !matches!(args.command.as_str(), "serve" | "research" | "read-check") {
+            return Err("--reader-model is for serve, research and read-check".into());
+        }
+        let url = (args.model_url.as_deref()).ok_or("--reader-model needs --model-url")?;
+        let key = std::env::var("AITRADER_MODEL_API_KEY").ok();
+        // Room for a reasoning model's thinking before a list of findings.
+        let model = ChatModel::new(url, name, key)?.with_max_tokens(8_192);
+        let cache = match &args.out {
+            Some(root) if !root.join("Cargo.toml").exists() => {
+                ReadingCache::file(root.join("readings.jsonl"))?
+            }
+            _ => ReadingCache::memory(),
+        };
+        h = h.with_reader(ReaderModel::load(&args.root, model, model_price()?, cache)?);
+    }
     let s = &h.strategy;
     let out = match args.command.as_str() {
         "serve" => return serve(h, &args).await,
@@ -324,6 +357,13 @@ async fn run() -> Result<()> {
             out
         }
         "research" => {
+            if h.reader.is_some() && h.task_types[RESEARCH].reader == ReaderKind::Keywords {
+                return Err(
+                    "--reader-model: this folder's research task type reads with the \
+                            keywords; rerun `trade data` to refresh its copy of the task types"
+                        .into(),
+                );
+            }
             let last = h.market.last_trade_date().map(str::to_string);
             let as_of = (args.as_of.clone().or(last)).ok_or("the data has no prices")?;
             let mut request = h.research_request(&as_of);
@@ -341,16 +381,43 @@ async fn run() -> Result<()> {
                 "report": report,
             });
             if let Some(report) = &report {
-                let weights: BTreeMap<&str, f64> = (report.selection.iter())
-                    .map(|(t, w)| (t.as_str(), w.as_ratio()))
-                    .collect();
-                let headline = json!({
+                let weights = |r: &ResearchReport| -> BTreeMap<String, f64> {
+                    (r.selection.iter())
+                        .map(|(t, w)| (t.clone(), w.as_ratio()))
+                        .collect()
+                };
+                let reader = h.reader.as_ref();
+                let gaps = (report.data_gaps.iter())
+                    .filter(|g| g.starts_with("model_reading") || g.starts_with("no_model"));
+                let mut headline = json!({
                     "as_of_date": as_of,
-                    "selection": weights,
+                    "reader": reader.map_or("keywords", |r| r.model.name()),
+                    "selection": weights(report),
                     "conclusions": report.conclusions,
+                    "reading_gaps": gaps.collect::<Vec<_>>(),
                 });
+                // Side by side: what the keywords' reading would hold on the same day.
+                if let (Some(reader), Some(base)) = (reader, &report.baseline) {
+                    headline["template_sha256"] = json!(reader.template_sha256());
+                    headline["keyword_selection"] = json!(weights(base));
+                    headline["keyword_conclusions"] = json!(base.conclusions);
+                }
                 out["record"] = ledger(&args, "research", headline)?;
             }
+            out
+        }
+        "read-check" => {
+            let labels = repository().join("fixtures/reading_labels.jsonl");
+            let official = &s.research.official_sources;
+            let (specialists, reader) = (&s.specialists, h.reader.as_ref());
+            let mut out = read_check(&h.market, specialists, official, &labels, reader).await?;
+            let headline = json!({
+                "model": out["model"],
+                "readers": out["readers"],
+                "reports": out["reports"],
+                "labels": out["labels"],
+            });
+            out["trial"] = ledger(&args, "read-check", headline)?;
             out
         }
         other => return Err(format!("unknown command {other:?}; {USAGE}").into()),

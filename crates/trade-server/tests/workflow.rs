@@ -640,6 +640,9 @@ async fn a_research_task_delivers_a_report_and_writes_nothing() {
             .data_gaps
             .contains(&"TRAP_CO:stale_financials".to_string())
     );
+    // The task type asks for a model, but none was given: the keywords read, and it says so.
+    assert!(report.data_gaps.contains(&"no_model_reading".to_string()));
+    assert!(report.baseline.is_none());
     // A specialist's veto stays open until its rule's hits are checked by hand.
     let trap = report
         .conclusions

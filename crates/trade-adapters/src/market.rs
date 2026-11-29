@@ -207,24 +207,42 @@ impl FixtureMarket {
                 .cmp(&a.filing_date)
                 .then_with(|| a.record_id.cmp(&b.record_id))
         });
-        visible
-            .into_iter()
-            .map(|f| {
-                let period_end = PeriodEndDate::new(&f.period_end).map_err(|e| e.0)?;
-                let filing_date = FilingDate::new(&f.filing_date).map_err(|e| e.0)?;
-                UntrustedFiling::new(
-                    &f.record_id,
-                    &f.ticker,
-                    &f.source,
-                    period_end,
-                    filing_date,
-                    &f.content,
-                )
-                .map(|filing| filing.in_section(&f.section))
-                .map_err(|e| e.0)
-            })
+        visible.into_iter().map(untrusted).collect()
+    }
+
+    /// Every report from one of `sources`, as its sections, oldest first: what was filed
+    /// together by one company on one day. For measuring how well a reader reads.
+    pub fn reports(&self, sources: &[String]) -> Result<Vec<Vec<UntrustedFiling>>, String> {
+        let mut by: BTreeMap<(&str, &str), Vec<&Filing>> = BTreeMap::new();
+        for f in self
+            .0
+            .filings
+            .iter()
+            .filter(|f| sources.contains(&f.source))
+        {
+            by.entry((f.filing_date.as_str(), f.ticker.as_str()))
+                .or_default()
+                .push(f);
+        }
+        by.into_values()
+            .map(|report| report.into_iter().map(untrusted).collect())
             .collect()
     }
+}
+
+fn untrusted(f: &Filing) -> Result<UntrustedFiling, String> {
+    let period_end = PeriodEndDate::new(&f.period_end).map_err(|e| e.0)?;
+    let filing_date = FilingDate::new(&f.filing_date).map_err(|e| e.0)?;
+    UntrustedFiling::new(
+        &f.record_id,
+        &f.ticker,
+        &f.source,
+        period_end,
+        filing_date,
+        &f.content,
+    )
+    .map(|filing| filing.in_section(&f.section))
+    .map_err(|e| e.0)
 }
 
 /// One snapshot row: the security's name and delisting, the financials' market, industry
