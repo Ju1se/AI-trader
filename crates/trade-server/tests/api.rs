@@ -111,14 +111,23 @@ async fn health_needs_no_identity_but_tasks_do() {
     assert_eq!(body["error"]["code"], "missing_identity");
 }
 
-/// The task type as the frontend and the scenario script read it: limits, waits, tiers and
-/// the plan template, in stable codes.
+/// The task types as the frontend and the scenario script read them: limits, waits, tiers
+/// and the plan template, in stable codes.
 #[tokio::test]
 async fn the_task_type_shows_its_rules_and_plan() {
     let (_, router) = app(false).await;
     let (status, body) = call(&router, "GET", "/v1/task-types", None, None).await;
     assert_eq!(status, StatusCode::OK);
-    let t = &body[0];
+    let of = |name: &str| {
+        let mut types = body.as_array().unwrap().iter();
+        types.find(|t| t["task_type"] == name).unwrap().clone()
+    };
+    // Research reads and writes nothing.
+    let research = of("equity_research");
+    assert_eq!(research["autonomy_level"], "SHADOW");
+    let tiers = research["allowed_tools"].as_object().unwrap();
+    assert!(tiers.values().all(|tier| tier == "R0" || tier == "R1"));
+    let t = of("value_committee_rebalance");
     assert_eq!(t["autonomy_level"], "PER_ACTION_APPROVAL");
     assert_eq!(t["allowed_tools"]["submit_paper_orders"], "R3");
     assert_eq!(t["waits"]["limit_ttl_s"], 14_400);
@@ -131,6 +140,37 @@ async fn the_task_type_shows_its_rules_and_plan() {
         .collect();
     assert_eq!(plan, ["research", "draft", "orders"]);
     assert_eq!(t["plan"][2]["depends_on"], json!(["draft"]));
+}
+
+/// A research task through the API: it names its type, runs to delivery without asking
+/// anyone, and its delivery carries the report. A type that does not exist is refused.
+#[tokio::test]
+async fn a_research_task_is_delivered_with_its_report() {
+    let (_, router) = app(false).await;
+    let mut body = new_task(Some("2026-02-10"));
+    body["task_type"] = json!("equity_research");
+    let (status, created) = call(&router, "POST", "/v1/tasks", Some("alice"), Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["task"]["task_type"], "equity_research");
+    let id = created["task"]["id"].as_str().unwrap().to_string();
+    let advanced = advance(&router, &id).await;
+    assert_eq!(advanced["step"]["kind"], "delivered", "{advanced}");
+    let path = format!("/v1/tasks/{id}");
+    let (_, task) = call(&router, "GET", &path, Some("alice"), None).await;
+    assert_eq!(state(&task), "SETTLING");
+    let report = &task["delivery"]["report"];
+    assert_eq!(report["selection"]["CAT_IND"], 3500, "{task}");
+    assert!(
+        report["open_hypotheses"]
+            .as_array()
+            .is_some_and(|h| !h.is_empty())
+    );
+
+    let mut unknown = new_task(Some("2026-02-11"));
+    unknown["task_type"] = json!("day_trading");
+    let (status, err) = call(&router, "POST", "/v1/tasks", Some("alice"), Some(unknown)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(err["error"]["code"], "task_type_not_found");
 }
 
 #[tokio::test]

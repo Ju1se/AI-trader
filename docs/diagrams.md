@@ -124,7 +124,7 @@ flowchart TB
   Q -->|"缺调仓日或资金、日期不合法<br/>市场越权、持仓数为 0"| ASK["问发起人<br/>状态改为等回答"]
   ASK -->|"答复"| C
   ASK -.->|"到期没答"| ESC(["转人工"])
-  PIN --> D["DECOMPOSE<br/>按任务类型的计划模板<br/>research、draft、orders 依次排开<br/>合约允许时,不可逆的 R3 步骤可以跳过"]
+  PIN --> D["DECOMPOSE<br/>按任务类型的计划模板排开步骤<br/>调仓:research、draft、orders<br/>只研究:research 一步<br/>合约允许时,不可逆的 R3 步骤可以跳过"]
   D --> GO(["进入执行循环"])
   GO --> RS["research 步骤<br/>RETRIEVE 只读调仓日已公开的数据<br/>DELEGATE 专家只拿授权市场的只读视图<br/>意见带引用存库,委员会汇总"]
   RS --> GT["闸门第 5 道管顺序<br/>写操作要等计划里这一步就绪<br/>被跳过的步骤不再接受"]
@@ -385,7 +385,7 @@ sequenceDiagram
 ```mermaid
 flowchart TB
   V{"VERIFY 结果验收<br/>代码逐条核对完成标准<br/>只读库、行情和券商"}
-  V -->|"逐条达标,计划走完"| D["DELIVER<br/>完整交付,附清单"]
+  V -->|"逐条达标,计划走完"| D["DELIVER<br/>完整交付,附清单<br/>只研究的任务附研究报告"]
   V -->|"逐条达标,但有步骤被否决跳过<br/>或因触上限停下"| DP["DELIVER<br/>部分交付,标出缺口"]
   V -.->|"未达标,返工次数没用完"| BACK(["回执行循环返工"])
   V -.->|"返工用完仍未达标"| HUMAN(["转人工"])
@@ -396,7 +396,7 @@ flowchart TB
   DONE -.->|"事后发现不对"| REOPEN(["重开<br/>再完成时只算一次"])
 
   subgraph LEDGER["成本台账,每个任务一份"]
-    L1["接口和工具成本<br/>专家每只 3 美分,券商每次 1 美分,验收 1 美分<br/>模型调用现在记 0"]
+    L1["接口和工具成本<br/>专家每只 3 美分,券商每次 1 美分,验收 1 美分<br/>模型每次回答按 token 单价或用时费率,向上取整到一分"]
     L2["人工分钟数<br/>现在只记验收时的复核时间"]
   end
   LOOP(["执行循环每一轮"]) -.-> L1
@@ -561,7 +561,7 @@ erDiagram
   DELIVERY {
     string task_id PK
     string completeness
-    json manifest_json "逐条验收结果、缺口、权重"
+    json manifest_json "逐条验收结果、缺口、权重;研究任务另有研究报告"
   }
   HANDOFF {
     string task_id PK

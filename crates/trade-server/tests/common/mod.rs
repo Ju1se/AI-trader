@@ -6,7 +6,9 @@ use std::path::PathBuf;
 
 use trade_adapters::{FixtureMarket, PaperBroker};
 use trade_core::{TaskId, TaskTypeConfig};
-use trade_server::{Harness, PAPER_BROKER_KEY, Step, Strategy, TaskRequest, load_task_types};
+use trade_server::{
+    Harness, PAPER_BROKER_KEY, REBALANCE, Step, Strategy, TaskRequest, load_task_types,
+};
 use trade_store::Store;
 
 pub fn root() -> PathBuf {
@@ -17,8 +19,8 @@ pub async fn harness() -> Harness {
     Harness::open(&root(), ":memory:").await.unwrap()
 }
 
-/// A harness on `db` with the given broker, whose task type is first changed by `tweak`
-/// and registered as a new version, as a real change would be.
+/// A harness on `db` with the given broker, whose rebalance task type is first changed by
+/// `tweak` and registered as a new version, as a real change would be.
 pub async fn harness_on(
     db: &str,
     broker: PaperBroker,
@@ -28,7 +30,12 @@ pub async fn harness_on(
     let root = root();
     let strategy = Strategy::load(root.join("config/strategy.toml")).unwrap();
     let mut task_types = load_task_types(root.join("config/task_types")).unwrap();
-    tweak(&mut task_types[0]);
+    tweak(
+        task_types
+            .iter_mut()
+            .find(|t| t.task_type == REBALANCE)
+            .unwrap(),
+    );
     let market = FixtureMarket::load(root.join("fixtures/market.json")).unwrap();
     let store = Store::connect(db).await.unwrap();
     let key = api_key.map(str::to_string);
@@ -48,6 +55,7 @@ pub async fn harness_with(tweak: impl FnOnce(&mut TaskTypeConfig)) -> Harness {
 
 pub fn request(as_of: &str, orders_optional: bool) -> TaskRequest {
     TaskRequest {
+        task_type: None,
         goal: format!("rebalance for {as_of}"),
         as_of_date: Some(as_of.into()),
         markets: Some(vec!["US".into()]),
@@ -70,6 +78,15 @@ pub async fn start_with(h: &Harness, as_of: &str, orders_optional: bool) -> Task
 
 pub async fn start(h: &Harness, as_of: &str) -> TaskId {
     start_with(h, as_of, true).await
+}
+
+/// ADMIT and FRAME a research-only task for `as_of`.
+pub async fn start_research(h: &Harness, as_of: &str) -> TaskId {
+    let mut request = h.research_request(as_of);
+    request.trigger_key = Some(format!("research-{as_of}"));
+    let (task, _) = h.start("pm_alice", "test", &request).await.unwrap();
+    assert_eq!(task.state().code(), "RUNNING");
+    task.task_id
 }
 
 /// Decide the pending approval as `approver_bob`, then advance.

@@ -32,30 +32,83 @@ pub const OBSERVATION: &str = "agent.observation";
 const WINDOW: usize = 16;
 /// How much of one filing the model sees.
 const FILING_CHARS: usize = 1_500;
+/// The instructions for a task type that has none of its own: `prompts/agent.md`.
+const DEFAULT_PROMPT: &str = "agent";
 
-/// The model and its standing instructions.
+/// The model, its standing instructions, and what its replies cost.
 #[derive(Clone)]
 pub struct AgentModel {
     pub model: ChatModel,
-    pub instructions: String,
+    /// By task type, from `prompts/<task type>.md`.
+    pub instructions: BTreeMap<String, String>,
+    pub price: ModelPrice,
 }
 
 impl AgentModel {
-    /// The model at `base_url` (OpenAI-compatible) with the instructions in
-    /// `prompts/agent.md` under `root`.
+    /// The model at `base_url` (OpenAI-compatible) with the instructions in `prompts/`
+    /// under `root`. Its replies cost nothing until it is priced.
     pub fn load(
         root: &Path,
         base_url: &str,
         model: &str,
         api_key: Option<String>,
     ) -> Result<Self, String> {
-        let path = root.join("prompts/agent.md");
-        let instructions =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let dir = root.join("prompts");
+        let mut instructions = BTreeMap::new();
+        for entry in std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            let markdown = path.extension().is_some_and(|ext| ext == "md");
+            let Some(name) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|_| markdown)
+            else {
+                continue;
+            };
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            instructions.insert(name.to_string(), text);
+        }
+        if !instructions.contains_key(DEFAULT_PROMPT) {
+            return Err(format!("{}/{DEFAULT_PROMPT}.md is missing", dir.display()));
+        }
         Ok(Self {
             model: ChatModel::new(base_url, model, api_key)?,
             instructions,
+            price: ModelPrice::default(),
         })
+    }
+
+    pub fn priced(mut self, price: ModelPrice) -> Self {
+        self.price = price;
+        self
+    }
+
+    fn instructions_for(&self, task_type: &str) -> &str {
+        let own = self.instructions.get(task_type);
+        let text = own.or_else(|| self.instructions.get(DEFAULT_PROMPT));
+        text.map_or("", String::as_str)
+    }
+}
+
+/// What a reply costs (Diagram 6 CALCULATE): per million tokens for a hosted model, per
+/// hour of reply time for one you run yourself. Nothing until set.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ModelPrice {
+    pub usd_per_mtok_prompt: f64,
+    pub usd_per_mtok_completion: f64,
+    pub usd_per_hour: f64,
+}
+
+impl ModelPrice {
+    /// One reply's cost in whole cents, rounded up: the books keep whole cents, so a reply
+    /// that costs anything is booked at a cent or more, and at most a cent above its cost.
+    pub fn cents(&self, prompt_tokens: u64, completion_tokens: u64, seconds: f64) -> UsdCents {
+        let tokens = prompt_tokens as f64 * self.usd_per_mtok_prompt
+            + completion_tokens as f64 * self.usd_per_mtok_completion;
+        let usd = tokens / 1e6 + seconds * self.usd_per_hour / 3_600.0;
+        // A whole number of cents stays itself, whatever the floating point does.
+        UsdCents::from_cents((usd * 100.0 - 1e-9).ceil().max(0.0) as i64)
     }
 }
 
@@ -173,19 +226,21 @@ impl Harness {
         }
 
         let messages = self.conversation(&task, &contract, &config, agent).await?;
+        let started = std::time::Instant::now();
         let reply = agent
             .model
             .complete_json(&messages)
             .await
             .map_err(GateError::External)?;
+        let seconds = started.elapsed().as_secs_f64();
         let id = &task.task_id;
+        let (prompt, completion) = (reply.prompt_tokens, reply.completion_tokens);
         let note = format!(
-            "{}: {} prompt and {} completion tokens",
-            agent.model.name(),
-            reply.prompt_tokens,
-            reply.completion_tokens
+            "{}: {prompt} prompt and {completion} completion tokens in {seconds:.1} s",
+            agent.model.name()
         );
-        let usage = CostEntry::new("ACT", "model", UsdCents::ZERO, note);
+        let amount = agent.price.cents(prompt, completion, seconds);
+        let usage = CostEntry::new("ACT", "model", amount, note);
         self.store.record_cost(id, &usage).await?;
         self.store
             .note(id, REPLY, agent.model.name(), &reply.content, false)
@@ -407,7 +462,7 @@ impl Harness {
     ) -> Result<Vec<ChatMessage>, GateError> {
         let committee = &self.strategy.committee;
         let instructions = agent
-            .instructions
+            .instructions_for(&task.task_type)
             .replace("{max_positions}", &contract.max_positions.to_string())
             .replace(
                 "{max_single_bps}",
@@ -421,19 +476,22 @@ impl Harness {
                 "{adv_pct}",
                 &format!("{:.0}", committee.max_adv_participation * 100.0),
             );
+        let writes = config.writes();
+        let scope = if !writes {
+            "Research only: deliver the report; nothing is drafted or ordered."
+        } else if contract.irreversible_steps_deferred {
+            "If the orders are refused, deliver the draft alone."
+        } else {
+            "The orders are required."
+        };
         let brief = format!(
-            "Task {}: {}\nDate: {}. Markets: {}. Capital: ${:.0}. At most {} positions. {}",
+            "Task {}: {}\nDate: {}. Markets: {}. Capital: ${:.0}. At most {} positions. {scope}",
             task.task_id,
             contract.goal,
             contract.as_of_date.as_str(),
             contract.universe_markets.join(", "),
             contract.portfolio_capital.to_dollars(),
             contract.max_positions,
-            if contract.irreversible_steps_deferred {
-                "If the orders are refused, deliver the draft alone."
-            } else {
-                "The orders are required."
-            }
         );
         let events = self.store.events(&task.task_id).await?;
         let transcript: Vec<_> = events
@@ -475,7 +533,8 @@ impl Harness {
                 d.draft_id,
                 weights_text(&d.weights)
             )),
-            None => status.push("No draft yet.".into()),
+            None if writes => status.push("No draft yet.".into()),
+            None => {}
         }
         // Reads are in the transcript; the status lists what was written.
         let actions = self.store.actions(&task.task_id).await?;
@@ -545,5 +604,25 @@ mod tests {
         assert!(weights_arg(&serde_json::json!({"weights_bps": {"A": 0.25}})).is_err());
         assert!(weights_arg(&serde_json::json!({"weights_bps": {"A": 20000}})).is_err());
         assert!(weights_arg(&serde_json::json!({"weights": {}})).is_err());
+    }
+
+    #[test]
+    fn replies_are_booked_in_whole_cents_rounded_up() {
+        let hosted = ModelPrice {
+            usd_per_mtok_prompt: 3.0,
+            usd_per_mtok_completion: 15.0,
+            usd_per_hour: 0.0,
+        };
+        assert_eq!(hosted.cents(1_000_000, 0, 0.0).cents(), 300);
+        // 1.2 cents of prompt and 0.45 of completion.
+        assert_eq!(hosted.cents(4_000, 300, 0.0).cents(), 2);
+        let own = ModelPrice {
+            usd_per_hour: 0.48,
+            ..ModelPrice::default()
+        };
+        // Five seconds is 0.07 cents, booked as one.
+        assert_eq!(own.cents(0, 0, 5.0).cents(), 1);
+        assert_eq!(own.cents(0, 0, 3_600.0).cents(), 48);
+        assert_eq!(ModelPrice::default().cents(9_000, 900, 60.0).cents(), 0);
     }
 }

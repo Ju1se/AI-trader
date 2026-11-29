@@ -174,6 +174,19 @@ impl FixtureMarket {
                 .any(|f| f.record_id == record_id && filed(&f.filing_date))
     }
 
+    /// Where a filing came from, such as `SEC_EDGAR_10K`. `None` for a record that is not a
+    /// filing.
+    pub fn filing_source(&self, record_id: &str) -> Option<&str> {
+        let filings = &self.0.filings;
+        let filing = filings.iter().find(|f| f.record_id == record_id)?;
+        Some(filing.source.as_str())
+    }
+
+    /// The last day with a price: the latest date this data can answer for.
+    pub fn last_trade_date(&self) -> Option<&str> {
+        self.0.prices.iter().map(|p| p.trade_date.as_str()).max()
+    }
+
     fn market_of(&self, ticker: &str) -> Option<&str> {
         self.0
             .securities

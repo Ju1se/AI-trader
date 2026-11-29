@@ -37,7 +37,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | 403 | `self_approval_forbidden` | 发起人或配置管理员想批准;发起人想给自己的任务加额度 |
 | 403 | `not_requester` | 不是发起人却去回答问题 |
 | 403 | `not_allowed` | 不是发起人却去验收、取消、重开;不是接手人却去交回;不是任务等的负责人却去处理触上限 |
-| 404 | `task_not_found` `approval_not_found` `action_not_found` `contract_not_found` `draft_not_found` `task_type_not_found` | 对象不存在。后三个只在数据不完整时出现 |
+| 404 | `task_not_found` `approval_not_found` `action_not_found` `contract_not_found` `draft_not_found` `task_type_not_found` | 对象不存在。`task_type_not_found` 也在建任务时名字写错时出现;`contract_not_found` 和 `draft_not_found` 只在数据不完整时出现 |
 | 409 | `invalid_transition` | 当前状态不允许这个操作 |
 | 409 | `state_conflict` | 任务被别人同时改了,重新取详情后再试 |
 | 409 | `unresolved_actions` | 还有已发出但结果未定的动作,不能取消或判失败 |
@@ -76,7 +76,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 |---|---|---|
 | `GET /health` | 健康检查,带数据库类型和当前模型(没有为 `null`) | 任何人 |
 | `GET /v1/meta/states` | 状态表 | 任何人 |
-| `GET /v1/task-types` | 当前任务类型配置:工具风险分级、计划模板、上限、放权级别、等待期限 | 任何人 |
+| `GET /v1/task-types` | 所有任务类型的配置:工具风险分级、计划模板、上限、放权级别、等待期限 | 任何人 |
 | `POST /v1/tasks` | 创建任务并定义合约,自动去重 | 已识别的用户,即发起人 |
 | `GET /v1/tasks` | 任务列表,可按 `state`、`requester` 过滤 | 已识别的用户 |
 | `GET /v1/tasks/{id}` | 任务详情 | 已识别的用户 |
@@ -116,9 +116,10 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
+| `task_type` | 否 | `value_committee_rebalance`(调仓,默认)或 `equity_research`(只研究、不下单,交付研究报告)。没有这个类型时返回 404 `task_type_not_found` |
 | `goal` | 是 | 任务目标,写进合约。为空时返回 422,不建任务 |
 | `as_of_date` | 否 | 调仓日。缺了或格式不对,任务会停在 `AWAITING_INPUT` 问发起人 |
-| `portfolio_capital_usd` | 否 | 资金。缺了同上 |
+| `portfolio_capital_usd` | 否 | 资金。缺了同上。研究任务也要:委员会按它和成交额定每只的上限 |
 | `markets` | 否 | 研究范围,默认 `["US"]`。超出发起人被授权的市场时同样会问 |
 | `max_positions` | 否 | 最多几只,默认 3 |
 | `orders_optional` | 否 | 下单的批准被否决时,能不能只交付草稿。默认 `true`;为 `false` 时否决下单会让任务以 `DECLINED` 结束 |
@@ -166,7 +167,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | `plan` | 计划(图 2):`version` 和 `steps`,每一步有 `id`、`tool`、`depends_on`、`skippable` 和 `status`(`done`、`ready`、`blocked`、`skipped`)。有人否决可以跳过的步骤后,`version` 加一、那一步变成 `skipped` |
 | `approvals` | 这个任务的批准,格式同批准收件箱 |
 | `draft` | 最新的调仓草稿:`draft_id`、`as_of_date`、`weights`(基点) |
-| `delivery` | 交付清单:`completeness`(`COMPLETE`、`PARTIAL`)、逐条验收结果 `criteria_results`、缺口 `gaps`、权重、花费 |
+| `delivery` | 交付清单:`completeness`(`COMPLETE`、`PARTIAL`)、逐条验收结果 `criteria_results`(只有任务类型要求的那几条)、缺口 `gaps`、权重、花费。研究任务另有 `report`,见下 |
 | `handoff` | 交接包:原因、已完成和未完成的动作、已有权重、待回答的问题、接手人 |
 
 ## 推进
@@ -284,7 +285,20 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 
 `GET /v1/tasks/{id}/evaluations` 是委员会对每只股票的结论:`ticker`、`as_of_date`、`quant_base_score`(量化分)、`consensus_score`(委员会共识分)、`dispersion`(专家分歧度)、`hard_veto` 和 `veto_reasons`、`escalate_review`(分歧大,需要人复核),以及 `worker_outputs`。`worker_outputs` 里每条是一个专家的意见:`agent`、`score`(-1 到 1)、`confidence`(0 到 1)、`hard_veto`、`evidence`、`cited_record_ids`(引用的记录,验收时核对它们在调仓日之前已公开)、`missingness`、`stale_data`(财报期末距调仓日超过 480 天时为 true,分数不变)、`assumptions`。
 
-`GET /v1/task-types` 返回任务类型的列表,现在只有一个。每个有:
+研究任务(`equity_research`)的 `delivery.report` 是研究报告(导图 5 RESEARCH):
+
+| 字段 | 内容 |
+|---|---|
+| `as_of_date` | 研究的日期 |
+| `selection` | 委员会会持有的股票和权重(基点)。只是结论,不下单 |
+| `conclusions` | 每只审过的股票:`ticker`、`quant_score`、`consensus_score`、`dispersion`、`veto_reasons`(空表示能持有)。按共识分从高到低 |
+| `citations` | 专家引用的全部记录 |
+| `data_gaps` | 看不到的:`screened_not_examined:A,B`(只筛没审)、`X:no_filing_text`(没有申报原文)、`X:stale_financials`(财报过期) |
+| `open_hypotheses` | 没定论的:专家意见分歧大的,和专家的每一次否决。规则命中的原句有人核对之前,否决都算未决 |
+
+研究任务的验收标准是 `citations_pit_valid`(引用的记录当时已公开)和 `official_sources_only`(引用的申报都来自策略指定的官方来源)。它不建批准,不下单,`draft` 为空。
+
+`GET /v1/task-types` 返回所有任务类型的列表:调仓 `value_committee_rebalance`,和只研究的 `equity_research`。每个有:
 
 | 字段 | 内容 |
 |---|---|

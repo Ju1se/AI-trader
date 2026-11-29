@@ -12,9 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use trade_core::{
-    AgentEvidenceOutput, AsOfDate, CommitteeDecision, PitSecuritySnapshot, ReadOnlyPitView,
-    SchemaError, UntrustedFiling, day_number, round4,
+    AgentEvidenceOutput, AsOfDate, CommitteeDecision, Conclusion, PitSecuritySnapshot,
+    ReadOnlyPitView, ResearchReport, SchemaError, UntrustedFiling, day_number, round4,
 };
+use trade_quant::QuantSecurityResult;
 
 /// Who the specialists examine: the best `max_candidates` securities the quant screen kept
 /// (`quant` ranks them best first), plus `audit` even when vetoed.
@@ -63,7 +64,74 @@ pub fn review(
         })
         .collect()
 }
-use trade_quant::QuantSecurityResult;
+
+/// Diagram 5 RESEARCH: the report on `decisions`, with `portfolio` as what the committee
+/// would hold. A specialist's veto stays an open question until somebody has checked its
+/// rule's hits by hand.
+pub fn research_report(
+    decisions: &[CommitteeDecision],
+    portfolio: &TargetPortfolio,
+    as_of: &AsOfDate,
+) -> ResearchReport {
+    let (examined, screened): (Vec<&CommitteeDecision>, Vec<_>) =
+        decisions.iter().partition(|d| d.reviewed());
+    let mut conclusions: Vec<Conclusion> = examined
+        .iter()
+        .map(|d| Conclusion {
+            ticker: d.ticker.clone(),
+            quant_score: d.quant_base_score,
+            consensus_score: d.consensus_score,
+            dispersion: d.dispersion,
+            veto_reasons: d.veto_reasons.clone(),
+        })
+        .collect();
+    conclusions.sort_by(|a, b| {
+        (b.consensus_score.total_cmp(&a.consensus_score)).then_with(|| a.ticker.cmp(&b.ticker))
+    });
+    let (mut citations, mut data_gaps, mut open_hypotheses) =
+        (BTreeSet::new(), Vec::new(), Vec::new());
+    if !screened.is_empty() {
+        let names: Vec<&str> = screened.iter().map(|d| d.ticker.as_str()).collect();
+        data_gaps.push(format!("screened_not_examined:{}", names.join(",")));
+    }
+    for d in &examined {
+        let outputs = &d.worker_outputs;
+        citations.extend(
+            outputs
+                .iter()
+                .flat_map(|o| o.cited_record_ids.iter().cloned()),
+        );
+        // A specialist is less sure without filing text, and says so in its missingness.
+        if outputs.iter().any(|o| o.missingness > 0.0) {
+            data_gaps.push(format!("{}:no_filing_text", d.ticker));
+        }
+        if outputs.iter().any(|o| o.stale_data) {
+            data_gaps.push(format!("{}:stale_financials", d.ticker));
+        }
+        if d.escalate_review {
+            open_hypotheses.push(format!(
+                "{}: the specialists disagree (dispersion {:.2})",
+                d.ticker, d.dispersion
+            ));
+        }
+        for o in outputs.iter().filter(|o| o.hard_veto) {
+            open_hypotheses.push(format!(
+                "{}: {} vetoed it on {}; nobody has checked this rule's hits by hand yet",
+                d.ticker,
+                o.agent,
+                o.evidence.join("; ")
+            ));
+        }
+    }
+    ResearchReport {
+        as_of_date: as_of.clone(),
+        selection: portfolio.weights.clone(),
+        conclusions,
+        citations: citations.into_iter().collect(),
+        data_gaps,
+        open_hypotheses,
+    }
+}
 
 fn clamp_unit(v: f64) -> f64 {
     v.clamp(-1.0, 1.0)

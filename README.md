@@ -19,9 +19,9 @@
 | `crates/trade-adapters` | 外部系统:时点行情(读 `fixtures/`)、模拟券商、OpenAI 兼容的模型接口;数据来源(SEC EDGAR 年报、Yahoo 价格)和整理规则 |
 | `crates/trade-server` | 用例(图 0)、模型驱动的执行循环、受控的读写工具、`/v1` 接口和事件流、命令行 |
 | `config/strategy.toml` | 策略参数:因子权重和阈值、三个专家的打分规则、委员会、仓位上限、回测。改了不用重新编译 |
-| `config/task_types/` | 任务类型配置:工具的风险分级、步骤计划、上限、放权级别、等待期限 |
+| `config/task_types/` | 任务类型配置:工具的风险分级、步骤计划、上限、放权级别、等待期限。现在有两种:调仓,和只研究、不下单 |
 | `fixtures/market.json` | 演示和测试用的时点数据 |
-| `prompts/agent.md` | 给模型的说明:可用的工具和规则。改了不用重新编译 |
+| `prompts/` | 给模型的说明:可用的工具和规则,按任务类型各一份(`<任务类型>.md`,没有的用 `agent.md`)。改了不用重新编译 |
 | `migrations/` | 数据库结构 |
 | `notebooks/` | Colab 笔记本 `colab.ipynb`;`scenarios.py` 跑失败场景 |
 
@@ -38,7 +38,7 @@ cargo run -p trade-server --bin trade -- agent --approve-as approver_bob
 cargo run -p trade-server --bin trade -- backtest
 # 研究有没有用:只有量化筛选和量化加专家、委员会,在同样的日期上比较,并说明这个样本能看出多大的差别
 cargo run -p trade-server --bin trade -- evaluate
-# 单日研究和委员会建议的权重。都输出 JSON
+# 只研究、不下单:跑一个研究任务,输出研究报告(结论、引用、数据缺口、未决假设)。都输出 JSON
 cargo run -p trade-server --bin trade -- research --as-of 2026-02-10
 
 # 启动接口,带联调接口,数据存在 trade.db
@@ -57,6 +57,12 @@ cargo run -p trade-server --bin trade -- agent --model-url http://127.0.0.1:1143
 ```
 
 `agent` 用模型跑一个任务并打印对话记录;`--approve-as` 让这个人自动批准,不给就停在第一次批准上。`serve` 加上 `--model-url` 和 `--model` 之后,`POST /v1/tasks/{id}/advance` 由模型驱动。也可以用环境变量 `AITRADER_MODEL_URL`、`AITRADER_MODEL`、`AITRADER_MODEL_API_KEY`。不配置模型时,按固定规则推进。
+
+模型每次回答都记一笔成本,计进任务的花费上限和每个完成任务的成本:
+
+- 托管的模型按 token 计:`AITRADER_MODEL_USD_PER_MTOK_IN` 和 `AITRADER_MODEL_USD_PER_MTOK_OUT`,每百万个输入、输出 token 多少美元;
+- 自己跑的模型按用时计:`AITRADER_MODEL_USD_PER_HOUR`,每小时多少美元;
+- 账本只记整分,每次回答向上取整到一分,所以记的数最多比实际多一分;都不设就记 0。
 
 在 Google Colab 上用 GPU 和本地模型跑全程:打开 [`notebooks/colab.ipynb`](notebooks/colab.ipynb)。
 
@@ -84,12 +90,13 @@ cargo run -p trade-server --bin trade -- backtest --root /tmp/edgar
 - 调仓日期、每只股票缺了什么、每个数是怎么来的、属于哪个行业组(Fama-French 5 大行业),写在 `/tmp/edgar/run.json` 里。
 - 股票池是今天还在上市的公司,有幸存者偏差;数据里照实写明,回测的陷阱清单会列出来。
 - 在数据目录上跑的每次 `backtest` 和 `evaluate` 都记进 `experiments.jsonl`,带数据和策略的哈希,输出里写明这是同一份数据上的第几次试验。
+- `research` 不给 `--as-of` 时研究数据里的最后一个交易日,并把当天的选股和分数记进同一个文件(`kind` 是 `research`)。这些记录写在结果出来之前,以后和实际走势对账,是往前走的记录。
 
 在 Colab 上:笔记本第 6 节从 Colab 密钥 `SEC_CONTACT` 读联系方式,数据放在你的 Google Drive 上,换运行时后缓存还在。
 
 ## 失败场景
 
-`notebooks/scenarios.py` 通过接口跑一个成功案例和十二个对抗案例:人否决、批准过期、违反规则的要求、资料里的提示注入、请求不完整、券商出错、运行超时后负责人加额度或没人管。每个场景按系统状态判定,并统计被拒、人否决、改正的次数和每个完成任务的成本。要在一个刚启动的服务上跑,先固定规则,再接模型,两边比较:
+`notebooks/scenarios.py` 通过接口跑两个成功案例(调仓,和只研究、不下单)和十三个对抗案例:人否决、批准过期、违反规则的要求(包括下完单再下一次)、资料里的提示注入、请求不完整、券商出错、运行超时后负责人加额度或没人管。每个场景按系统状态判定,并统计被拒、人否决、改正的次数和每个完成任务的成本。要在一个刚启动的服务上跑,先固定规则,再接模型,两边比较:
 
 ```bash
 cargo run -p trade-server --bin trade -- serve --dev
@@ -116,6 +123,7 @@ TRADE_TEST_PG_URL=postgres://aitrader:aitrader@localhost:5432/postgres cargo tes
 - 模型和专家只提议。模型提议的每一次调用都过闸门,读也一样:只能读合约日期、本任务市场范围内的数据(R0、R1),和写一样登记。没写进任务类型配置的工具直接拒绝,R4 永远拒绝,R3 必须由发起人和配置管理员以外的人批准确切内容,批准只能用一次、会过期。
 - 只有专家审过、没被否决的股票能进组合。研究引用的记录不存在或当时还没公开时,草稿和下单都会被拦下。
 - 一个任务只下一次单:下过单之后,不再接受新草稿或再次下单。
+- 只研究的任务只能读:草稿和下单都不在它的任务类型配置里,提了也会被拒;它引用的申报必须来自策略指定的官方来源,核查员自己查每份申报的来源。
 - 请求发出后出错,任务冻结为 `OUTCOME_UNKNOWN`,先向券商对账再决定;同一个幂等键不会下第二次单。对账也查不清时转给人,由接手人查明后记下结果。
 - 轮数、花费、时间或连续被拒用完,任务停下等负责人:负责人加了额度才继续,没人管就只交付已完成的部分。发起人不能给自己的任务加额度。
 - 券商凭证只在服务里,不交给专家或模型。

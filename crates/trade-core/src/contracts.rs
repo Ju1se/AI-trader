@@ -225,6 +225,12 @@ impl TaskTypeConfig {
     pub fn lookup_tool_risk(&self, tool_name: &str) -> Option<RiskTier> {
         self.allowed_tools.get(tool_name).copied()
     }
+
+    /// Whether a task of this type may change anything: a tool above R1. One that may not
+    /// only researches, and delivers a report.
+    pub fn writes(&self) -> bool {
+        self.allowed_tools.values().any(|tier| *tier > RiskTier::R1)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -462,7 +468,7 @@ impl Completeness {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeliveryManifest {
     pub task_id: TaskId,
     pub completeness: Completeness,
@@ -473,6 +479,36 @@ pub struct DeliveryManifest {
     pub next_owner: String,
     pub draft_id: Option<String>,
     pub weights: BTreeMap<String, WeightBps>,
+    /// What a task that only researches delivers; a task that writes delivers its draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<Box<ResearchReport>>,
+}
+
+/// Diagram 5 RESEARCH: what the research concluded and on which records, what it could not
+/// see, and what it could not settle. It places nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResearchReport {
+    pub as_of_date: AsOfDate,
+    /// What the committee would hold, in basis points.
+    pub selection: BTreeMap<String, WeightBps>,
+    /// Each security the specialists examined, best consensus first.
+    pub conclusions: Vec<Conclusion>,
+    /// Every record the specialists cited.
+    pub citations: Vec<String>,
+    /// What the research could not see.
+    pub data_gaps: Vec<String>,
+    /// What it could not settle: claims a person, or a later record, should check.
+    pub open_hypotheses: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Conclusion {
+    pub ticker: String,
+    pub quant_score: f64,
+    pub consensus_score: f64,
+    pub dispersion: f64,
+    /// Why it may not be held; empty when it may.
+    pub veto_reasons: Vec<String>,
 }
 
 /// The rebalance draft as written, which orders must match exactly.

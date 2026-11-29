@@ -73,6 +73,26 @@ pub fn invalid_citations(
         .collect()
 }
 
+/// Each filing a specialist cites that came from none of the `official` sources
+/// (Diagram 5), once however many specialists cite it. Records that are not filings, such
+/// as statement figures, are not judged.
+pub fn unofficial_citations(
+    market: &FixtureMarket,
+    decisions: &[CommitteeDecision],
+    official: &[String],
+) -> Vec<String> {
+    let outputs = decisions.iter().flat_map(|d| &d.worker_outputs);
+    let cited = outputs.flat_map(|out| out.cited_record_ids.iter().map(|r| (&out.ticker, r)));
+    let unofficial: BTreeSet<String> = cited
+        .filter_map(|(ticker, record)| {
+            let source = market.filing_source(record)?;
+            let ok = official.iter().any(|o| o == source);
+            (!ok).then(|| format!("unofficial_source:{ticker}:{record}:{source}"))
+        })
+        .collect();
+    unofficial.into_iter().collect()
+}
+
 /// The plan steps already done, worked out from stored facts: a read step once research
 /// results are stored, any other once an action of its tool is verified.
 pub fn done_steps(

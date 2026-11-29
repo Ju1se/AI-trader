@@ -18,21 +18,24 @@ use trade_core::{
 };
 use trade_gate::{DispatchResult, GRANTABLE_LIMITS, GateOutcome, GateRequest, run};
 use trade_quant::{QuantSecurityResult, score_pit_universe};
-use trade_research::{TargetPortfolio, candidates, review};
+use trade_research::{TargetPortfolio, candidates, research_report, review};
 use trade_store::{MemoryItem, Store};
 
 use crate::agent::AgentModel;
 use crate::config::Strategy;
 use crate::tools::{
     CreateDraft, DRAFT_TOOL, ORDER_TOOL, READ_FILINGS, READ_MARKET, ReadPit, SubmitOrders,
-    action_key, done_steps, invalid_citations, limit_breaches,
+    action_key, done_steps, invalid_citations, limit_breaches, unofficial_citations,
 };
 
-/// The task type this harness runs.
+/// The task type a request gets when it names none.
 pub const REBALANCE: &str = "value_committee_rebalance";
+/// Research only: a report, with no draft and no orders.
+pub const RESEARCH: &str = "equity_research";
 
 /// The done criteria the verifier knows how to check. Any other name fails closed.
 const CITATIONS: &str = "citations_pit_valid";
+const OFFICIAL: &str = "official_sources_only";
 const HOLDINGS: &str = "no_vetoed_holdings";
 const CONSTRAINTS: &str = "portfolio_constraints_valid";
 const ACTIONS: &str = "executed_actions_readback_verified";
@@ -48,6 +51,9 @@ const ACTING_PRINCIPAL: &str = "quant_research_svc";
 /// capital stays missing, and FRAME asks the requester for it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRequest {
+    /// `equity_research` for a report alone; the rebalance when absent.
+    #[serde(default)]
+    pub task_type: Option<String>,
     pub goal: String,
     pub as_of_date: Option<String>,
     pub markets: Option<Vec<String>>,
@@ -100,9 +106,12 @@ impl Verification {
         self.criteria.values().all(|ok| *ok)
     }
 
+    /// A check of a criterion the task type does not ask for records nothing.
     fn fail(&mut self, criterion: &str, gap: impl Into<String>) {
-        self.criteria.insert(criterion.into(), false);
-        self.gaps.push(gap.into());
+        if let Some(ok) = self.criteria.get_mut(criterion) {
+            *ok = false;
+            self.gaps.push(gap.into());
+        }
     }
 }
 
@@ -111,8 +120,10 @@ pub struct Harness {
     pub market: FixtureMarket,
     pub broker: PaperBroker,
     pub strategy: Strategy,
-    /// The task type version new tasks start with.
+    /// The rebalance, in the version new tasks start with.
     pub task_type: TaskTypeConfig,
+    /// Every task type by name, in the version new tasks start with.
+    pub task_types: BTreeMap<String, TaskTypeConfig>,
     /// The broker credential, held here and never given to workers or models.
     broker_api_key: Option<String>,
     /// The model that proposes each action. Without one, ACT follows fixed rules.
@@ -161,9 +172,11 @@ impl Harness {
         for config in &task_types {
             store.put_task_type(config).await?;
         }
-        let task_type = task_types
+        let task_types: BTreeMap<String, TaskTypeConfig> = task_types
             .into_iter()
-            .find(|t| t.task_type == REBALANCE)
+            .map(|t| (t.task_type.clone(), t))
+            .collect();
+        let task_type = (task_types.get(REBALANCE).cloned())
             .ok_or_else(|| GateError::not_found("task_type", REBALANCE))?;
         if store.calibrations().await?.is_empty() {
             for (agent, confidence) in market.seed_calibrations() {
@@ -176,6 +189,7 @@ impl Harness {
             broker,
             strategy,
             task_type,
+            task_types,
             broker_api_key,
             agent: None,
         })
@@ -247,6 +261,9 @@ impl Harness {
     ) -> Result<(TaskRecord, bool), GateError> {
         // No task is created for a request that could never be pinned.
         trade_core::require_non_empty(&req.goal, "goal")?;
+        let name = req.task_type.as_deref().unwrap_or(REBALANCE);
+        let config =
+            (self.task_types.get(name)).ok_or_else(|| GateError::not_found("task_type", name))?;
         let trigger_key = match &req.trigger_key {
             Some(key) => key.clone(),
             None => {
@@ -255,7 +272,7 @@ impl Harness {
                 format!("{source}:{}", &sha256_hex(basis.as_bytes())[..16])
             }
         };
-        let (task, created) = self.admit(&trigger_key, requester, source).await?;
+        let (task, created) = (self.admit_as(&trigger_key, requester, source, config)).await?;
         if matches!(task.state(), TaskState::Queued) {
             self.frame(&task.task_id, req).await?;
         }
@@ -265,6 +282,7 @@ impl Harness {
     /// A complete rebalance request for `as_of`, with the strategy's capital.
     pub fn rebalance_request(&self, as_of: &str) -> TaskRequest {
         TaskRequest {
+            task_type: None,
             goal: format!("Point-in-time value and quality rebalance for {as_of}"),
             as_of_date: Some(as_of.into()),
             markets: None,
@@ -275,20 +293,39 @@ impl Harness {
         }
     }
 
-    /// ADMIT: create the task, or return the one this trigger already created. The same
-    /// key always gives the same task.
+    /// The same research for `as_of`, delivered as a report: nothing is drafted or placed.
+    pub fn research_request(&self, as_of: &str) -> TaskRequest {
+        TaskRequest {
+            task_type: Some(RESEARCH.into()),
+            goal: format!("Point-in-time value and quality research for {as_of}"),
+            ..self.rebalance_request(as_of)
+        }
+    }
+
+    /// ADMIT a rebalance: create the task, or return the one this trigger already created.
+    /// The same key always gives the same task.
     pub async fn admit(
         &self,
         trigger_key: &str,
         requester: &str,
         source: &str,
     ) -> Result<(TaskRecord, bool), GateError> {
+        (self.admit_as(trigger_key, requester, source, &self.task_type)).await
+    }
+
+    async fn admit_as(
+        &self,
+        trigger_key: &str,
+        requester: &str,
+        source: &str,
+        config: &TaskTypeConfig,
+    ) -> Result<(TaskRecord, bool), GateError> {
         let id = format!("TASK-{}", &sha256_hex(trigger_key.as_bytes())[..10]);
         let task = TaskRecord::new_queued(
             TaskId::new(id),
             trigger_key,
-            &self.task_type.task_type,
-            &self.task_type.version,
+            &config.task_type,
+            &config.version,
             requester,
             ACTING_PRINCIPAL,
             source,
@@ -358,7 +395,12 @@ impl Harness {
             expected_outputs: vec![
                 "quant_ranking".into(),
                 "committee_decisions".into(),
-                "rebalance_draft".into(),
+                if config.writes() {
+                    "rebalance_draft"
+                } else {
+                    "research_report"
+                }
+                .into(),
                 "delivery_manifest".into(),
             ],
             done_checks: config.done_criteria.clone(),
@@ -638,6 +680,15 @@ impl Harness {
             Completeness::Partial
         };
         let draft = self.store.latest_draft(&task.task_id).await?;
+        // A task that may change nothing delivers what its research found.
+        let report = if config.writes() {
+            None
+        } else {
+            let (_, portfolio) = self.proposal(&task.task_id).await?;
+            let decisions = self.store.evaluations(&task.task_id).await?;
+            let as_of = &contract.as_of_date;
+            Some(Box::new(research_report(&decisions, &portfolio, as_of)))
+        };
         let wait = WaitMetadata::new(
             &task.requester_id,
             now + config.waits.settle_window_s,
@@ -654,13 +705,15 @@ impl Harness {
             next_owner: task.requester_id.clone(),
             draft_id: draft.as_ref().map(|d| d.draft_id.clone()),
             weights: draft.map(|d| d.weights).unwrap_or_default(),
+            report,
         };
         self.store.deliver(&manifest, &mut task, "verifier").await?;
         Ok(Some(Step::Delivered(manifest)))
     }
 
-    /// The done criteria, checked against the store, the market data and the broker only;
-    /// nothing comes from the workers' or the proposer's say-so. An empty result fails.
+    /// The task type's done criteria, checked against the store, the market data and the
+    /// broker only; nothing comes from the workers' or the proposer's say-so. An empty
+    /// result fails.
     pub async fn verify(
         &self,
         task: &TaskRecord,
@@ -671,9 +724,10 @@ impl Harness {
             criteria: BTreeMap::new(),
             gaps: Vec::new(),
         };
+        let known = [CITATIONS, OFFICIAL, HOLDINGS, CONSTRAINTS, ACTIONS];
         for criterion in &config.done_criteria {
             check.criteria.insert(criterion.clone(), true);
-            if ![CITATIONS, HOLDINGS, CONSTRAINTS, ACTIONS].contains(&criterion.as_str()) {
+            if !known.contains(&criterion.as_str()) {
                 check.fail(criterion, format!("unknown_criterion:{criterion}"));
             }
         }
@@ -685,6 +739,17 @@ impl Harness {
         }
         for bad in invalid_citations(&self.market, &decisions, &contract.as_of_date) {
             check.fail(CITATIONS, bad);
+        }
+
+        // Every filing a specialist cites came from an official source; with none named,
+        // nothing counts as official.
+        let official = &self.strategy.research.official_sources;
+        if official.is_empty() {
+            check.fail(OFFICIAL, "no_official_sources_named");
+        } else {
+            for bad in unofficial_citations(&self.market, &decisions, official) {
+                check.fail(OFFICIAL, bad);
+            }
         }
 
         // The draft holds only evaluated, unvetoed securities, within the portfolio limits.

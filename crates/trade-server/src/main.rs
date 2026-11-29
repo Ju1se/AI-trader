@@ -6,12 +6,20 @@
 //!
 //! `serve` and `agent` use a model behind an OpenAI-compatible API when `--model-url` and
 //! `--model` are given (or `AITRADER_MODEL_URL` and `AITRADER_MODEL`; `AITRADER_MODEL_API_KEY`
-//! is sent if set). Without one, ACT follows fixed rules. `backtest` and `research` never
-//! use a model.
+//! is sent if set). Without one, ACT follows fixed rules. Each reply is booked at
+//! `AITRADER_MODEL_USD_PER_MTOK_IN` and `AITRADER_MODEL_USD_PER_MTOK_OUT` (dollars per million
+//! prompt and completion tokens) plus `AITRADER_MODEL_USD_PER_HOUR` (dollars per hour of reply
+//! time, for a model you run yourself); unset, it costs nothing. `backtest`, `evaluate` and
+//! `research` never use a model.
 //!
 //! `evaluate` compares the quant screen alone with the committee on the strategy's dates
 //! and says what this sample can and cannot show; with `--root` it also writes the run to
 //! that folder's ledger (`experiments.jsonl`), as `backtest` does.
+//!
+//! `research` runs a research-only task and prints its report; nothing is drafted or
+//! placed. Without `--as-of` it researches the last day the data has, and with `--root` it
+//! adds the report's selection and scores to the ledger: dated before anyone knows what
+//! comes next, these lines are the forward record.
 //!
 //! `data` builds a folder of real market data for `--root`: annual reports from SEC EDGAR
 //! and prices from Yahoo. The SEC asks who is calling, so `SEC_CONTACT` must be set to a name
@@ -25,11 +33,14 @@ use std::process;
 use serde_json::json;
 use trade_core::TaskState;
 use trade_quant::{pitfalls, quant_schedule, settle};
-use trade_server::agent::{OBSERVATION, REPLY};
+use trade_server::agent::{ModelPrice, OBSERVATION, REPLY};
 use trade_server::api::step_view;
 use trade_server::data::{DEFAULT_TICKERS, DataArgs, build_root};
 use trade_server::evaluate::{evaluate, record};
 use trade_server::{AgentModel, App, Harness, Step};
+
+/// The demo data's day, for `agent` without `--as-of`.
+const DEMO_DAY: &str = "2026-02-10";
 
 const USAGE: &str = "usage: trade <serve|agent|backtest|evaluate|research> [--db URL] [--root DIR] \
     [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL --model NAME] [--approve-as NAME]\n       \
@@ -40,7 +51,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 struct Args {
     command: String,
     db: String,
-    as_of: String,
+    as_of: Option<String>,
     root: PathBuf,
     addr: String,
     dev: bool,
@@ -63,7 +74,7 @@ fn parse_args() -> Result<Args> {
     let mut parsed = Args {
         command: args.next().ok_or(USAGE)?,
         db: ":memory:".into(),
-        as_of: "2026-02-10".into(),
+        as_of: None,
         root: PathBuf::new(),
         addr: "127.0.0.1:8000".into(),
         dev: env("AITRADER_ENABLE_DEV_ENDPOINTS").is_some_and(|v| v == "true"),
@@ -108,7 +119,7 @@ fn parse_args() -> Result<Args> {
             .ok_or_else(|| format!("{flag} needs a value; {USAGE}"))?;
         match flag.as_str() {
             "--db" => parsed.db = value,
-            "--as-of" => parsed.as_of = value,
+            "--as-of" => parsed.as_of = Some(value),
             "--root" => root = Some(PathBuf::from(value)),
             "--addr" => parsed.addr = value,
             "--model-url" => parsed.model_url = Some(value),
@@ -175,6 +186,24 @@ async fn data(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// What the model's replies cost, from the environment; unset is free.
+fn model_price() -> Result<ModelPrice> {
+    let usd = |name: &str| -> Result<f64> {
+        let Ok(value) = std::env::var(name) else {
+            return Ok(0.0);
+        };
+        let number = value.trim().parse::<f64>().ok();
+        number
+            .filter(|usd| usd.is_finite() && *usd >= 0.0)
+            .ok_or_else(|| format!("{name} must be a number of dollars, not {value:?}").into())
+    };
+    Ok(ModelPrice {
+        usd_per_mtok_prompt: usd("AITRADER_MODEL_USD_PER_MTOK_IN")?,
+        usd_per_mtok_completion: usd("AITRADER_MODEL_USD_PER_MTOK_OUT")?,
+        usd_per_hour: usd("AITRADER_MODEL_USD_PER_HOUR")?,
+    })
+}
+
 /// The database address without its password, for the log.
 fn redacted(url: &str) -> String {
     let (Some(scheme), Some(at)) = (url.find("://"), url.rfind('@')) else {
@@ -219,8 +248,9 @@ async fn serve(h: Harness, args: &Args) -> Result<()> {
 /// rules otherwise. With `--approve-as`, that person approves each action as it comes;
 /// without it, the run stops at the first approval.
 async fn agent(h: &Harness, args: &Args) -> Result<()> {
-    let mut request = h.rebalance_request(&args.as_of);
-    request.trigger_key = Some(trade_store::new_id(&format!("agent-{}", args.as_of)));
+    let as_of = args.as_of.as_deref().unwrap_or(DEMO_DAY);
+    let mut request = h.rebalance_request(as_of);
+    request.trigger_key = Some(trade_store::new_id(&format!("agent-{as_of}")));
     let (task, _) = h.start("pm_alice", "cli", &request).await?;
     let id = task.task_id.clone();
     if !matches!(task.state(), TaskState::Running) {
@@ -265,7 +295,8 @@ async fn run() -> Result<()> {
     let uses_model = matches!(args.command.as_str(), "serve" | "agent");
     if let (true, Some(url), Some(model)) = (uses_model, &args.model_url, &args.model) {
         let key = std::env::var("AITRADER_MODEL_API_KEY").ok();
-        h = h.with_agent(AgentModel::load(&args.root, url, model, key)?);
+        let agent = AgentModel::load(&args.root, url, model, key)?.priced(model_price()?);
+        h = h.with_agent(agent);
     }
     let s = &h.strategy;
     let out = match args.command.as_str() {
@@ -293,23 +324,34 @@ async fn run() -> Result<()> {
             out
         }
         "research" => {
-            let mut request = h.rebalance_request(&args.as_of);
-            request.trigger_key = Some(format!("cli-{}", args.as_of));
+            let last = h.market.last_trade_date().map(str::to_string);
+            let as_of = (args.as_of.clone().or(last)).ok_or("the data has no prices")?;
+            let mut request = h.research_request(&as_of);
+            request.trigger_key = Some(trade_store::new_id(&format!("research-{as_of}")));
             let (task, _) = h.start("pm_alice", "cli", &request).await?;
             let step = h.advance(&task.task_id).await?;
-            let (_, portfolio) = h.proposal(&task.task_id).await?;
-            let weights: BTreeMap<&str, f64> = portfolio
-                .weights
-                .iter()
-                .map(|(t, w)| (t.as_str(), w.as_ratio()))
-                .collect();
-            json!({
-                "as_of_date": args.as_of,
-                "weights": weights,
-                "vetoed": portfolio.vetoed,
-                "escalated": portfolio.escalated,
-                "next_step": step_view(&step),
-            })
+            let report = match &step {
+                Step::Delivered(manifest) => manifest.report.clone(),
+                _ => None,
+            };
+            let mut out = json!({
+                "task": task.task_id,
+                "as_of_date": as_of,
+                "step": step_view(&step),
+                "report": report,
+            });
+            if let Some(report) = &report {
+                let weights: BTreeMap<&str, f64> = (report.selection.iter())
+                    .map(|(t, w)| (t.as_str(), w.as_ratio()))
+                    .collect();
+                let headline = json!({
+                    "as_of_date": as_of,
+                    "selection": weights,
+                    "conclusions": report.conclusions,
+                });
+                out["record"] = ledger(&args, "research", headline)?;
+            }
+            out
         }
         other => return Err(format!("unknown command {other:?}; {USAGE}").into()),
     };

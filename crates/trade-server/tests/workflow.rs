@@ -10,7 +10,7 @@ use trade_core::{
 };
 use trade_gate::{GateRequest, run};
 use trade_server::tools::SubmitOrders;
-use trade_server::{DRAFT_TOOL, Framing, ORDER_TOOL, PAPER_BROKER_KEY, Step};
+use trade_server::{DRAFT_TOOL, Framing, ORDER_TOOL, PAPER_BROKER_KEY, RESEARCH, Step};
 
 fn state(task: &trade_core::TaskRecord) -> &'static str {
     task.state().code()
@@ -593,4 +593,103 @@ async fn a_person_settles_an_action_the_system_could_not() {
         "{approvals:?}"
     );
     let _ = std::fs::remove_file(&path);
+}
+
+/// Diagram 5 RESEARCH as a task of its own: the rebalance's research, delivered as a report
+/// with no approval, no draft and no order.
+#[tokio::test]
+async fn a_research_task_delivers_a_report_and_writes_nothing() {
+    let h = common::harness().await;
+    let task = common::start_research(&h, "2026-02-10").await;
+    let Step::Delivered(manifest) = h.advance(&task).await.unwrap() else {
+        panic!("research was not delivered")
+    };
+    assert_eq!(manifest.completeness, Completeness::Complete);
+    let criteria: Vec<&str> = manifest
+        .criteria_results
+        .keys()
+        .map(|c| c.as_str())
+        .collect();
+    assert_eq!(criteria, ["citations_pit_valid", "official_sources_only"]);
+    assert!(manifest.criteria_results.values().all(|ok| *ok));
+    assert!(h.store.task_approvals(&task).await.unwrap().is_empty());
+    assert!(h.store.actions(&task).await.unwrap().is_empty());
+    assert!(h.store.latest_draft(&task).await.unwrap().is_none());
+    assert_eq!(h.broker.count_orders_for_task(&task), 0);
+    let contract = h.store.contract(&task).await.unwrap().unwrap();
+    assert!(
+        contract
+            .expected_outputs
+            .contains(&"research_report".to_string())
+    );
+
+    // What it would hold is what the rebalance's committee suggests on the same day.
+    let report = manifest.report.unwrap();
+    let rebalance = common::start(&h, "2026-02-10").await;
+    h.advance(&rebalance).await.unwrap();
+    let (_, portfolio) = h.proposal(&rebalance).await.unwrap();
+    assert_eq!(report.selection, portfolio.weights);
+    assert!(report.citations.iter().any(|r| r == "FIL-TRAP-10K-2024"));
+    assert!(
+        report
+            .data_gaps
+            .contains(&"screened_not_examined:DEBT_FAIL".to_string())
+    );
+    assert!(
+        report
+            .data_gaps
+            .contains(&"TRAP_CO:stale_financials".to_string())
+    );
+    // A specialist's veto stays open until its rule's hits are checked by hand.
+    let trap = report
+        .conclusions
+        .iter()
+        .find(|c| c.ticker == "TRAP_CO")
+        .unwrap();
+    assert!(!trap.veto_reasons.is_empty());
+    let open = report.open_hypotheses.join("\n");
+    assert!(
+        open.contains("TRAP_CO: footnote_forensics vetoed it"),
+        "{open}"
+    );
+    assert!(
+        open.contains("DISP_CORP: the specialists disagree"),
+        "{open}"
+    );
+}
+
+/// The verifier reads where each cited filing came from itself. A filing from a source the
+/// strategy does not name fails, and with no source named nothing counts as official.
+#[tokio::test]
+async fn research_citing_an_unofficial_source_fails_verification() {
+    let mut h = common::harness().await;
+    let task = common::start_research(&h, "2026-02-10").await;
+    h.advance(&task).await.unwrap();
+    let record = h.task(&task).await.unwrap();
+    let contract = h.store.contract(&task).await.unwrap().unwrap();
+    let config = h.task_types[RESEARCH].clone();
+
+    // The same citations, judged against another list of official sources.
+    h.strategy.research.official_sources = vec!["COMPANY_PRESS_RELEASE".into()];
+    let check = h.verify(&record, &contract, &config).await.unwrap();
+    assert!(!check.criteria["official_sources_only"]);
+    assert!(check.criteria["citations_pit_valid"]);
+    let unofficial = "unofficial_source:TRAP_CO:FIL-TRAP-10K-2024:SEC_EDGAR_10K";
+    assert!(
+        check.gaps.contains(&unofficial.to_string()),
+        "{:?}",
+        check.gaps
+    );
+    assert!(
+        check
+            .gaps
+            .iter()
+            .all(|g| g.starts_with("unofficial_source:"))
+    );
+    // Once per filing, though all three specialists cite it.
+    assert_eq!(check.gaps.iter().filter(|g| *g == unofficial).count(), 1);
+
+    h.strategy.research.official_sources.clear();
+    let check = h.verify(&record, &contract, &config).await.unwrap();
+    assert_eq!(check.gaps, ["no_official_sources_named"]);
 }

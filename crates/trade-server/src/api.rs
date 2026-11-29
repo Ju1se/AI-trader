@@ -561,7 +561,8 @@ async fn states() -> Json<Value> {
 }
 
 async fn task_types(State(app): State<App>) -> Json<Value> {
-    Json(json!([task_type_view(&app.harness().task_type)]))
+    let types = app.harness().task_types.values();
+    Json(json!(types.map(task_type_view).collect::<Vec<_>>()))
 }
 
 async fn create_task(

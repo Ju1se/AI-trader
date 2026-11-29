@@ -559,6 +559,7 @@ async fn results_deliveries_and_handoffs_round_trip() {
         next_owner: "alice".into(),
         draft_id: None,
         weights: BTreeMap::new(),
+        report: None,
     };
     let now = store.now();
     task.transition(TaskState::Verifying, now).unwrap();

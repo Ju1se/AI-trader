@@ -15,7 +15,7 @@ use trade_core::{
     ActionIntentStatus, ApprovalId, Completeness, GateError, PreDispatchError, TaskId,
 };
 use trade_gate::run;
-use trade_server::agent::{OBSERVATION, REPLY};
+use trade_server::agent::{ModelPrice, OBSERVATION, REPLY};
 use trade_server::tools::SubmitOrders;
 use trade_server::{AgentModel, Harness, Step};
 
@@ -452,4 +452,57 @@ async fn orders_are_placed_once_per_task() {
         "{again:?}"
     );
     assert_eq!(h.broker.count_orders_for_task(&task), 1);
+}
+
+/// A research task with the model: it gets the research instructions, the draft it proposes
+/// is refused because the task type allows no write, and the report is delivered. Each
+/// reply is booked at the model's price as it comes.
+#[tokio::test]
+async fn the_model_researches_without_writing_and_each_reply_is_booked() {
+    let replies = [
+        r#"{"tool": "research", "args": {}}"#,
+        COMMITTEE_DRAFT,
+        r#"{"tool": "finish", "args": {"note": "report"}}"#,
+    ];
+    let (mut h, script) = agent_harness(common::harness().await, &replies).await;
+    // The script's 900 prompt and 40 completion tokens cost 9 + 1 = 10 cents a reply.
+    let price = ModelPrice {
+        usd_per_mtok_prompt: 100.0,
+        usd_per_mtok_completion: 250.0,
+        usd_per_hour: 0.0,
+    };
+    h.agent = h.agent.take().map(|agent| agent.priced(price));
+    let task = common::start_research(&h, "2026-02-10").await;
+    let Step::Delivered(manifest) = h.advance(&task).await.unwrap() else {
+        panic!("research was not delivered")
+    };
+    assert_eq!(manifest.completeness, Completeness::Complete);
+    assert!(manifest.report.is_some_and(|r| !r.selection.is_empty()));
+    assert_eq!(script.calls(), 3);
+    let said = transcript(&h, &task).await.join("\n");
+    assert!(
+        said.contains("tool_not_in_config:create_rebalance_draft"),
+        "{said}"
+    );
+    assert!(h.store.latest_draft(&task).await.unwrap().is_none());
+    let instructions = script.requests.lock().unwrap()[0]["messages"][0]["content"].clone();
+    assert!(
+        instructions
+            .as_str()
+            .unwrap()
+            .contains("one equity research task")
+    );
+    assert!(script.last_prompt().contains("Research only"));
+    assert!(!script.last_prompt().contains("No draft yet"));
+
+    // The same research by the fixed rules costs the same less the three replies.
+    let fixed = common::harness().await;
+    let same = common::start_research(&fixed, "2026-02-10").await;
+    fixed.advance(&same).await.unwrap();
+    let spent = |t: trade_core::TaskRecord| t.spend.cents();
+    let (by_model, by_rules) = (
+        spent(h.task(&task).await.unwrap()),
+        spent(fixed.task(&same).await.unwrap()),
+    );
+    assert_eq!(by_model, by_rules + 3 * 10);
 }
