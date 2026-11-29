@@ -111,4 +111,6 @@
 {"record_id": "0001193125-11-194791:business", "item": "scale advantage", "stated": false}
 {"record_id": "0001193125-11-194791:mdna", "item": "margin compression", "stated": true}
 {"record_id": "0001193125-11-194791:mdna", "item": "roic-linked", "stated": false}
-{"record_id": "0001234452-14-000320:mdna", "item": "disciplined buyback", "stated": false}
+{"record_id": "0001234452-14-000320:mdna", "item": "disciplined buyback", "stated": true}
+{"record_id": "0000764180-18-000028:mdna", "item": "disciplined buyback", "stated": false}
+{"record_id": "0001744489-24-000276:business", "item": "related-party", "stated": false}

@@ -18,6 +18,9 @@
 //! per model and prompt; on the repository's demo data they are kept in memory only.
 //! `read-check` measures how well the keywords and that model read, against the labels in
 //! `fixtures/reading_labels.jsonl`, and lists what nobody has labelled yet.
+//! `--reader-replies DIR` is for a reader that is not a server, such as a person or an
+//! agent: each prompt is left in DIR as `<key>.prompt.txt`, the reading waits, and a reply
+//! written there as `<key>.reply.json` is read on the next run.
 //!
 //! `evaluate` compares the quant screen alone with the committee on the strategy's dates
 //! and says what this sample can and cannot show; with `--root` it also writes the run to
@@ -55,7 +58,7 @@ const DEMO_DAY: &str = "2026-02-10";
 
 const USAGE: &str = "usage: trade <serve|agent|backtest|evaluate|research|read-check> [--db URL] \
     [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL] [--model NAME] \
-    [--reader-model NAME] [--approve-as NAME]\n       \
+    [--reader-model NAME] [--reader-replies DIR] [--approve-as NAME]\n       \
     trade data --root DIR [--tickers A,B,C] [--years N] [--text-years N] [--positions N] [--refresh]";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -71,6 +74,8 @@ struct Args {
     model: Option<String>,
     /// The model that reads for the specialists, at `model_url`.
     reader_model: Option<String>,
+    /// Where that reader's prompts are left and its replies found, when it is not a server.
+    reader_replies: Option<PathBuf>,
     approve_as: Option<String>,
     /// `--root` as given; `data` writes there and nowhere by default.
     out: Option<PathBuf>,
@@ -95,6 +100,7 @@ fn parse_args() -> Result<Args> {
         model_url: env("AITRADER_MODEL_URL"),
         model: env("AITRADER_MODEL"),
         reader_model: None,
+        reader_replies: None,
         approve_as: None,
         out: None,
         tickers: DEFAULT_TICKERS.into(),
@@ -113,7 +119,7 @@ fn parse_args() -> Result<Args> {
             parsed.refresh = true;
             continue;
         }
-        const FLAGS: [&str; 12] = [
+        const FLAGS: [&str; 13] = [
             "--db",
             "--as-of",
             "--root",
@@ -121,6 +127,7 @@ fn parse_args() -> Result<Args> {
             "--model-url",
             "--model",
             "--reader-model",
+            "--reader-replies",
             "--approve-as",
             "--tickers",
             "--years",
@@ -141,6 +148,7 @@ fn parse_args() -> Result<Args> {
             "--model-url" => parsed.model_url = Some(value),
             "--model" => parsed.model = Some(value),
             "--reader-model" => parsed.reader_model = Some(value),
+            "--reader-replies" => parsed.reader_replies = Some(PathBuf::from(value)),
             "--tickers" => parsed.tickers = value,
             "--years" => parsed.years = value.parse().map_err(|_| "--years needs a number")?,
             "--text-years" => {
@@ -319,7 +327,14 @@ async fn run() -> Result<()> {
         if !matches!(args.command.as_str(), "serve" | "research" | "read-check") {
             return Err("--reader-model is for serve, research and read-check".into());
         }
-        let url = (args.model_url.as_deref()).ok_or("--reader-model needs --model-url")?;
+        // A reader answered from a folder is never called: any address will do.
+        let url = match (&args.model_url, &args.reader_replies) {
+            (_, Some(_)) => "http://127.0.0.1:9/v1",
+            (Some(url), None) => url.as_str(),
+            (None, None) => {
+                return Err("--reader-model needs --model-url or --reader-replies".into());
+            }
+        };
         let key = std::env::var("AITRADER_MODEL_API_KEY").ok();
         // Room for a reasoning model's thinking before a list of findings: twice the
         // longest reply seen in 240 readings (2,100 tokens). The one reply in those that ran
@@ -331,7 +346,11 @@ async fn run() -> Result<()> {
             }
             _ => ReadingCache::memory(),
         };
-        h = h.with_reader(ReaderModel::load(&args.root, model, model_price()?, cache)?);
+        let mut reader = ReaderModel::load(&args.root, model, model_price()?, cache)?;
+        if let Some(folder) = &args.reader_replies {
+            reader = reader.answered_from(folder.clone());
+        }
+        h = h.with_reader(reader);
     }
     let s = &h.strategy;
     let out = match args.command.as_str() {

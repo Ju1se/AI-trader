@@ -110,6 +110,7 @@ cargo run -p trade-server --bin trade -- research --root /tmp/edgar --model-url 
 - 读过的回答存在数据目录的 `readings.jsonl`,同一份年报每个模型只读一次。
 - 每个事项是什么意思、什么不算,写在 `config/strategy.toml` 的 `[specialists.meanings]` 里,提示词会带上;原句和事项名只比字母和数字,空格、标点和引号的写法不影响。
 - 任务的花费或运行时间用完时,模型不再被问,剩下的由关键词读,报告里写明。
+- 阅读的一方不是能调用的服务时(一个人,或者一个 agent),用 `--reader-replies 目录` 代替 `--model-url`:每个提示写成 `<键>.prompt.txt` 留在目录里,这次读取先等着;有人把回答写成同名的 `<键>.reply.json` 之后,再跑一次就会读进来,照样核对原句、进缓存。
 - 换模型之前先量:`trade read-check --root /tmp/edgar [--model-url ... --reader-model M]` 用关键词和模型各读 40 份年报,和 `fixtures/reading_labels.jsonl` 的人工标注比准确率和召回,并列出没标过的。
 
 ## 失败场景

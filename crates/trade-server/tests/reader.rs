@@ -195,6 +195,61 @@ async fn reading_stops_when_the_task_runs_out_of_budget() {
     assert!(outputs.filter(|o| o.assumptions.contains(&stopped)).count() > 2);
 }
 
+/// A reader that is not a server is answered from a folder: the prompts are left there, the
+/// readings wait, and replies written there are read, checked and scored on the next run.
+#[tokio::test]
+async fn a_reader_can_be_answered_from_a_folder() {
+    let folder = std::env::temp_dir().join(format!("replies-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let model = ChatModel::new("http://127.0.0.1:9/v1", "by-hand", None).unwrap();
+    let price = ModelPrice::default();
+    let reader = ReaderModel::load(&common::root(), model, price, ReadingCache::memory())
+        .unwrap()
+        .answered_from(folder.clone());
+    let h = common::harness().await;
+    let (s, labels) = (&h.strategy, folder.join("no-labels.jsonl"));
+    let official = &s.research.official_sources;
+    let check = || read_check(&h.market, &s.specialists, official, &labels, Some(&reader));
+
+    // Nothing is answered yet: every reading that would be sent waits, with its prompt left.
+    let waiting = check().await.unwrap();
+    let why = json!({"instructions_in_the_text": 3, "waiting_for_a_reply": 21});
+    assert_eq!(waiting["model"]["failed_by"], why);
+    let prompts: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().collect();
+    assert_eq!(prompts.len(), 21);
+
+    // Someone answers: one finding for CAT_IND's footnotes, nothing for the rest.
+    for prompt in prompts {
+        let text = std::fs::read_to_string(prompt.path()).unwrap();
+        assert!(text.lines().all(|line| line.chars().count() <= 160));
+        let cat = text.contains("footnote_forensics") && text.contains("Company CAT_IND");
+        let findings = if cat {
+            json!([{"kind": "negative", "item": "material weakness", "quote": CAT_SENTENCE}])
+        } else {
+            json!([])
+        };
+        let name = prompt
+            .file_name()
+            .to_string_lossy()
+            .replace(".prompt.txt", ".reply.json");
+        std::fs::write(
+            folder.join(name),
+            json!({ "findings": findings }).to_string(),
+        )
+        .unwrap();
+    }
+    let answered = check().await.unwrap();
+    assert_eq!(
+        answered["model"]["failed_by"],
+        json!({"instructions_in_the_text": 3})
+    );
+    assert_eq!(
+        answered["readers"]["by-hand"]["vetoing_negative"]["reported"],
+        1
+    );
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// The rebalance never reads with a model: a task type that writes cannot ask for it.
 #[test]
 fn only_a_task_type_that_writes_nothing_may_read_with_a_model() {

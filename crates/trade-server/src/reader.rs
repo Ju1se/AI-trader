@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use trade_adapters::{ChatMessage, ChatModel};
+use trade_adapters::{ChatMessage, ChatModel, Reply};
 use trade_core::{AsOfDate, ReadOnlyPitView, UntrustedFiling, sha256_hex};
 use trade_research::{
     FilingRules, ModelReadings, RawFinding, Reading, Specialists, check_findings,
@@ -170,6 +170,9 @@ pub struct ReaderModel {
     pub price: ModelPrice,
     template: String,
     cache: ReadingCache,
+    /// Set when the reader is not a server to call: prompts are left in this folder and the
+    /// replies are read from it (see [`ReaderModel::answered_from`]).
+    replies: Option<PathBuf>,
 }
 
 impl ReaderModel {
@@ -189,7 +192,18 @@ impl ReaderModel {
             price,
             template,
             cache,
+            replies: None,
         })
+    }
+
+    /// The same reader, answered out of band: by a person, or by a model that cannot be
+    /// called as a server. Each prompt without a reply is written to `folder` as
+    /// `<key>.prompt.txt`, and the reading waits; once `<key>.reply.json` is there it is
+    /// read as the model's reply, checked and kept like any other. The model is never
+    /// called, and such replies are not metered.
+    pub fn answered_from(mut self, folder: PathBuf) -> Self {
+        self.replies = Some(folder);
+        self
     }
 
     /// Which instructions these are, for the record.
@@ -246,14 +260,29 @@ impl ReaderModel {
                 cached
             }
             None => {
-                if let Some(limit) = stop {
-                    return Reading::NotRead(format!("stopped_by_limit:{limit}"));
-                }
                 let started = Instant::now();
-                let mut reply = self.model.complete_json(&messages).await;
-                if matches!(&reply, Err(e) if e.starts_with("model_unreachable")) {
-                    reply = self.model.complete_json(&messages).await;
-                }
+                let reply = match &self.replies {
+                    Some(folder) => match left_reply(folder, &key, &messages) {
+                        Some(content) => Ok(Reply {
+                            content,
+                            prompt_tokens: 0,
+                            completion_tokens: 0,
+                        }),
+                        None => return Reading::NotRead("waiting_for_a_reply".into()),
+                    },
+                    None => {
+                        if let Some(limit) = stop {
+                            return Reading::NotRead(format!("stopped_by_limit:{limit}"));
+                        }
+                        let first = self.model.complete_json(&messages).await;
+                        match first {
+                            Err(e) if e.starts_with("model_unreachable") => {
+                                self.model.complete_json(&messages).await
+                            }
+                            reply => reply,
+                        }
+                    }
+                };
                 let reply = match reply {
                     Ok(reply) => reply,
                     // Not kept: the model may answer next time.
@@ -337,6 +366,51 @@ impl ReaderModel {
         }
         Ok((readings, stats))
     }
+}
+
+/// The reply to `key` that was left in `folder`, as `<key>.reply.json`. Without one, the
+/// prompt is written there as `<key>.prompt.txt` for whoever answers: the instructions, then
+/// the filing, in lines short enough to read.
+fn left_reply(folder: &Path, key: &str, messages: &[ChatMessage]) -> Option<String> {
+    if let Ok(reply) = std::fs::read_to_string(folder.join(format!("{key}.reply.json"))) {
+        return Some(reply);
+    }
+    let prompt = folder.join(format!("{key}.prompt.txt"));
+    if !prompt.exists() {
+        let parts: Vec<String> = (messages.iter())
+            .map(|m| format!("===== {} =====\n{}", m.role, wrapped(&m.content, 160)))
+            .collect();
+        let written = std::fs::create_dir_all(folder)
+            .and_then(|()| std::fs::write(&prompt, parts.join("\n")));
+        if let Err(why) = written {
+            eprintln!("prompt not written: {}: {why}", prompt.display());
+        }
+    }
+    None
+}
+
+/// `text` in lines of at most `width` characters, broken at spaces. A filing section is one
+/// line of thousands of characters, which nothing that reads by lines can take in. Quotes
+/// are compared by letters and digits, so where a line breaks does not matter.
+fn wrapped(text: &str, width: usize) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let mut length = 0;
+        for word in line.split(' ') {
+            let size = word.chars().count();
+            if length > 0 && length + 1 + size > width {
+                out.push('\n');
+                length = 0;
+            } else if length > 0 {
+                out.push(' ');
+                length += 1;
+            }
+            out.push_str(word);
+            length += size;
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// The findings in a reply: `{"findings": [{"kind", "item", "quote"}, ...]}`.
