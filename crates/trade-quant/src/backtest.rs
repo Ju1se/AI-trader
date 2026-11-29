@@ -87,7 +87,8 @@ pub struct Summary {
     pub excess_std_error: Option<f64>,
     pub excess_interval_95: Option<[f64; 2]>,
     pub avg_turnover: f64,
-    /// The one-way cost at which the mean excess return is zero.
+    /// The one-way cost at which the mean excess return is zero. Zero or below means the
+    /// strategy trails the benchmark before any cost, so no cost leaves it ahead.
     pub break_even_cost_bps: Option<f64>,
     pub max_adv_participation: f64,
     pub avg_rank_ic: Option<f64>,
@@ -488,10 +489,17 @@ pub fn pitfalls(
         row(
             "costs",
             format!(
-                "{} bps one way on every trade; the mean excess return is zero at {} bps",
+                "{} bps one way on every trade; {}",
                 config.one_way_cost.0,
-                s.break_even_cost_bps
-                    .map_or("an undefined number of".into(), |b| b.to_string())
+                match s.break_even_cost_bps {
+                    Some(bps) if bps > 0.0 => {
+                        format!("the mean excess return is zero at {bps} bps")
+                    }
+                    Some(_) => "the strategy trails the benchmark before costs, so no cost \
+                                leaves it ahead"
+                        .into(),
+                    None => "nothing was traded".into(),
+                }
             ),
         ),
         row(
@@ -594,8 +602,14 @@ mod tests {
         assert!((s.years - 2.0014).abs() < 1e-4);
         assert!((s.annualized_return - 0.0984).abs() < 2e-4);
         assert_eq!(s.benchmark_cumulative_return, 0.2075);
-        // Gross excess is 0.05, 0.0 and -0.05: zero on average, so no cost is affordable.
+        // Gross excess is 0.05, 0.0 and -0.05: zero on average, so no cost is affordable,
+        // and the list of pitfalls says so instead of naming a cost.
         assert_eq!(s.break_even_cost_bps, Some(0.0));
+        let costs = &pitfalls(&bt, &config(10, 3), &[])[3];
+        assert!(
+            costs.engine.contains("trails the benchmark before costs"),
+            "{costs:?}"
+        );
         assert!(!s.insufficient_sample);
         assert!(s.sharpe_ratio.is_some() && s.max_drawdown.is_some());
     }
