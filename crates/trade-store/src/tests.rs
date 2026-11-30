@@ -46,6 +46,7 @@ fn config() -> TaskTypeConfig {
         waits: Default::default(),
         plan: Vec::new(),
         reader: Default::default(),
+        reader_specialists: vec![],
     }
 }
 

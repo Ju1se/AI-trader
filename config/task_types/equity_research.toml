@@ -6,10 +6,11 @@
 #
 # The specialists' filings are read by a model when one is given (`--reader-model`), and
 # the report then sets the keywords' reading beside it (R5, Diagram 2 ROUTE and DELEGATE).
-# Only a task type that writes nothing may read with a model.
+# Only a task type that writes nothing may read with a model, and the model reads only for
+# the specialists it was measured for; the others keep the keywords.
 
 task_type = "equity_research"
-version = "1.1.0"
+version = "1.2.0"
 shape_level = "MultiAgent"
 shape_rationale = "The rebalance's research on its own. Its reports, kept dated, are the forward record that later evidence for more autonomy, or for model specialists, is drawn from."
 autonomy_level = "Shadow"
@@ -20,6 +21,10 @@ done_criteria = [
 ]
 # keywords, model, or model_negatives (the model reads only what went wrong).
 reader = "model"
+# The specialists the model reads for; leave it out and it reads for all three. Only
+# footnote_forensics was measured on reports the model had not been tuned on
+# (docs/rust-architecture.md 8.18): moat and management_capalloc were not.
+reader_specialists = ["footnote_forensics"]
 
 # Reads only. Any other tool is refused, a draft or an order included.
 [allowed_tools]

@@ -154,6 +154,11 @@ pub struct TaskTypeConfig {
     /// Who reads the specialists' filings.
     #[serde(default)]
     pub reader: ReaderKind,
+    /// The specialists a model reads for; the others keep the keywords. Empty means all of
+    /// them. A model reads for a specialist once it has been measured for that specialist's
+    /// items (Agent 7 PREPARE: raise autonomy only on evidence).
+    #[serde(default)]
+    pub reader_specialists: Vec<String>,
 }
 
 /// Who reads the specialists' filings (Diagram 2 ROUTE): the keyword rules, or a model whose

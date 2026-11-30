@@ -421,18 +421,19 @@ impl ReaderModel {
         (readings, stats)
     }
 
-    /// Every examined company's latest official filings, read for every specialist. A
-    /// report that is not read, for whatever reason, goes to the keywords whole: see
-    /// [`ReaderModel::read_many`] for when.
+    /// Every examined company's latest official filings, read for the specialists in `only`
+    /// (all of them when it is empty). A report that is not read, for whatever reason, goes
+    /// to the keywords whole: see [`ReaderModel::read_many`] for when.
     pub async fn read_all(
         &self,
-        specialists: &Specialists,
+        (specialists, only): (&Specialists, &[String]),
         view: &(dyn ReadOnlyPitView + Sync),
         as_of: &AsOfDate,
         examine: &BTreeSet<&str>,
         negatives_only: bool,
         limit_reached: &(dyn Fn(&ReadStats) -> Option<String> + Sync),
     ) -> Result<(ModelReadings, ReadStats), String> {
+        let mut readings = ModelReadings::new(self.model.name(), negatives_only).only_for(only);
         let mut filed = Vec::with_capacity(examine.len());
         for ticker in examine {
             filed.push(view.get_pit_filings(ticker, as_of)?);
@@ -441,7 +442,7 @@ impl ReaderModel {
         for filings in &filed {
             for (specialist, rules) in specialists.readers() {
                 let read = rules.counted(filings);
-                if !read.is_empty() {
+                if !read.is_empty() && readings.reads_for(specialist) {
                     let ask = Ask {
                         specialist,
                         rules,
@@ -453,7 +454,6 @@ impl ReaderModel {
             }
         }
         let (read, stats) = self.read_many(&asked, limit_reached).await;
-        let mut readings = ModelReadings::new(self.model.name(), negatives_only);
         for ((ask, filings), reading) in asked.iter().zip(read) {
             readings.insert(ask.specialist, filings, reading);
         }
