@@ -1,12 +1,14 @@
 //! `trade read-check`: how well each reader reads, measured before a model reads for the
 //! specialists (R5; Diagram 2 ROUTE, Diagram 6 FALSIFY).
 //!
-//! The unit is one record and one item: does this section state that about the company?
+//! A label is for one record and one item: does this section state that about the company?
 //! Labels are pooled: whatever any reader reports is labelled once, by a person, in
 //! `fixtures/reading_labels.jsonl` (record, item, true or false; no text from the filing).
-//! Precision is over the labelled pairs a reader reports; recall is over the labelled true
-//! pairs in the reports read, whichever reader found them. A model's failed reading counts
-//! as a miss.
+//! Precision is over the labelled pairs a reader reports. Recall is counted by report: a
+//! report has an item when a section of it is labelled as stating it, whichever reader
+//! found it, and a reader found it by reporting the item in such a section. A reader is
+//! told to report an item once, so it cannot report it in two sections, and a veto is
+//! decided for a report. A model's failed reading counts as a miss.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -21,7 +23,7 @@ use crate::reader::{Ask, ReadStats, ReaderModel};
 
 /// How many reports are read: every one a rule flags, then a fixed sample up to this.
 const REPORTS: usize = 40;
-/// Below this many labelled true pairs in a class, its recall is not reported.
+/// Below this many reports' items labelled true in a class, its recall is not reported.
 const ENOUGH: usize = 10;
 /// The bar a model must clear, fixed before any model was measured.
 const BAR: f64 = 0.8;
@@ -136,13 +138,17 @@ fn wilson(k: usize, n: usize) -> [f64; 2] {
 }
 
 type Pairs = BTreeMap<(String, String), String>;
+/// One report read and one item: what recall is counted over.
+type Unit = (usize, String);
 
-/// Precision and recall of one reader's pairs, class by class.
+/// Precision of one reader's pairs and its recall of the reports' items, class by class.
+/// `report_of` says which report a record belongs to.
 fn score(
     reported: &Pairs,
     labelled: &BTreeMap<(String, String), bool>,
-    truth: &BTreeMap<&'static str, BTreeSet<(String, String)>>,
+    truth: &BTreeMap<&'static str, BTreeSet<Unit>>,
     class_of: &BTreeMap<String, &'static str>,
+    report_of: &BTreeMap<&str, usize>,
 ) -> BTreeMap<&'static str, Value> {
     let mut out = BTreeMap::new();
     for class in ["vetoing_negative", "other_negative", "positive"] {
@@ -155,7 +161,13 @@ fn score(
             .collect();
         let right = judged.iter().filter(|t| **t).count();
         let pool = &truth[class];
-        let found = pool.iter().filter(|p| reported.contains_key(*p)).count();
+        // Found by a pair reported where the label says it is stated: a wrong quote from
+        // a report that states the item elsewhere finds nothing.
+        let hits: BTreeSet<Unit> = (mine.iter())
+            .filter(|pair| labelled.get(**pair) == Some(&true))
+            .filter_map(|(record, item)| Some((*report_of.get(record.as_str())?, item.clone())))
+            .collect();
+        let found = pool.intersection(&hits).count();
         let precision = (!judged.is_empty()).then(|| right as f64 / judged.len() as f64);
         let recall = (pool.len() >= ENOUGH).then(|| found as f64 / pool.len() as f64);
         out.insert(
@@ -242,25 +254,24 @@ pub async fn read_check(
         }
     }
 
-    // The labelled true pairs in the reports read, by class: the pool recall is over.
-    let read_records: BTreeSet<&str> = (chosen.iter())
-        .flat_map(|r| r.iter().map(|f| f.record_id.as_str()))
+    // Which report each record read belongs to; the labelled true pairs among them; and,
+    // by class, the reports' items those make true: the pool recall is over.
+    let report_of: BTreeMap<&str, usize> = (chosen.iter().enumerate())
+        .flat_map(|(k, report)| report.iter().map(move |f| (f.record_id.as_str(), k)))
         .collect();
-    let mut truth: BTreeMap<&'static str, BTreeSet<(String, String)>> = BTreeMap::new();
+    let known: Vec<&(String, String)> = (labelled.iter())
+        .filter(|((record, item), stated)| {
+            **stated && report_of.contains_key(record.as_str()) && class_of.contains_key(item)
+        })
+        .map(|(pair, _)| pair)
+        .collect();
+    let mut truth: BTreeMap<&'static str, BTreeSet<Unit>> = BTreeMap::new();
     for class in ["vetoing_negative", "other_negative", "positive"] {
         truth.insert(class, BTreeSet::new());
     }
-    for ((record, item), stated) in &labelled {
-        if let (true, true, Some(class)) = (
-            *stated,
-            read_records.contains(record.as_str()),
-            class_of.get(item),
-        ) {
-            truth
-                .entry(class)
-                .or_default()
-                .insert((record.clone(), item.clone()));
-        }
+    for (record, item) in known.iter().copied() {
+        let unit = (report_of[record.as_str()], item.clone());
+        truth.entry(class_of[item]).or_default().insert(unit);
     }
 
     let mut unlabelled: BTreeMap<(String, String), Value> = BTreeMap::new();
@@ -278,9 +289,9 @@ pub async fn read_check(
     }
 
     // Every pair a reader reported or a label calls true: who reported it, and the label.
-    let known = truth.values().flatten();
-    let all: BTreeSet<&(String, String)> =
-        (keywords.keys().chain(model.keys())).chain(known).collect();
+    let all: BTreeSet<&(String, String)> = (keywords.keys().chain(model.keys()))
+        .chain(known.iter().copied())
+        .collect();
     let pairs: Vec<Value> = (all.into_iter())
         .map(|key| {
             let by: Vec<&str> = [("keywords", &keywords), ("model", &model)]
@@ -292,17 +303,19 @@ pub async fn read_check(
         })
         .collect();
 
-    let mut readers = json!({"keywords": score(&keywords, &labelled, &truth, &class_of)});
+    let scored = |pairs: &Pairs| score(pairs, &labelled, &truth, &class_of, &report_of);
+    let mut readers = json!({"keywords": scored(&keywords)});
     let mut out = json!({
         "reports": chosen.len(),
         "flagged_reports": flagged,
         "labels": labelled.len(),
+        "recall_counted_by": "report",
         "pairs": pairs,
         "unlabelled": unlabelled.into_values().collect::<Vec<_>>(),
     });
     if let Some(reader) = reader {
         let name = reader.model.name().to_string();
-        let scores = score(&model, &labelled, &truth, &class_of);
+        let scores = scored(&model);
         let ours = &readers["keywords"];
         let precision = |class: &str| scores[class]["precision"].as_f64();
         let clears = |class: &str| precision(class).is_some_and(|p| p >= BAR);
@@ -349,5 +362,53 @@ mod tests {
         assert!((low - 0.4902).abs() < 1e-3 && (high - 0.9433).abs() < 1e-3);
         assert_eq!(wilson(0, 5)[0], 0.0);
         assert!(wilson(5, 5)[1] > 0.999);
+    }
+
+    /// Ten reports state a weakness in two sections each. A reader that reports it once a
+    /// report found all it could; one whose only quote is from a section that does not
+    /// state it found nothing there.
+    #[test]
+    fn recall_counts_a_report_once_and_only_by_a_right_quote() {
+        let item = "material weakness".to_string();
+        let ids: Vec<[String; 3]> = (0..10)
+            .map(|k| ["controls", "mdna", "business"].map(|section| format!("R{k}:{section}")))
+            .collect();
+        let (mut labelled, mut report_of, mut units) =
+            (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
+        for (k, [controls, discussion, business]) in ids.iter().enumerate() {
+            for (record, stated) in [(controls, true), (discussion, true), (business, false)] {
+                labelled.insert((record.clone(), item.clone()), stated);
+                report_of.insert(record.as_str(), k);
+            }
+            units.insert((k, item.clone()));
+        }
+        let class_of: BTreeMap<String, &'static str> = [(item.clone(), "vetoing_negative")].into();
+        let truth: BTreeMap<&'static str, BTreeSet<Unit>> = [
+            ("vetoing_negative", units),
+            ("other_negative", BTreeSet::new()),
+            ("positive", BTreeSet::new()),
+        ]
+        .into();
+        let reading = |which: &dyn Fn(usize) -> usize| -> Value {
+            let reported: Pairs = (ids.iter().enumerate())
+                .map(|(k, sections)| ((sections[which(k)].clone(), item.clone()), String::new()))
+                .collect();
+            json!(score(&reported, &labelled, &truth, &class_of, &report_of))["vetoing_negative"]
+                .clone()
+        };
+        // One section a report, the first or the second: every report's weakness is found.
+        let once = reading(&|k| k % 2);
+        assert_eq!(
+            (&once["true_in_pool"], &once["found"]),
+            (&json!(10), &json!(10))
+        );
+        assert_eq!(
+            (&once["recall"], &once["precision"]),
+            (&json!(1.0), &json!(1.0))
+        );
+        // In the last report only the section that does not state it is quoted.
+        let slip = reading(&|k| if k == 9 { 2 } else { 0 });
+        assert_eq!((&slip["found"], &slip["recall"]), (&json!(9), &json!(0.9)));
+        assert_eq!(slip["precision"], json!(0.9));
     }
 }
