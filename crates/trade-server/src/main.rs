@@ -2,7 +2,7 @@
 //! Command line: `trade <serve|agent|backtest|evaluate|research|read-check> [--db URL]
 //! [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL] [--model NAME]
 //! [--reader-model NAME] [--reader-replies DIR] [--reports N] [--specialist NAME]
-//! [--approve-as NAME]`, `trade data --root DIR [--tickers A,B,C] [--years N]
+//! [--approve-as NAME]`, `trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N]
 //! [--text-years N] [--positions N] [--refresh]`, and `trade texts --root DIR --filings FILE`.
 //!
 //! `serve` and `agent` use a model behind an OpenAI-compatible API when `--model-url` and
@@ -38,7 +38,9 @@
 //!
 //! `data` builds a folder of real market data for `--root`: annual reports from SEC EDGAR
 //! and prices from Yahoo. The SEC asks who is calling, so `SEC_CONTACT` must be set to a name
-//! and an email address; it is sent to sec.gov and kept nowhere.
+//! and an email address; it is sent to sec.gov and kept nowhere. The data ends with the last
+//! day whose trading is over, or on `--as-of` when that is earlier. Prices are kept under
+//! the dates asked for, so they are asked for again only once another day has closed.
 //!
 //! `texts` builds a folder with only the text of the 10-Ks listed in FILE (one JSON object a
 //! line, with `cik` and `accession`), each with a report of the same company some years
@@ -68,7 +70,7 @@ const USAGE: &str = "usage: trade <serve|agent|backtest|evaluate|research|read-c
     [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL] [--model NAME] \
     [--reader-model NAME] [--reader-replies DIR] [--reports N] [--specialist NAME] \
     [--approve-as NAME]\n       \
-    trade data --root DIR [--tickers A,B,C] [--years N] [--text-years N] [--positions N] [--refresh]\n       \
+    trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N] [--text-years N] [--positions N] [--refresh]\n       \
     trade texts --root DIR --filings FILE";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -230,7 +232,7 @@ async fn data(args: &Args) -> Result<()> {
         benchmark: "SPY".into(),
         sec_contact: std::env::var("SEC_CONTACT").ok(),
         refresh: args.refresh,
-        until: None,
+        until: args.as_of.clone(),
     })
     .await?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
