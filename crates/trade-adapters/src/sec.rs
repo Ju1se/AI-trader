@@ -491,13 +491,33 @@ static TAG: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?s)<[^>]+>"));
 static ENTITY: LazyLock<Regex> = LazyLock::new(|| pattern(r"&(#x?[0-9a-fA-F]+|[a-zA-Z0-9]+);"));
 static SPACE: LazyLock<Regex> = LazyLock::new(|| pattern(r"\s+"));
 static HEADING: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"(?i)item\s*(\d{1,2}\s*[abc]?)\s*[.:\u{2014}\u{2013}-]"));
-/// "see Item 1A", "in Part II, Item 7": a mention inside a sentence, not a heading.
+    LazyLock::new(|| pattern(r"(?i)item\s*(\d{1,2}\s*[abc]?)(?:\s*[.:\u{2014}\u{2013}-])+"));
+/// What stands just before an item's number when the text only mentions the item: a word
+/// that leads to it ("see Item 1A", "in Part II, Item 7", "See also “Item 1A", "under:
+/// “Item 7", "under “Part I, Item 1A"), or an opening quote ("“Item 8. Financial
+/// Statements”"). A straight quote opens when a space stands before it; after a full stop
+/// it closed the sentence before a heading ("... Operations." Item 1A. Risk Factors").
 static MENTION: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(
-        r#"(?i)\b(see|in|under|to|of|and|with|at|by|from|our|this|the)\s+(part\s+[iv]+\s*,?\s*)?["\u{201c}']?\s*$"#,
-    )
+    pattern(concat!(
+        r#"(?i)(?:\b(?:see|also|in|under|within|to|of|and|or|with|at|by|from|our|this|the|titled"#,
+        r#"|entitled|caption|captioned|heading|section)\s*:?\s*["\u{201c}']?\s*"#,
+        r#"|\u{201c}\s*|(?:^|\s)"\s*)"#,
+        r#"(?:part\s+[iv]+\s*[.,\u{2014}\u{2013}-]?\s*)?["\u{201c}']?\s*$"#,
+    ))
 });
+/// An item named in a list or in brackets is a mention too: "Financial Statements and
+/// Supplementary Data, Item 8", "“Item 1A. Risk Factors,” Item 7", "(Item 7".
+static LISTED: LazyLock<Regex> = LazyLock::new(|| pattern(r#"[,;(]\s*[\u{201d}"']?\s*$"#));
+/// "PART I, ITEM 1." can head a section: the comma after a part's number is no list.
+static AFTER_PART: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)part\s+[iv]+\s*,\s*$"));
+
+/// Whether an item's number that follows `before` is mentioned in running text, not the
+/// heading of its section. Only the last thirty characters are looked at.
+fn mentioned(before: &str) -> bool {
+    let near = before.char_indices().rev().nth(29).map_or(0, |(at, _)| at);
+    let near = &before[near..];
+    MENTION.is_match(near) || (LISTED.is_match(near) && !AFTER_PART.is_match(near))
+}
 
 /// The characters the named references in 10-Ks stand for: marks, symbols and the accented
 /// letters of company and place names. A name not listed becomes a space.
@@ -592,9 +612,7 @@ fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
         .captures_iter(text)
         .filter_map(|found| {
             let (whole, item) = (found.get(0)?, found.get(1)?);
-            let before = &text[..whole.start()];
-            let near = before.char_indices().rev().nth(29).map_or(0, |(at, _)| at);
-            (!MENTION.is_match(&before[near..])).then(|| {
+            (!mentioned(&text[..whole.start()])).then(|| {
                 let item: String = item.as_str().split_whitespace().collect();
                 (whole.start(), whole.end(), item.to_ascii_lowercase())
             })
@@ -1055,5 +1073,68 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(answer, json!({"ok": true}));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// An item's number in running text is a mention, however the text leads up to it. After
+    /// the end of a sentence, a page number or a part's own line, it heads a section.
+    #[test]
+    fn an_item_named_in_running_text_is_not_a_heading() {
+        for before in [
+            "difficult to predict, including those under \u{201c}Part I, ",
+            "long-term sustainable growth. See also \u{201c}",
+            "statements are presented within \"",
+            "financial condition and operating results under: ",
+            "Financial Statements and Supplementary Data, ",
+            "See Item 1A - \"Risk Factors,\u{201d} ",
+            "discussed in this section titled ",
+            "As described in \u{201c}Part II. ",
+            "discussed below under the caption \" ",
+            "(see Note 12) and (",
+        ] {
+            assert!(mentioned(before), "{before:?}");
+        }
+        for before in [
+            "of Financial Condition and Results of Operations.\" ",
+            "which we refer to as \u{201c}the Plan.\u{201d} ",
+            "Item 2. Properties 21 ",
+            "PART I, ",
+            "TABLE OF CONTENTS PART II ",
+            "",
+        ] {
+            assert!(!mentioned(before), "{before:?}");
+        }
+    }
+
+    /// A section neither ends nor begins where its text names an item. Found on real
+    /// filings: a tenth of the stored sections stopped at such a mention or began at one.
+    #[test]
+    fn a_section_runs_past_the_items_its_text_names() {
+        let page = format!(
+            "<h2>Item 1. Business</h2><p>{} We call it \"the Plan.\"</p>\
+             <h2>Item 1A. Risk Factors</h2><p>{}</p>\
+             <h2>Item 7. Management's Discussion and Analysis</h2><p>{} {} {}</p>\
+             <h2>Item 7A. Market Risk</h2><p>Little.</p>\
+             <h2>ITEM 9A.&#8212; CONTROLS AND PROCEDURES</h2><p>{}</p>\
+             <h2>Item 9B. Other Information</h2>",
+            "We make widgets. ".repeat(40),
+            "Demand may fall. ".repeat(40),
+            "Results may differ from those under &#8220;Part I, Item 1A. Risk Factors,&#8221; \
+             and elsewhere herein.",
+            "Our statements are presented within \"Item 8. Financial Statements and \
+             Supplementary Data\" in this report.",
+            "Sales rose. ".repeat(60),
+            "No material weakness was identified. ".repeat(20),
+        );
+        let found = sections(&page, 6_000);
+        // The two mentions in the discussion do not end it, and start no section of their own.
+        assert!(found["mdna"].contains("and elsewhere herein."));
+        assert!(
+            found["mdna"].contains("in this report.") && found["mdna"].ends_with("Sales rose.")
+        );
+        assert!(found["risk_factors"].starts_with("Risk Factors Demand may fall."));
+        // A quote that closes a sentence does not hide the heading after it.
+        assert!(found["business"].ends_with("We call it \"the Plan.\""));
+        // A heading may have two marks after its number.
+        assert!(found["controls"].starts_with("CONTROLS AND PROCEDURES No material weakness"));
     }
 }
