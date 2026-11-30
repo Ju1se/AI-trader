@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 //! Command line: `trade <serve|agent|backtest|evaluate|research|read-check> [--db URL]
-//! [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL] [--model NAME]
-//! [--reader-model NAME] [--reader-replies DIR] [--reader-concurrency N] [--reports N]
-//! [--specialist NAME] [--approve-as NAME]`, `trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N]
+//! [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--auto-advance] [--model-url URL]
+//! [--model NAME] [--reader-model NAME] [--reader-replies DIR] [--reader-concurrency N]
+//! [--reports N] [--specialist NAME] [--approve-as NAME]`, `trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N]
 //! [--text-years N] [--positions N] [--refresh]`, and `trade texts --root DIR --filings FILE`.
 //!
 //! `serve` and `agent` use a model behind an OpenAI-compatible API when `--model-url` and
@@ -12,6 +12,11 @@
 //! prompt and completion tokens) plus `AITRADER_MODEL_USD_PER_HOUR` (dollars per hour of reply
 //! time, for a model you run yourself); unset, it costs nothing. `backtest` and `evaluate`
 //! never use a model.
+//!
+//! `serve --auto-advance` advances every running task by itself, within two seconds of its
+//! being framed, of a person's decision, or of a deadline that sends it back to work.
+//! Without it a task waits until someone calls `POST /v1/tasks/{id}/advance`, and that
+//! wait counts as working time.
 //!
 //! `--reader-model NAME` (at `--model-url`) reads the filings for the specialists of a task
 //! type that asks for it, the research-only one: `serve`, `research` and `read-check` take
@@ -71,10 +76,11 @@ use trade_server::{AgentModel, App, Harness, RESEARCH, Step};
 const DEMO_DAY: &str = "2026-02-10";
 
 const USAGE: &str = "usage: trade <serve|agent|backtest|evaluate|research|read-check> [--db URL] \
-    [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL] [--model NAME] \
-    [--reader-model NAME] [--reader-replies DIR] [--reader-concurrency N] [--reports N] \
-    [--specialist NAME] [--approve-as NAME]\n       \
-    trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N] [--text-years N] [--positions N] [--refresh]\n       \
+    [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--auto-advance] [--model-url URL] \
+    [--model NAME] [--reader-model NAME] [--reader-replies DIR] [--reader-concurrency N] \
+    [--reports N] [--specialist NAME] [--approve-as NAME]\n       \
+    trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N] [--text-years N] \
+    [--positions N] [--refresh]\n       \
     trade texts --root DIR --filings FILE";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -86,6 +92,8 @@ struct Args {
     root: PathBuf,
     addr: String,
     dev: bool,
+    /// `serve`: advance running tasks without being asked.
+    auto_advance: bool,
     model_url: Option<String>,
     model: Option<String>,
     /// The model that reads for the specialists, at `model_url`.
@@ -120,6 +128,7 @@ fn parse_args() -> Result<Args> {
         root: PathBuf::new(),
         addr: "127.0.0.1:8000".into(),
         dev: env("AITRADER_ENABLE_DEV_ENDPOINTS").is_some_and(|v| v == "true"),
+        auto_advance: false,
         model_url: env("AITRADER_MODEL_URL"),
         model: env("AITRADER_MODEL"),
         reader_model: None,
@@ -144,6 +153,10 @@ fn parse_args() -> Result<Args> {
         }
         if flag == "--refresh" {
             parsed.refresh = true;
+            continue;
+        }
+        if flag == "--auto-advance" {
+            parsed.auto_advance = true;
             continue;
         }
         const FLAGS: [&str; 17] = [
@@ -295,7 +308,8 @@ fn redacted(url: &str) -> String {
     }
 }
 
-/// The HTTP API, with the deadline sweeper running every 30 seconds.
+/// The HTTP API, with the deadline sweeper running every 30 seconds and, with
+/// `--auto-advance`, running tasks advanced every two.
 async fn serve(h: Harness, args: &Args) -> Result<()> {
     let origins: Vec<String> = std::env::var("AITRADER_CORS_ORIGINS")
         .unwrap_or_else(|_| "http://localhost:3000".into())
@@ -313,12 +327,17 @@ async fn serve(h: Harness, args: &Args) -> Result<()> {
             }
         }
     });
+    if args.auto_advance {
+        app.advance_on_its_own(std::time::Duration::from_secs(2));
+    }
     let listener = tokio::net::TcpListener::bind(&args.addr).await?;
+    let on = |yes: bool| if yes { "on" } else { "off" };
     println!(
-        "listening on http://{} (database: {}, dev endpoints: {})",
+        "listening on http://{} (database: {}, dev endpoints: {}, auto-advance: {})",
         args.addr,
         redacted(&args.db),
-        if args.dev { "on" } else { "off" }
+        on(args.dev),
+        on(args.auto_advance)
     );
     axum::serve(listener, app.router(&origins)).await?;
     Ok(())
