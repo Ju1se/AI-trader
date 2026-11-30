@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 //! Command line: `trade <serve|agent|backtest|evaluate|research|read-check> [--db URL]
 //! [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL] [--model NAME]
-//! [--reader-model NAME] [--approve-as NAME]`, and `trade data --root DIR [--tickers A,B,C]
-//! [--years N] [--text-years N] [--positions N] [--refresh]`.
+//! [--reader-model NAME] [--reader-replies DIR] [--reports N] [--specialist NAME]
+//! [--approve-as NAME]`, `trade data --root DIR [--tickers A,B,C] [--years N]
+//! [--text-years N] [--positions N] [--refresh]`, and `trade texts --root DIR --filings FILE`.
 //!
 //! `serve` and `agent` use a model behind an OpenAI-compatible API when `--model-url` and
 //! `--model` are given (or `AITRADER_MODEL_URL` and `AITRADER_MODEL`; `AITRADER_MODEL_API_KEY`
@@ -32,9 +33,16 @@
 //! comes next, these lines are the forward record. Read by a model, the line holds the
 //! keywords' selection and scores beside the model's.
 //!
+//! `read-check --reports N` reads that many reports instead of 40, and `--specialist NAME`
+//! reads and scores for that specialist alone.
+//!
 //! `data` builds a folder of real market data for `--root`: annual reports from SEC EDGAR
 //! and prices from Yahoo. The SEC asks who is calling, so `SEC_CONTACT` must be set to a name
 //! and an email address; it is sent to sec.gov and kept nowhere.
+//!
+//! `texts` builds a folder with only the text of the 10-Ks listed in FILE (one JSON object a
+//! line, with `cik` and `accession`), each with a report of the same company some years
+//! away. It is for `read-check` on reports of companies the strategy does not trade.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -47,9 +55,9 @@ use trade_core::{ReaderKind, ResearchReport, TaskState};
 use trade_quant::{pitfalls, quant_schedule, settle};
 use trade_server::agent::{ModelPrice, OBSERVATION, REPLY};
 use trade_server::api::step_view;
-use trade_server::data::{DEFAULT_TICKERS, DataArgs, build_root};
+use trade_server::data::{DEFAULT_TICKERS, DataArgs, TextArgs, build_root, build_texts};
 use trade_server::evaluate::{evaluate, record};
-use trade_server::readcheck::read_check;
+use trade_server::readcheck::{Scope, read_check};
 use trade_server::reader::{ReaderModel, ReadingCache};
 use trade_server::{AgentModel, App, Harness, RESEARCH, Step};
 
@@ -58,8 +66,10 @@ const DEMO_DAY: &str = "2026-02-10";
 
 const USAGE: &str = "usage: trade <serve|agent|backtest|evaluate|research|read-check> [--db URL] \
     [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL] [--model NAME] \
-    [--reader-model NAME] [--reader-replies DIR] [--approve-as NAME]\n       \
-    trade data --root DIR [--tickers A,B,C] [--years N] [--text-years N] [--positions N] [--refresh]";
+    [--reader-model NAME] [--reader-replies DIR] [--reports N] [--specialist NAME] \
+    [--approve-as NAME]\n       \
+    trade data --root DIR [--tickers A,B,C] [--years N] [--text-years N] [--positions N] [--refresh]\n       \
+    trade texts --root DIR --filings FILE";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -85,6 +95,11 @@ struct Args {
     text_years: Option<u32>,
     positions: usize,
     refresh: bool,
+    /// `texts`: the list of reports to fetch.
+    filings: Option<PathBuf>,
+    /// `read-check`: how many reports, and for which specialist alone.
+    reports: Option<usize>,
+    specialist: Option<String>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -108,6 +123,9 @@ fn parse_args() -> Result<Args> {
         text_years: None,
         positions: 10,
         refresh: false,
+        filings: None,
+        reports: None,
+        specialist: None,
     };
     let mut root = None;
     while let Some(flag) = args.next() {
@@ -119,7 +137,7 @@ fn parse_args() -> Result<Args> {
             parsed.refresh = true;
             continue;
         }
-        const FLAGS: [&str; 13] = [
+        const FLAGS: [&str; 16] = [
             "--db",
             "--as-of",
             "--root",
@@ -133,6 +151,9 @@ fn parse_args() -> Result<Args> {
             "--years",
             "--text-years",
             "--positions",
+            "--filings",
+            "--reports",
+            "--specialist",
         ];
         if !FLAGS.contains(&flag.as_str()) {
             return Err(format!("unknown flag {flag:?}; {USAGE}").into());
@@ -157,6 +178,11 @@ fn parse_args() -> Result<Args> {
             "--positions" => {
                 parsed.positions = value.parse().map_err(|_| "--positions needs a number")?
             }
+            "--filings" => parsed.filings = Some(PathBuf::from(value)),
+            "--reports" => {
+                parsed.reports = Some(value.parse().map_err(|_| "--reports needs a number")?)
+            }
+            "--specialist" => parsed.specialist = Some(value),
             _ => parsed.approve_as = Some(value),
         }
     }
@@ -205,6 +231,20 @@ async fn data(args: &Args) -> Result<()> {
         sec_contact: std::env::var("SEC_CONTACT").ok(),
         refresh: args.refresh,
         until: None,
+    })
+    .await?;
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+/// `trade texts`: build a folder with the text of the listed 10-Ks only.
+async fn texts(args: &Args) -> Result<()> {
+    let summary = build_texts(&TextArgs {
+        root: (args.out.clone()).ok_or("texts needs --root: the folder to write")?,
+        repo: repository(),
+        list: (args.filings.clone()).ok_or("texts needs --filings: the list of reports")?,
+        section_chars: 6_000,
+        sec_contact: std::env::var("SEC_CONTACT").ok(),
     })
     .await?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -315,6 +355,9 @@ async fn run() -> Result<()> {
     let args = parse_args()?;
     if args.command == "data" {
         return data(&args).await;
+    }
+    if args.command == "texts" {
+        return texts(&args).await;
     }
     let mut h = Harness::open(&args.root, &args.db).await?;
     let uses_model = matches!(args.command.as_str(), "serve" | "agent");
@@ -431,7 +474,12 @@ async fn run() -> Result<()> {
             let labels = repository().join("fixtures/reading_labels.jsonl");
             let official = &s.research.official_sources;
             let (specialists, reader) = (&s.specialists, h.reader.as_ref());
-            let mut out = read_check(&h.market, specialists, official, &labels, reader).await?;
+            let scope = Scope {
+                reports: args.reports.unwrap_or(Scope::default().reports),
+                specialist: args.specialist.as_deref(),
+            };
+            let mut out =
+                read_check(&h.market, specialists, official, &labels, reader, scope).await?;
             let headline = json!({
                 "model": out["model"],
                 "readers": out["readers"],

@@ -114,9 +114,14 @@ impl Sources {
         cik: u64,
         since: &str,
     ) -> Result<(Value, Vec<Value>), String> {
+        let facts_url = format!("https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010}.json");
+        let facts = (self.sec.json(&facts_url, &format!("{name}-facts.json"))).await?;
+        Ok((facts, self.filing_pages(name, cik, since).await?))
+    }
+
+    /// The pages of one registrant's filings back to `since`, cached under `name`.
+    async fn filing_pages(&self, name: &str, cik: u64, since: &str) -> Result<Vec<Value>, String> {
         let (sec, api) = (&self.sec, "https://data.sec.gov");
-        let facts_url = format!("{api}/api/xbrl/companyfacts/CIK{cik:010}.json");
-        let facts = sec.json(&facts_url, &format!("{name}-facts.json")).await?;
         let submissions_url = format!("{api}/submissions/CIK{cik:010}.json");
         let newest = (sec.json(&submissions_url, &format!("{name}-submissions.json"))).await?;
         // The first page holds the latest thousand filings; older ones are on pages it names.
@@ -133,7 +138,46 @@ impl Sources {
                 pages.push(sec.json(&format!("{api}/submissions/{name}"), name).await?);
             }
         }
-        Ok((facts, pages))
+        Ok(pages)
+    }
+
+    /// The text of the 10-K `accession` and of the same company's 10-K some years away to
+    /// hold against it (see [`control_for`]), as rows of the market file's `filings`, with
+    /// what was read. Nothing else is fetched: no prices and no figures. This is for
+    /// measuring how a reader reads reports of companies the strategy does not trade.
+    pub async fn texts(
+        &self,
+        cik: u64,
+        accession: &str,
+        section_chars: usize,
+    ) -> Result<(Value, Vec<Value>), String> {
+        let pages = (self.filing_pages(&format!("filer-{cik}"), cik, TEXTS_SINCE)).await?;
+        let filings = annual_filings(&pages);
+        let event = (filings.iter().find(|f| f.accession == accession))
+            .ok_or_else(|| format!("not_an_annual_report_of_this_company:{accession}"))?;
+        // A company no longer listed has no ticker: its SEC number names it.
+        let ticker = (pages[0].pointer("/tickers/0").and_then(Value::as_str))
+            .map_or_else(|| format!("CIK{cik}"), str::to_string);
+        let (mut read, mut rows) = (Vec::new(), Vec::new());
+        for (role, filing) in [
+            ("event", Some(event)),
+            ("control", control_for(&filings, event)),
+        ] {
+            let Some(filing) = filing else { continue };
+            let texts = (self.sec.report_sections(cik, filing, section_chars)).await?;
+            read.push(json!({
+                "role": role, "accession": filing.accession, "period": filing.period,
+                "filed": filing.filed, "sections": texts.keys().collect::<Vec<_>>(),
+            }));
+            rows.extend(
+                texts
+                    .iter()
+                    .map(|(section, content)| text_row(&ticker, filing, section, content)),
+            );
+        }
+        let about =
+            json!({"cik": cik, "name": pages[0]["name"], "ticker": ticker, "reports": read});
+        Ok((about, rows))
     }
 
     /// A company's prices and its 10-Ks from `since` to `until`, with the text of the 10-Ks
@@ -530,6 +574,35 @@ fn record(
     })
 }
 
+/// How far back the lists of a company's filings are read for [`Sources::texts`]: reports
+/// carry sections in this form from about then.
+const TEXTS_SINCE: &str = "2008-01-01";
+
+/// One section of a 10-K as a row of the market file's `filings`.
+fn text_row(ticker: &str, filing: &AnnualFiling, section: &str, content: &str) -> Value {
+    json!({
+        "record_id": format!("{}:{section}", filing.accession),
+        "ticker": ticker, "market": "US", "source": SOURCE_10K,
+        "section": section, "period_end": filing.period,
+        "filing_date": filing.filed, "content": content,
+    })
+}
+
+/// The report to hold against `event`: the same company's 10-K for the fiscal year three
+/// years earlier, and failing that three later, two earlier, two later. That is far enough
+/// for what went wrong in one year not to be in the other's text, and near enough to be
+/// the same business.
+pub fn control_for<'a>(
+    filings: &'a [AnnualFiling],
+    event: &AnnualFiling,
+) -> Option<&'a AnnualFiling> {
+    let year = |f: &AnnualFiling| f.period.get(..4)?.parse::<i32>().ok();
+    let of = year(event)?;
+    [-3, 3, -2, 2]
+        .iter()
+        .find_map(|gap| filings.iter().find(|f| year(f) == Some(of + gap)))
+}
+
 /// The market file for `companies`. `benchmark` is a broad index's prices, for each
 /// company's cost of capital. `quarters` is how many quarter ends to rebalance on, counted
 /// back from the latest; the latest day closes the last period.
@@ -607,12 +680,7 @@ pub fn build(
         latest = latest.max(days[days.len() - 1].date.clone());
         for report in &company.reports {
             for (section, content) in &report.texts {
-                filings.push(json!({
-                    "record_id": format!("{}:{section}", report.filing.accession),
-                    "ticker": company.ticker, "market": "US", "source": SOURCE_10K,
-                    "section": section, "period_end": report.filing.period,
-                    "filing_date": report.filing.filed, "content": content,
-                }));
+                filings.push(text_row(&company.ticker, &report.filing, section, content));
             }
         }
         financials.extend(records.into_iter().map(|r| r.row));
@@ -661,7 +729,7 @@ pub fn build(
             "operating_income": "as tagged, or income before taxes plus interest expense",
             "wacc": "4% plus 5.5% times the stock's three-year monthly beta to the benchmark before the filing, kept between 6% and 12%",
             "roic": format!("EBIT after a {:.0}% tax rate, over equity plus debt minus cash", TAX_RATE * 100.0),
-            "texts": "the business, risk-factor and management-discussion sections of each 10-K, cut to a fixed length",
+            "texts": "the business, risk-factor, legal-proceedings, management-discussion and controls sections of each 10-K, cut to a fixed length",
         },
     });
     let market = json!({
@@ -693,6 +761,31 @@ mod tests {
     use crate::yahoo::Day;
     use trade_core::{AsOfDate, PitMarketSource, date_of_day, day_number};
 
+    /// The report held against one is three fiscal years earlier; failing that three years
+    /// later, then two earlier, then two later. With nothing that near there is none.
+    #[test]
+    fn the_report_held_against_one_is_some_years_away() {
+        let of = |years: &[&str]| -> Vec<AnnualFiling> {
+            (years.iter())
+                .map(|year| AnnualFiling {
+                    accession: format!("A{year}"),
+                    filed: format!("{}-02-20", year.parse::<i32>().unwrap() + 1),
+                    period: format!("{year}-12-31"),
+                    document: "a.htm".into(),
+                })
+                .collect()
+        };
+        let held = |years: &[&str]| -> Option<String> {
+            let filings = of(years);
+            let event = filings.iter().find(|f| f.accession == "A2018").unwrap();
+            control_for(&filings, event).map(|f| f.accession.clone())
+        };
+        assert_eq!(held(&["2015", "2016", "2018", "2021"]).unwrap(), "A2015");
+        assert_eq!(held(&["2016", "2018", "2020", "2021"]).unwrap(), "A2021");
+        assert_eq!(held(&["2016", "2017", "2018", "2020"]).unwrap(), "A2016");
+        assert_eq!(held(&["2017", "2018", "2019", "2020"]).unwrap(), "A2020");
+        assert_eq!(held(&["2017", "2018", "2019"]), None);
+    }
     /// Weekdays from 2020 to 2024 at a flat price.
     fn flat_prices(close: f64, splits: &[(&str, f64)]) -> PriceHistory {
         let days = (day_number("2020-01-01")..=day_number("2024-12-31"))

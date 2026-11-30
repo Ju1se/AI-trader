@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use trade_adapters::{ChatModel, FixtureMarket, PaperBroker};
 use trade_core::{DeliveryManifest, ReaderKind, TaskId, UsdCents};
 use trade_server::agent::ModelPrice;
-use trade_server::readcheck::read_check;
+use trade_server::readcheck::{Scope, read_check};
 use trade_server::reader::{ReaderModel, ReadingCache};
 use trade_server::{Harness, PAPER_BROKER_KEY, REBALANCE, RESEARCH, Step, load_task_types};
 use trade_store::Store;
@@ -209,7 +209,16 @@ async fn a_reader_can_be_answered_from_a_folder() {
     let h = common::harness().await;
     let (s, labels) = (&h.strategy, folder.join("no-labels.jsonl"));
     let official = &s.research.official_sources;
-    let check = || read_check(&h.market, &s.specialists, official, &labels, Some(&reader));
+    let check = || {
+        read_check(
+            &h.market,
+            &s.specialists,
+            official,
+            &labels,
+            Some(&reader),
+            Scope::default(),
+        )
+    };
 
     // Nothing is answered yet: every reading that would be sent waits, with its prompt left.
     let waiting = check().await.unwrap();
@@ -276,9 +285,16 @@ async fn read_check_scores_both_readers_against_the_labels() {
     std::fs::write(&labels, rows.join("\n")).unwrap();
     let s = &h.strategy;
     let official = &s.research.official_sources;
-    let out = read_check(&h.market, &s.specialists, official, &labels, Some(&reader))
-        .await
-        .unwrap();
+    let out = read_check(
+        &h.market,
+        &s.specialists,
+        official,
+        &labels,
+        Some(&reader),
+        Scope::default(),
+    )
+    .await
+    .unwrap();
     let vetoing = |by: &str| out["readers"][by]["vetoing_negative"].clone();
     assert_eq!(vetoing("keywords")["precision"], 1.0);
     assert_eq!(vetoing("scripted-reader")["precision"], 0.0);
@@ -307,5 +323,53 @@ async fn read_check_scores_both_readers_against_the_labels() {
             .unwrap()
             .contains("insider selling")
     );
+    // Every pair is listed with who reported it and what its label says.
+    let pairs = out["pairs"].as_array().unwrap();
+    let trap = (pairs.iter())
+        .find(|p| p["record_id"] == "FIL-TRAP-10K-2024" && p["item"] == "bill-and-hold")
+        .unwrap();
+    assert_eq!(
+        (&trap["stated"], &trap["class"]),
+        (&json!(true), &json!("vetoing_negative"))
+    );
+    assert!(trap["by"].as_array().unwrap().contains(&json!("keywords")));
+    assert!(pairs.iter().any(|p| p["stated"].is_null()));
     std::fs::remove_file(&labels).unwrap();
+}
+
+/// Reading can be for one specialist alone, and of more or fewer reports than the usual
+/// sample: then only that specialist's items are read and scored.
+#[tokio::test]
+async fn read_check_reads_for_one_specialist_and_a_given_number_of_reports() {
+    let h = common::harness().await;
+    let labels = std::env::temp_dir().join("no-such-labels.jsonl");
+    let (s, official) = (&h.strategy, &h.strategy.research.official_sources);
+    let run = |scope| read_check(&h.market, &s.specialists, official, &labels, None, scope);
+    let classes = |out: &Value| -> Vec<String> {
+        let all = out["pairs"].as_array().unwrap().iter();
+        let mut classes: Vec<String> = all.map(|p| p["class"].as_str().unwrap().into()).collect();
+        classes.sort();
+        classes.dedup();
+        classes
+    };
+    let everyone = run(Scope::default()).await.unwrap();
+    assert_eq!(
+        classes(&everyone),
+        ["other_negative", "positive", "vetoing_negative"]
+    );
+    let footnotes = Scope {
+        reports: 0,
+        specialist: Some("footnote_forensics"),
+    };
+    let one = run(footnotes).await.unwrap();
+    assert!(!classes(&one).contains(&"other_negative".to_string()));
+    assert!(classes(&one).contains(&"vetoing_negative".to_string()));
+    // No room beyond the reports a rule flags.
+    assert_eq!(one["reports"], one["flagged_reports"]);
+    assert!(one["reports"].as_u64().unwrap() < everyone["reports"].as_u64().unwrap());
+    let nobody = Scope {
+        reports: 40,
+        specialist: Some("astrologer"),
+    };
+    assert!(run(nobody).await.unwrap_err().contains("astrologer"));
 }

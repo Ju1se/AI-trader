@@ -11,7 +11,7 @@ mod sec;
 mod yahoo;
 
 pub use broker::{BrokerFault, BrokerOrderLine, BrokerOrderReceipt, PaperBroker};
-pub use dataset::{Company, Dataset, Report, Sources, build as build_dataset};
+pub use dataset::{Company, Dataset, Report, Sources, build as build_dataset, control_for};
 pub use market::{FixtureMarket, ScopedView};
 pub use model::{ChatMessage, ChatModel, Reply};
 pub use sec::{

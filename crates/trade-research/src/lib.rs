@@ -197,7 +197,9 @@ pub struct FilingRules {
     pub positive: Vec<String>,
     pub negative: Vec<String>,
     /// Sections whose words are not counted. A 10-K's risk factors list what might go
-    /// wrong, so "going concern" there says nothing about what did.
+    /// wrong, so "going concern" there says nothing about what did. Legal proceedings hold
+    /// what the other side claims: only the specialist that looks for investigations reads
+    /// them.
     #[serde(default)]
     pub skip_sections: Vec<String>,
     /// Missingness when the security has no filings before the date.
@@ -553,7 +555,7 @@ impl Default for MoatWorker {
                     "customer churn",
                     "lost market share",
                 ]),
-                skip_sections: terms(&["risk_factors"]),
+                skip_sections: terms(&["risk_factors", "legal"]),
                 missing_without_filings: 0.25,
                 confidence_floor: 0.10,
             },
@@ -669,7 +671,7 @@ impl Default for ManagementCapAllocWorker {
                     "insider selling",
                     "related-party",
                 ]),
-                skip_sections: terms(&["risk_factors"]),
+                skip_sections: terms(&["risk_factors", "legal"]),
                 missing_without_filings: 0.20,
                 confidence_floor: 0.10,
             },

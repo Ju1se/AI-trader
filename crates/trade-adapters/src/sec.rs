@@ -120,10 +120,16 @@ impl SecClient {
     /// A 10-K as plain text. The text is cached, not the document: the document is several
     /// megabytes of markup, and with the text kept the sections can be cut again under new
     /// rules without asking the SEC for anything.
+    ///
+    /// The kept text was made by the rules of the day it was fetched. It is read through
+    /// `printable`, so the codes 128 to 159 an earlier version left in it come out as the
+    /// characters they stand for. The gaps that version left where inline tags and named
+    /// references stood cannot be mended from the text: for those, delete the kept `.txt`
+    /// and the document is fetched again.
     pub async fn report_text(&self, cik: u64, filing: &AnnualFiling) -> Result<String, String> {
         let kept = self.cache.join(format!("{}.txt", filing.accession));
         if let Ok(text) = std::fs::read_to_string(&kept) {
-            return Ok(text);
+            return Ok(printable(&text));
         }
         let (folder, name) = (
             filing.accession.replace('-', ""),
@@ -376,8 +382,25 @@ pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
         }
     }
     if !out.this.contains_key("total_debt") {
-        let parts: Vec<_> = DEBT_PARTS.iter().filter_map(|tags| read(tags)).collect();
-        if !parts.is_empty() {
+        let parts: Vec<_> = DEBT_PARTS.iter().map(|tags| read(tags)).collect();
+        // Long-term debt is most of what a company owes, so parts without it do not add up
+        // to the total: Oracle's FY2012 to FY2015 reports tag commercial paper, at zero,
+        // beside one tag for all its debt. Then that one tag stands.
+        let whole = if parts[0].is_none() {
+            read(DEBT_WITH_LEASES)
+        } else {
+            None
+        };
+        let parts: Vec<_> = parts.into_iter().flatten().collect();
+        if let Some((this, last, rank)) = whole {
+            out.this.insert("total_debt", this);
+            if let Some(last) = last {
+                out.last.insert("total_debt", last);
+            }
+            let tag = DEBT_WITH_LEASES[rank];
+            out.notes
+                .push(format!("total_debt: read from the tag {tag}"));
+        } else if !parts.is_empty() {
             out.this
                 .insert("total_debt", parts.iter().map(|p| p.0).sum());
             // No comparative is not a zero: it is left out.
@@ -387,14 +410,6 @@ pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
             }
             out.notes
                 .push("total_debt: summed from its tagged parts".into());
-        } else if let Some((this, last, rank)) = read(DEBT_WITH_LEASES) {
-            out.this.insert("total_debt", this);
-            if let Some(last) = last {
-                out.last.insert("total_debt", last);
-            }
-            let tag = DEBT_WITH_LEASES[rank];
-            out.notes
-                .push(format!("total_debt: read from the tag {tag}"));
         }
     }
     // The cover page first. Net income over basic earnings per share is the count the
@@ -443,13 +458,20 @@ pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
 }
 
 /// The parts of a 10-K the specialists read: our name, the item number, how its title starts.
-/// Controls and procedures (Item 9A) is where a material weakness is disclosed.
-const SECTIONS: [(&str, &str, &str); 4] = [
+/// Controls and procedures (Item 9A) is where a material weakness is disclosed, and legal
+/// proceedings (Item 3) where an investigation by the SEC is.
+const SECTIONS: [(&str, &str, &str); 5] = [
     ("business", "1", r"(?i)^\s*business"),
     ("risk_factors", "1a", r"(?i)^\s*risk\s+factors"),
+    ("legal", "3", r"(?i)^\s*legal\s+proceedings"),
     ("mdna", "7", r"(?i)^\s*management"),
     ("controls", "9a", r"(?i)^\s*controls\s+and\s+procedures"),
 ];
+/// Sections cut to twice the length of the others. Item 9A ends with the auditor's opinion
+/// on internal control: at the others' length it stopped inside that opinion ("expressed an
+/// unqualified opin"). Item 3 is a list of cases, each as likely as the last to be the one
+/// that matters: at twice the length nine in ten of them are whole.
+const LONG_SECTIONS: [&str; 2] = ["controls", "legal"];
 
 fn pattern(source: &str) -> Regex {
     Regex::new(source).expect("a valid pattern")
@@ -533,7 +555,14 @@ fn plain_text(document: &str) -> String {
     let text = ENTITY.replace_all(&text, |found: &regex::Captures| {
         referenced(&found[1]).unwrap_or(' ').to_string()
     });
-    // A reference, or a page read in the wrong encoding, can leave a code from 128 to 159.
+    printable(&text)
+}
+
+/// Text with only characters that print, and single spaces. A reference, or a page read
+/// in the wrong encoding, can leave a code from 128 to 159: it becomes the Windows-1252
+/// character it stands for. Other control characters become spaces, and soft hyphens and
+/// zero-width marks go.
+fn printable(text: &str) -> String {
     let text: String = text
         .chars()
         .map(|c| match c as u32 {
@@ -546,9 +575,10 @@ fn plain_text(document: &str) -> String {
     SPACE.replace_all(&text, " ").into_owned()
 }
 
-/// The business, risk-factor, management-discussion and controls sections of a 10-K as plain
-/// text, each cut to `limit` characters (controls to twice that). A section that cannot be
-/// found is left out.
+/// The business, risk-factor, legal-proceedings, management-discussion and controls sections
+/// of a 10-K as plain text, each cut to `limit` characters (controls and legal proceedings
+/// to twice that). A section that cannot be found, or that only points elsewhere ("see
+/// Note 12"), is left out.
 ///
 /// A section runs from its heading to the next item heading. The table of contents repeats
 /// every heading, so of several candidates the longest is the section itself.
@@ -584,9 +614,8 @@ fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
             .max_by_key(|body| body.len())
             .unwrap_or_default();
         if best.len() > 500 {
-            // Item 9A ends with the auditor's opinion on internal control: at the others'
-            // length it stopped inside that opinion ("expressed an unqualified opin").
-            let limit = if name == "controls" { 2 * limit } else { limit };
+            let long = LONG_SECTIONS.contains(&name);
+            let limit = if long { 2 * limit } else { limit };
             found.insert(name.to_string(), cut_to(best.trim(), limit));
         }
     }
@@ -720,6 +749,44 @@ pub(crate) mod tests {
                 .notes
                 .contains(&"total_debt: summed from its tagged parts".to_string())
         );
+    }
+
+    /// Parts that leave out long-term debt are not the total. With one tag for all debt
+    /// beside them that tag stands; without one the parts are all there is.
+    #[test]
+    fn debt_without_its_long_term_part_is_read_from_the_whole() {
+        let mut facts = facts();
+        let tags = facts
+            .pointer_mut("/facts/us-gaap")
+            .and_then(Value::as_object_mut)
+            .unwrap();
+        tags.remove("LongTermDebtNoncurrent");
+        let usd = |rows: Vec<Value>| json!({"units": {"USD": rows}});
+        tags.insert(
+            "CommercialPaper".into(),
+            usd(vec![fact("2023-12-31", 0.0, "A23", None)]),
+        );
+        let filings = annual_filings(&[submissions()]);
+        // Short-term borrowings and an empty commercial-paper line: 4, as before.
+        assert_eq!(statement(&facts, &filings[1]).this["total_debt"], 4.0);
+
+        let tags = facts
+            .pointer_mut("/facts/us-gaap")
+            .and_then(Value::as_object_mut)
+            .unwrap();
+        tags.insert(
+            "DebtAndCapitalLeaseObligations".into(),
+            usd(vec![fact("2023-12-31", 40.0, "A23", None)]),
+        );
+        let whole = statement(&facts, &filings[1]);
+        assert_eq!(whole.this["total_debt"], 40.0);
+        assert!(
+            whole
+                .notes
+                .contains(&"total_debt: read from the tag DebtAndCapitalLeaseObligations".into())
+        );
+        // The year the whole tag says nothing about still adds up its parts.
+        assert_eq!(statement(&facts, &filings[0]).this["total_debt"], 5.0);
     }
 
     /// Several share counts on the cover's date are share classes: together they are the
@@ -885,6 +952,39 @@ pub(crate) mod tests {
         assert!(sections("<p>Annual report. See exhibit 13.</p>", 200).is_empty());
     }
 
+    /// Legal proceedings (Item 3) are read at twice the length, so a case far down the list
+    /// is still there. An item that only points to a note is not a section.
+    #[test]
+    fn legal_proceedings_are_a_section_unless_they_only_point_elsewhere() {
+        let report = |legal: &str| {
+            format!(
+                "<p>Item 3. Legal Proceedings 21</p><h2>Item 2. Properties</h2><p>One plant.</p>\
+                 <h2>Item 3. Legal Proceedings</h2><p>{legal}</p>\
+                 <h2>Item 4. Mine Safety Disclosures</h2><p>Not applicable.</p>\
+                 <h2>Item 7. Management's Discussion and Analysis</h2><p>{}</p>\
+                 <h2>Item 7A. Market Risk</h2><p>Little.</p>",
+                "Sales rose. ".repeat(80),
+            )
+        };
+        let cases = format!(
+            "{}In May the staff of the SEC issued a subpoena to the company. {}",
+            "A customer sued over a late delivery. ".repeat(30),
+            "A supplier sued over a bill. ".repeat(40),
+        );
+        let found = sections(&report(&cases), 700);
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["legal", "mdna"]);
+        assert!(found["legal"].starts_with("Legal Proceedings A customer sued"));
+        assert!(found["legal"].contains("issued a subpoena to the company."));
+        assert!(found["legal"].chars().count() > 1_200 && found["mdna"].chars().count() <= 700);
+        assert!(!found["legal"].contains("Mine Safety"));
+
+        let pointer = "For our legal proceedings see Note 12 to the financial statements.";
+        assert_eq!(
+            sections(&report(pointer), 700).keys().collect::<Vec<_>>(),
+            ["mdna"]
+        );
+    }
+
     /// The text reads as the page does: a tag inside a line leaves no gap, a block does,
     /// and references become the characters they stand for, the Windows-1252 codes of older
     /// filings included.
@@ -906,6 +1006,35 @@ pub(crate) mod tests {
              5%\u{2014}\u{201c}strong\u{201d}. Goodwill $ \u{2014} 925 intercompany and 952 \
              million end "
         );
+    }
+
+    /// A report kept by an earlier version holds the codes that version left for curly
+    /// quotes and dashes. Read again, they are the characters, with nothing fetched.
+    #[tokio::test]
+    async fn a_kept_report_is_read_with_the_characters_it_stands_for() {
+        let folder = std::env::temp_dir().join(format!("sec-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("0000000000-11-000001.txt"),
+            "(collectively \u{93}Apple\u{94}). The Company\u{92}s year \u{96}  52 weeks \u{97} ends.",
+        )
+        .unwrap();
+        let filing = AnnualFiling {
+            accession: "0000000000-11-000001".into(),
+            filed: "2011-10-26".into(),
+            period: "2011-09-24".into(),
+            document: "a.htm".into(),
+        };
+        let text = SecClient::new(&folder, None)
+            .unwrap()
+            .report_text(1, &filing)
+            .await
+            .unwrap();
+        assert_eq!(
+            text,
+            "(collectively \u{201c}Apple\u{201d}). The Company\u{2019}s year \u{2013} 52 weeks \u{2014} ends."
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[tokio::test]
