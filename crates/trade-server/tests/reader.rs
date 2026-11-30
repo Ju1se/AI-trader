@@ -38,6 +38,10 @@ struct Script {
     delay_ms: Arc<AtomicU64>,
     in_flight: Arc<AtomicUsize>,
     most_at_once: Arc<AtomicUsize>,
+    /// How long the first reply takes, when set; and how many prompts had come by the time
+    /// it was sent back.
+    first_ms: Arc<AtomicU64>,
+    asked_by_the_first_reply: Arc<AtomicUsize>,
 }
 
 /// The footnote specialist reading CAT_IND reports a material weakness, quoting a real
@@ -45,13 +49,26 @@ struct Script {
 /// did; every other reading states nothing.
 async fn reply(State(script): State<Script>, Json(body): Json<Value>) -> Json<Value> {
     let messages = body["messages"].to_string();
-    script.prompts.lock().unwrap().push(messages.clone());
+    let first = {
+        let mut prompts = script.prompts.lock().unwrap();
+        prompts.push(messages.clone());
+        prompts.len() == 1
+    };
     let now = script.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
     script.most_at_once.fetch_max(now, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(
-        script.delay_ms.load(Ordering::SeqCst),
-    ))
-    .await;
+    let slow = script.first_ms.load(Ordering::SeqCst);
+    let ms = if first && slow > 0 {
+        slow
+    } else {
+        script.delay_ms.load(Ordering::SeqCst)
+    };
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+    if first {
+        let asked = script.prompts.lock().unwrap().len();
+        script
+            .asked_by_the_first_reply
+            .store(asked, Ordering::SeqCst);
+    }
     script.in_flight.fetch_sub(1, Ordering::SeqCst);
     script
         .formats
@@ -293,6 +310,33 @@ async fn replies_asked_for_together_read_the_same_in_less_time() {
         of("wall_seconds")
     );
     assert!(of("usd") <= of("wall_seconds") && of("usd") * 3.0 < one_at_a_time);
+}
+
+/// One slow reply holds up no others: while it is out, the rest of the round is asked for,
+/// four at a time.
+#[tokio::test]
+async fn a_slow_reply_does_not_hold_up_the_others() {
+    let h = common::harness().await;
+    let labels = std::env::temp_dir().join("no-such-labels.jsonl");
+    let (s, official) = (&h.strategy, &h.strategy.research.official_sources);
+    let (reader, script) = scripted(ModelPrice::default(), ReadingCache::memory()).await;
+    script.delay_ms.store(10, Ordering::SeqCst);
+    script.first_ms.store(800, Ordering::SeqCst);
+    let reader = reader.at_once(4);
+    let scope = Scope::default();
+    let out = read_check(
+        &h.market,
+        &s.specialists,
+        official,
+        &labels,
+        Some(&reader),
+        scope,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["model"]["replies"], 21);
+    // Kept in order, the round would have waited with three replies back and none asked.
+    assert_eq!(script.asked_by_the_first_reply.load(Ordering::SeqCst), 21);
 }
 
 /// A reader that is not a server is answered from a folder: the prompts are left there, the
