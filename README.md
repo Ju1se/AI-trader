@@ -56,7 +56,7 @@ ollama pull qwen2.5:7b-instruct
 cargo run -p trade-server --bin trade -- agent --model-url http://127.0.0.1:11434/v1 --model qwen2.5:7b-instruct --approve-as approver_bob
 ```
 
-`agent` 用模型跑一个任务并打印对话记录;`--approve-as` 让这个人自动批准,不给就停在第一次批准上。`serve` 加上 `--model-url` 和 `--model` 之后,`POST /v1/tasks/{id}/advance` 由模型驱动。也可以用环境变量 `AITRADER_MODEL_URL`、`AITRADER_MODEL`、`AITRADER_MODEL_API_KEY`。不配置模型时,按固定规则推进。
+`agent` 用模型跑一个任务并打印对话记录;`--approve-as` 让这个人自动批准,不给就停在第一次批准上。`serve` 加上 `--model-url` 和 `--model` 之后,`POST /v1/tasks/{id}/advance` 由模型驱动。`serve --auto-advance` 让服务自己推进运行中的任务,不用再调这个接口。也可以用环境变量 `AITRADER_MODEL_URL`、`AITRADER_MODEL`、`AITRADER_MODEL_API_KEY`。不配置模型时,按固定规则推进。
 
 模型每次回答都记一笔成本,计进任务的花费上限和每个完成任务的成本:
 
@@ -86,6 +86,7 @@ cargo run -p trade-server --bin trade -- backtest --root /tmp/edgar
 
 - 默认 50 只非金融的大盘股、16 年历史,用 `--tickers A,B,C`、`--years N`、`--positions N` 改。10-K 原文默认取同样的年数,`--text-years N` 可以少取。
 - 两个来源的回答都缓存在 `/tmp/edgar/raw` 下,重跑不重复请求。10-K 只存纯文本;公司数据、申报列表和价格会更新,加 `--refresh` 重新取。
+- 数据截止到最近一个已经收盘的交易日(按 UTC 22 点之后算收盘,不查节假日),所以同一个交易日之内再跑不会重新取价格,跨过零点和周末也一样。`--as-of 日期` 把截止日定在更早的一天;这时价格仍然取到最近的收盘日再切掉后面的,这样截止日之后的拆股也算得对。
 - 一只股票取不到时记下来,接着取别的;SEC 拒绝访问时整个停下。
 - SEC 的代码表只认公司现在的注册主体。改组换过主体的公司(例如 Google 改为 Alphabet),之前的年报在旧主体名下:`trade-adapters` 里的 `PREDECESSORS` 表列出 GOOGL、DIS、MDT、XOM 的旧主体,新主体第一份 10-K 之前的年份从旧主体读,说明里写明旧主体的名字。表是手写的,加新公司时要查 EDGAR。
 - 股数先看封面。用同一份年报的净利润除以基本每股收益,得到这份年报的每股收益所依据的股数;封面股数为 0,或者和它相差一半以上(多半是单位错了),就依次看资产负债表上的股数和全年平均股数,说明里写明哪个数没用、为什么。
@@ -111,6 +112,7 @@ cargo run -p trade-server --bin trade -- research --root /tmp/edgar --model-url 
 - 每个事项是什么意思、什么不算,写在 `config/strategy.toml` 的 `[specialists.meanings]` 里,提示词会带上;原句和事项名只比字母和数字,空格、标点和引号的写法不影响。
 - 任务的花费或运行时间用完时,模型不再被问,剩下的由关键词读,报告里写明。
 - 阅读的一方不是能调用的服务时(一个人,或者一个 agent),用 `--reader-replies 目录` 代替 `--model-url`:每个提示写成 `<键>.prompt.txt` 留在目录里,这次读取先等着;有人把回答写成同名的 `<键>.reply.json` 之后,再跑一次就会读进来,照样核对原句、进缓存。
+- 模型服务能同时回答几个请求时(Ollama 设了 `OLLAMA_NUM_PARALLEL`,或者云端接口),加 `--reader-concurrency N` 一次发 N 个。读出的结果和一个一个读相同;N 不要超过服务能同时处理的路数,多出来的请求会在那边排队。
 - 换模型之前先量:`trade read-check --root /tmp/edgar [--model-url ... --reader-model M]` 用关键词和模型各读 40 份年报,和 `fixtures/reading_labels.jsonl` 的人工标注比准确率和召回,并列出没标过的。
 - `read-check` 还能读别的公司的年报:`trade texts --root /tmp/validation --filings fixtures/validation_filings.jsonl` 只取清单上的 10-K(每份配同一家公司几年前后的一份作对照),不取价格和财务数字;然后 `trade read-check --root /tmp/validation --reports 200 --specialist footnote_forensics`。和 `trade data` 一样要先设 `SEC_CONTACT`。
 

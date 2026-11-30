@@ -131,7 +131,7 @@ flowchart TB
   GT -.-> RP{"REPLAN"}
   RP -->|"人否决或批准过期,且这一步可以跳过:<br/>存去掉这一步的计划新版本"| GO
   RP -.->|"上限用完"| LIM(["触上限,等负责人"])
-  NO["未实现:<br/>ROUTE 按难度选模型<br/>结果超出合约时回到 CLARIFY<br/>并行的步骤"]
+  NO["未实现:<br/>ROUTE 按难度选模型<br/>结果超出合约时回到 CLARIFY<br/>计划里并行的步骤<br/>(专家读年报可以并发)"]
 ```
 
 ## 图 3a 闸门判定活动图
@@ -431,7 +431,7 @@ flowchart LR
     AGENT["agent<br/>把模型的回复解析成一个提议"]
     GATE["gate<br/>闸门判定和执行顺序"]
     TOOLS["tools<br/>四个受控工具"]
-    SWEEP["到期处理,每 30 秒<br/>启动时对账"]
+    SWEEP["到期处理,每 30 秒<br/>启动时对账<br/>加 --auto-advance 时<br/>每 2 秒推进运行中的任务"]
     PURE["research 和 quant<br/>专家、委员会、因子、回测<br/>纯计算"]
     STORE["store<br/>唯一访问数据库的地方"]
   end
