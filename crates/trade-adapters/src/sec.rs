@@ -492,31 +492,52 @@ static ENTITY: LazyLock<Regex> = LazyLock::new(|| pattern(r"&(#x?[0-9a-fA-F]+|[a
 static SPACE: LazyLock<Regex> = LazyLock::new(|| pattern(r"\s+"));
 static HEADING: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"(?i)item\s*(\d{1,2}\s*[abc]?)(?:\s*[.:\u{2014}\u{2013}-])+"));
-/// What stands just before an item's number when the text only mentions the item: a word
-/// that leads to it ("see Item 1A", "in Part II, Item 7", "See also “Item 1A", "under:
-/// “Item 7", "under “Part I, Item 1A"), or an opening quote ("“Item 8. Financial
-/// Statements”"). A straight quote opens when a space stands before it; after a full stop
-/// it closed the sentence before a heading ("... Operations." Item 1A. Risk Factors").
-static MENTION: LazyLock<Regex> = LazyLock::new(|| {
+/// What leads to an item's number when the text only mentions the item: a word ("see Item
+/// 1A", "See also \u{201c}Item 1A", "under: \u{201c}Item 7", "required for Item 1A"), an opening
+/// quote, or the comma, semicolon or bracket of a list ("Financial Statements and
+/// Supplementary Data, Item 8", "\u{201c}Item 1A. Risk Factors,\u{201d} Item 7", "(Item 7"). A
+/// straight quote opens when a space stands before it; after a full stop it closed the
+/// sentence before a heading ("... Operations." Item 1A. Risk Factors").
+static LEAD: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
-        r#"(?i)(?:\b(?:see|also|in|under|within|to|of|and|or|with|at|by|from|our|this|the|titled"#,
-        r#"|entitled|caption|captioned|heading|section)\s*:?\s*["\u{201c}']?\s*"#,
-        r#"|\u{201c}\s*|(?:^|\s)"\s*)"#,
-        r#"(?:part\s+[iv]+\s*[.,\u{2014}\u{2013}-]?\s*)?["\u{201c}']?\s*$"#,
+        r#"(?i)(?:\b(?:see|also|in|under|within|to|of|and|or|with|at|by|from|for|on|as|per|our"#,
+        r#"|this|the|titled|entitled|caption|captioned|heading|section|regarding|including"#,
+        r#"|through)\s*:?\s*(?:["\u{201c}]|'{1,2})?"#,
+        r#"|\u{201c}|(?:^|\s)(?:"|'')|[,;(]\s*[\u{201d}"']?)\s*$"#,
     ))
 });
-/// An item named in a list or in brackets is a mention too: "Financial Statements and
-/// Supplementary Data, Item 8", "“Item 1A. Risk Factors,” Item 7", "(Item 7".
-static LISTED: LazyLock<Regex> = LazyLock::new(|| pattern(r#"[,;(]\s*[\u{201d}"']?\s*$"#));
-/// "PART I, ITEM 1." can head a section: the comma after a part's number is no list.
-static AFTER_PART: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)part\s+[iv]+\s*,\s*$"));
+/// The part an item is in, named before its number: "Part II, ", "Part I: ", "PART I.\u{2014} ".
+static PART: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"(?i)\bpart\s+[iv]+(?:\s*[.,:;\u{2014}\u{2013}-])*\s*$"));
 
 /// Whether an item's number that follows `before` is mentioned in running text, not the
-/// heading of its section. Only the last thirty characters are looked at.
+/// heading of its section. Only the last thirty characters are looked at. A part named
+/// first says nothing by itself ("PART I, ITEM 1." heads a section): what leads to the
+/// part decides ("in Part II, Item 7", "(Part I, Item 1A").
 fn mentioned(before: &str) -> bool {
     let near = before.char_indices().rev().nth(29).map_or(0, |(at, _)| at);
     let near = &before[near..];
-    MENTION.is_match(near) || (LISTED.is_match(near) && !AFTER_PART.is_match(near))
+    LEAD.is_match(PART.find(near).map_or(near, |part| &near[..part.start()]))
+}
+
+/// Whether what follows an item's number is the rest of a quotation: the first quotation
+/// mark after it closes one ("Item 1A. Risk Factors,\u{201d} and elsewhere herein"). Such a
+/// number is a mention whatever led to it. A straight mark closes when it stands hard
+/// against a letter, a comma or a full stop.
+fn closes_a_quote(after: &str) -> bool {
+    let mut last = ' ';
+    let mut marks = after.chars().take(160).peekable();
+    while let Some(mark) = marks.next() {
+        let against_text = last.is_alphabetic() || matches!(last, ',' | '.');
+        match mark {
+            '\u{201c}' => return false,
+            '\u{201d}' => return true,
+            '"' => return against_text,
+            '\'' if marks.peek() == Some(&'\'') => return against_text,
+            _ => last = mark,
+        }
+    }
+    false
 }
 
 /// The characters the named references in 10-Ks stand for: marks, symbols and the accented
@@ -612,7 +633,8 @@ fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
         .captures_iter(text)
         .filter_map(|found| {
             let (whole, item) = (found.get(0)?, found.get(1)?);
-            (!mentioned(&text[..whole.start()])).then(|| {
+            let named = mentioned(&text[..whole.start()]) || closes_a_quote(&text[whole.end()..]);
+            (!named).then(|| {
                 let item: String = item.as_str().split_whitespace().collect();
                 (whole.start(), whole.end(), item.to_ascii_lowercase())
             })
@@ -1090,6 +1112,13 @@ pub(crate) mod tests {
             "As described in \u{201c}Part II. ",
             "discussed below under the caption \" ",
             "(see Note 12) and (",
+            "Notes to Financial Statements (Part II, ",
+            "Forward-Looking Statements,\u{201d} Part I, ",
+            "see Note 12; Part II, ",
+            "as discussed in Part I: ",
+            "as discussed under Part I.\u{2014} ",
+            "the disclosure required for ",
+            "See also ''",
         ] {
             assert!(mentioned(before), "{before:?}");
         }
@@ -1098,10 +1127,29 @@ pub(crate) mod tests {
             "which we refer to as \u{201c}the Plan.\u{201d} ",
             "Item 2. Properties 21 ",
             "PART I, ",
+            "PART I; ",
             "TABLE OF CONTENTS PART II ",
+            "TABLE OF CONTENTS PART I, ",
             "",
         ] {
             assert!(!mentioned(before), "{before:?}");
+        }
+        // Whatever led to it, a number followed by the rest of a quotation is a mention.
+        for after in [
+            " Risk Factors,\u{201d} and elsewhere herein.",
+            " Risk Factors\u{201d} included in this report",
+            " Risk Factors\" in Part I of this report",
+            " Risk Factors'' in Part I of this report",
+        ] {
+            assert!(closes_a_quote(after), "{after:?}");
+        }
+        for after in [
+            " Risk Factors You should consider the \u{201c}Risk Factors\u{201d} below.",
+            " Business \"Acme\" means Acme Corp. and its subsidiaries.",
+            " Risk Factors; Cautionary Statement. The company\u{2019}s results may differ.",
+            " Market for Registrant\u{2019}s Common Equity a) Market information.",
+        ] {
+            assert!(!closes_a_quote(after), "{after:?}");
         }
     }
 
