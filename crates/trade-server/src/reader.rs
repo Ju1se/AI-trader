@@ -362,13 +362,14 @@ impl ReaderModel {
         }
     }
 
-    /// One reading of a round, with what it took and when, in seconds since `started`.
+    /// The `at`th reading of a round, with what it took and when, in seconds since
+    /// `started`.
     async fn read_in_round(
         &self,
-        (ask, read): &(Ask<'_>, Vec<&UntrustedFiling>),
+        (at, (ask, read)): (usize, &(Ask<'_>, Vec<&UntrustedFiling>)),
         (started, so_far): (Instant, &Mutex<ReadStats>),
         limit_reached: &(dyn Fn(&ReadStats) -> Option<String> + Sync),
-    ) -> (Reading, ReadStats, (f64, f64)) {
+    ) -> (usize, Reading, ReadStats, (f64, f64)) {
         let mut own = ReadStats::default();
         let from = started.elapsed().as_secs_f64();
         let reading = if read.iter().any(|f| f.injection_flagged) {
@@ -381,7 +382,7 @@ impl ReaderModel {
         if let Ok(mut taken) = so_far.lock() {
             taken.add(&own);
         }
-        (reading, own, (from, started.elapsed().as_secs_f64()))
+        (at, reading, own, (from, started.elapsed().as_secs_f64()))
     }
 
     /// Every reading in `asked`, in that order, with `at_once` of them in flight together.
@@ -395,17 +396,19 @@ impl ReaderModel {
         limit_reached: &(dyn Fn(&ReadStats) -> Option<String> + Sync),
     ) -> (Vec<Reading>, ReadStats) {
         let round = (Instant::now(), &Mutex::new(ReadStats::default()));
-        // Nothing is asked until a reading's turn comes: the stream starts them in order.
-        let waiting: Vec<_> = (asked.iter())
+        // Nothing is asked until a reading's turn comes: the stream starts them in order,
+        // the next as soon as any reply is back, so one slow reply holds up no others.
+        let waiting: Vec<_> = (asked.iter().enumerate())
             .map(|one| self.read_in_round(one, round, limit_reached))
             .collect();
-        let done: Vec<_> = futures_util::stream::iter(waiting)
-            .buffered(self.at_once)
+        let mut done: Vec<_> = futures_util::stream::iter(waiting)
+            .buffer_unordered(self.at_once)
             .collect()
             .await;
         // Added up in the order asked, whatever order the replies came in.
+        done.sort_by_key(|(at, ..)| *at);
         let (mut readings, mut stats, mut busy) = (Vec::new(), ReadStats::default(), Vec::new());
-        for (reading, own, span) in done {
+        for (_, reading, own, span) in done {
             if own.replies > 0 {
                 busy.push(span);
             }

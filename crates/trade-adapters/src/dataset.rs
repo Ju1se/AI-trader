@@ -238,8 +238,10 @@ impl Sources {
             filed.extend(kept.into_iter().map(|filing| (*old, old_facts, filing)));
         }
         filed.sort_by(|a, b| a.2.filed.cmp(&b.2.filed));
+        // Nothing filed after the last day of data: what the SEC answered today lists later
+        // reports too, and with `--as-of` in the past those are the future.
         for (filer, facts, filing) in filed {
-            if filing.period.as_str() < since {
+            if filing.period.as_str() < since || filing.filed.as_str() > until {
                 continue;
             }
             let texts = if filing.period.as_str() < text_since {

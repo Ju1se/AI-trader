@@ -280,6 +280,56 @@ async fn a_data_folder_is_built_from_cached_answers_and_runs_like_any_other() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// Data that ends in the past holds no report filed after its last day, though the SEC's
+/// answer, asked for today, lists it; and nobody is asked for that report's text.
+#[tokio::test]
+async fn data_that_ends_in_the_past_holds_no_later_report() {
+    let root = scratch("past");
+    let (raw, sec) = (root.join("raw"), root.join("raw/sec"));
+    // The FY2023 reports were filed on 2024-02-15, after this last day.
+    let until = "2024-02-01";
+    let since = date_of_day(day_number(until) - (6.0_f64 * 365.25) as i64);
+    let prices = |ticker: &str| format!("{ticker}-prices-{since}-{until}.json");
+    let mut listed = serde_json::Map::new();
+    for (k, ticker) in ["AAA", "BBB", "CCC"].into_iter().enumerate() {
+        let row = json!({"cik_str": 1000 + k, "ticker": ticker, "title": ticker});
+        listed.insert(k.to_string(), row);
+        let (facts, submissions, accessions) = company(ticker, 1.0 + k as f64, 0.12);
+        put(&sec, &format!("{ticker}-facts.json"), &facts);
+        put(&sec, &format!("{ticker}-submissions.json"), &submissions);
+        put(&raw, &prices(ticker), &chart(40.0 + 10.0 * k as f64, 0.06));
+        let text = format!(
+            "Item 7. Management's Discussion and Analysis {} Item 8. Financial Statements",
+            "Sales rose on pricing power. ".repeat(30)
+        );
+        std::fs::write(sec.join(format!("{}.txt", accessions[1])), text).unwrap();
+    }
+    put(&sec, "company_tickers.json", &Value::Object(listed));
+    put(&raw, &prices("SPY"), &chart(300.0, 0.08));
+
+    let summary = build_root(&DataArgs {
+        root: root.clone(),
+        repo: common::root(),
+        tickers: ["AAA", "BBB", "CCC"].map(String::from).to_vec(),
+        years: 6,
+        text_years: 6,
+        positions: 2,
+        section_chars: 6_000,
+        benchmark: "SPY".into(),
+        sec_contact: None,
+        refresh: false,
+        until: Some(until.into()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(summary["annual_reports"], 6);
+    let notes = summary["notes"].to_string();
+    assert!(!notes.contains("FY2023"), "{notes}");
+    let market = std::fs::read_to_string(root.join("fixtures/market.json")).unwrap();
+    assert!(market.contains("AAA-2022") && !market.contains("AAA-2023"));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// A company that reorganized under a new registrant keeps the annual reports it filed under
 /// the old one, for the years before the new one's first. The SEC lists the ticker under the
 /// new registrant only.
