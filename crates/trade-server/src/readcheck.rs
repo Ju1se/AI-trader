@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Instant;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -208,8 +209,7 @@ pub async fn read_check(
     let labelled = labels(labels_path)?;
     let class_of = classes(specialists, wanted);
     let (mut keywords, mut model) = (Pairs::new(), Pairs::new());
-    let (mut stats, mut readings) = (ReadStats::default(), 0);
-    let mut failed_by: BTreeMap<String, usize> = BTreeMap::new();
+    let mut asked = Vec::new();
     for report in &chosen {
         for (name, rules) in specialists.readers() {
             let read = rules.counted(report);
@@ -224,24 +224,26 @@ pub async fn read_check(
                     }
                 }
             }
-            let Some(reader) = reader else {
-                continue;
-            };
-            readings += 1;
-            // A section that tries to give orders is never sent: a miss, like a failure.
-            if read.iter().any(|f| f.injection_flagged) {
-                *failed_by
-                    .entry("instructions_in_the_text".into())
-                    .or_default() += 1;
-                continue;
-            }
             let ask = Ask {
                 specialist: name,
                 rules,
                 meanings: &specialists.meanings,
                 negatives_only: false,
             };
-            match reader.read_one(ask, &read, None, &mut stats).await {
+            asked.push((ask, read));
+        }
+    }
+    // A reading the model did not make is a miss, whatever the reason: a section that tries
+    // to give orders is never sent, and a reply may fail.
+    let (mut stats, mut readings, mut wall_seconds) = (ReadStats::default(), 0, 0.0);
+    let mut failed_by: BTreeMap<String, usize> = BTreeMap::new();
+    if let Some(reader) = reader {
+        let started = Instant::now();
+        let (read, taken) = reader.read_many(&asked, &|_| None).await;
+        (stats, readings) = (taken, asked.len());
+        wall_seconds = started.elapsed().as_secs_f64();
+        for reading in read {
+            match reading {
                 Reading::Read {
                     positive, negative, ..
                 } => {
@@ -339,6 +341,9 @@ pub async fn read_check(
             "replies": stats.replies,
             "kept_from_before": stats.cached,
             "median_seconds": seconds.get(seconds.len() / 2),
+            // With several replies asked for at once, each takes longer and all take less.
+            "wall_seconds": wall_seconds,
+            "usd": stats.usd,
             "meets_the_bar": {
                 "vetoing_negative": clears("vetoing_negative") && recall_ok,
                 "other_negative": clears("other_negative"),

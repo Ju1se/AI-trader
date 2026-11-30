@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 //! Command line: `trade <serve|agent|backtest|evaluate|research|read-check> [--db URL]
 //! [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL] [--model NAME]
-//! [--reader-model NAME] [--reader-replies DIR] [--reports N] [--specialist NAME]
-//! [--approve-as NAME]`, `trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N]
+//! [--reader-model NAME] [--reader-replies DIR] [--reader-concurrency N] [--reports N]
+//! [--specialist NAME] [--approve-as NAME]`, `trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N]
 //! [--text-years N] [--positions N] [--refresh]`, and `trade texts --root DIR --filings FILE`.
 //!
 //! `serve` and `agent` use a model behind an OpenAI-compatible API when `--model-url` and
@@ -22,6 +22,10 @@
 //! `--reader-replies DIR` is for a reader that is not a server, such as a person or an
 //! agent: each prompt is left in DIR as `<key>.prompt.txt`, the reading waits, and a reply
 //! written there as `<key>.reply.json` is read on the next run.
+//! `--reader-concurrency N` asks for N replies at once instead of one: for a model server
+//! that answers several together (Ollama with `OLLAMA_NUM_PARALLEL`, or a hosted API). The
+//! readings come out the same; a server asked for more than it answers together makes the
+//! rest wait.
 //!
 //! `evaluate` compares the quant screen alone with the committee on the strategy's dates
 //! and says what this sample can and cannot show; with `--root` it also writes the run to
@@ -68,8 +72,8 @@ const DEMO_DAY: &str = "2026-02-10";
 
 const USAGE: &str = "usage: trade <serve|agent|backtest|evaluate|research|read-check> [--db URL] \
     [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL] [--model NAME] \
-    [--reader-model NAME] [--reader-replies DIR] [--reports N] [--specialist NAME] \
-    [--approve-as NAME]\n       \
+    [--reader-model NAME] [--reader-replies DIR] [--reader-concurrency N] [--reports N] \
+    [--specialist NAME] [--approve-as NAME]\n       \
     trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N] [--text-years N] [--positions N] [--refresh]\n       \
     trade texts --root DIR --filings FILE";
 
@@ -88,6 +92,8 @@ struct Args {
     reader_model: Option<String>,
     /// Where that reader's prompts are left and its replies found, when it is not a server.
     reader_replies: Option<PathBuf>,
+    /// How many replies the reader is asked for at once.
+    reader_concurrency: usize,
     approve_as: Option<String>,
     /// `--root` as given; `data` writes there and nowhere by default.
     out: Option<PathBuf>,
@@ -118,6 +124,7 @@ fn parse_args() -> Result<Args> {
         model: env("AITRADER_MODEL"),
         reader_model: None,
         reader_replies: None,
+        reader_concurrency: 1,
         approve_as: None,
         out: None,
         tickers: DEFAULT_TICKERS.into(),
@@ -139,7 +146,7 @@ fn parse_args() -> Result<Args> {
             parsed.refresh = true;
             continue;
         }
-        const FLAGS: [&str; 16] = [
+        const FLAGS: [&str; 17] = [
             "--db",
             "--as-of",
             "--root",
@@ -148,6 +155,7 @@ fn parse_args() -> Result<Args> {
             "--model",
             "--reader-model",
             "--reader-replies",
+            "--reader-concurrency",
             "--approve-as",
             "--tickers",
             "--years",
@@ -172,6 +180,11 @@ fn parse_args() -> Result<Args> {
             "--model" => parsed.model = Some(value),
             "--reader-model" => parsed.reader_model = Some(value),
             "--reader-replies" => parsed.reader_replies = Some(PathBuf::from(value)),
+            "--reader-concurrency" => {
+                let replies = value.parse().ok().filter(|n| (1..=64).contains(n));
+                parsed.reader_concurrency =
+                    replies.ok_or("--reader-concurrency needs a number from 1 to 64")?
+            }
             "--tickers" => parsed.tickers = value,
             "--years" => parsed.years = value.parse().map_err(|_| "--years needs a number")?,
             "--text-years" => {
@@ -391,7 +404,8 @@ async fn run() -> Result<()> {
             }
             _ => ReadingCache::memory(),
         };
-        let mut reader = ReaderModel::load(&args.root, model, model_price()?, cache)?;
+        let mut reader = ReaderModel::load(&args.root, model, model_price()?, cache)?
+            .at_once(args.reader_concurrency);
         if let Some(folder) = &args.reader_replies {
             reader = reader.answered_from(folder.clone());
         }
