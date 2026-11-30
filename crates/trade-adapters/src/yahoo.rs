@@ -7,7 +7,7 @@
 //! A day's close is only known once its trading is over, so nothing is asked for beyond
 //! the last day that has closed: see [`last_closed_session`].
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -145,6 +145,40 @@ pub async fn fetch_prices(
     Ok(parse_chart(&chart)?.until(until))
 }
 
+/// The prices kept in `folder` for `ticker`, from the kept answer that reaches furthest.
+/// Nobody is asked: `None` when no answer is kept. This is every trading day, where the
+/// market file holds month ends only.
+pub fn kept_prices(folder: &Path, ticker: &str) -> Result<Option<PriceHistory>, String> {
+    let prefix = format!("{ticker}-prices-");
+    let mut furthest: Option<(String, PathBuf)> = None;
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // "<since>-<until>.json", two dates of ten characters.
+        let dates = (name.strip_prefix(&prefix)).and_then(|rest| rest.strip_suffix(".json"));
+        let Some(dates) = dates.filter(|d| d.len() == 21 && d.is_char_boundary(11)) else {
+            continue;
+        };
+        // The later end wins; of two that end together, the longer one.
+        let rank = format!("{}{}", &dates[11..], invert(&dates[..10]));
+        if furthest.as_ref().is_none_or(|(best, _)| rank > *best) {
+            furthest = Some((rank, entry.path()));
+        }
+    }
+    let Some((rank, path)) = furthest else {
+        return Ok(None);
+    };
+    let body = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let chart = serde_json::from_slice(&body).map_err(|e| format!("bad_chart:{ticker}:{e}"))?;
+    Ok(Some(parse_chart(&chart)?.until(&rank[..10])))
+}
+
+/// A date's digits turned over, so that an earlier date sorts later.
+fn invert(date: &str) -> String {
+    date.chars()
+        .map(|c| c.to_digit(10).map_or(c, |d| char::from(b'9' - d as u8)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,6 +236,30 @@ mod tests {
         assert_eq!(history.days.len(), 1);
         let shares = 100.0 * history.split_factor("2024-02-23");
         assert_eq!(history.close_on("2024-02-23") * shares, 10_000.0);
+    }
+
+    #[test]
+    fn kept_prices_are_read_from_the_answer_that_reaches_furthest() {
+        let folder = std::env::temp_dir().join(format!("kept-prices-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let chart = |close: f64| {
+            json!({"chart": {"error": null, "result": [{
+                "timestamp": [1708698600, 1708957800],
+                "indicators": {"quote": [{"close": [close, close], "volume": [1.0, 1.0]}]},
+            }]}})
+            .to_string()
+        };
+        let put = |name: &str, close: f64| std::fs::write(folder.join(name), chart(close)).unwrap();
+        put("AA-prices-2020-01-01-2024-02-26.json", 1.0);
+        put("A-prices-2020-01-01-2024-02-23.json", 2.0);
+        put("A-prices-2020-01-01-2024-02-26.json", 3.0);
+        put("A-prices-2021-01-01-2024-02-26.json", 4.0);
+        // The later end, and of those the longer history; another ticker's is not taken.
+        let kept = kept_prices(&folder, "A").unwrap().unwrap();
+        assert_eq!((kept.days.len(), kept.days[0].close), (2, 3.0));
+        assert!(kept_prices(&folder, "B").unwrap().is_none());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

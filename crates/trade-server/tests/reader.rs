@@ -213,6 +213,10 @@ async fn a_model_reads_for_the_specialists_beside_the_keywords() {
     // new and costs only the verifier's cent.
     let (second, _) = research(&h, "read-2").await;
     assert_eq!(script.prompts.lock().unwrap().len(), prompts.len());
+    // What each round took is kept for the record: all fresh at first, all from before then.
+    let round = |task| h.reading_round(task).map(|r| (r.replies, r.cached));
+    assert_eq!(round(&first), Some((prompts.len(), 0)));
+    assert_eq!(round(&second), Some((0, prompts.len())));
     let first_spend = h.task(&first).await.unwrap().spend.cents();
     let second_spend = h.task(&second).await.unwrap().spend.cents();
     assert_eq!((first_spend, second_spend), (1 + prompts.len() as i64, 1));

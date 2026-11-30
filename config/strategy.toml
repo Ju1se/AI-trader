@@ -161,3 +161,9 @@ max_adv_participation = 0.10
 max_single_weight = 0.40
 buffer_band_pct = 0.20
 min_periods = 24                # below this, volatility, Sharpe and drawdown are withheld
+
+# Forward records (`trade research` lines in a data folder's ledger) are settled by
+# `trade track` this many days after their date, at the first close on or after it. Set
+# before any record is due, so that nobody picks the horizon that looks best afterwards.
+[track]
+horizons_days = [30, 90, 180, 365]

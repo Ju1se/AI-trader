@@ -20,6 +20,10 @@ pub const DEFAULT_TICKERS: &str = "AAPL,MSFT,GOOGL,IBM,INTC,CSCO,ORCL,TXN,QCOM,A
     JNJ,PFE,MRK,ABT,LLY,AMGN,MDT,BMY,XOM,CVX,COP,SLB,KO,PEP,PG,CL,MO,GIS,KMB,\
     CAT,DE,HON,MMM,EMR,GD,UPS,UNP,WMT,HD,MCD,NKE,TGT,LOW,SBUX,T,VZ,DIS,CMCSA,DUK,SO";
 
+/// The broad index: each company's cost of capital is measured against it, and so is every
+/// forward record.
+pub const BENCHMARK: &str = "SPY";
+
 pub struct DataArgs {
     /// The folder to write. Never the repository itself.
     pub root: PathBuf,
