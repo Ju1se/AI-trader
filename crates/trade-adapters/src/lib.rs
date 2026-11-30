@@ -17,4 +17,4 @@ pub use model::{ChatMessage, ChatModel, Reply};
 pub use sec::{
     AnnualFiling, SOURCE_10K, SecClient, Statement, annual_filings, sections, statement,
 };
-pub use yahoo::{Day, PriceHistory, fetch_prices, parse_chart};
+pub use yahoo::{Day, PriceHistory, fetch_prices, last_closed_session, parse_chart};

@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 //! Command line: `trade <serve|agent|backtest|evaluate|research|read-check> [--db URL]
-//! [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL] [--model NAME]
-//! [--reader-model NAME] [--reader-replies DIR] [--reports N] [--specialist NAME]
-//! [--approve-as NAME]`, `trade data --root DIR [--tickers A,B,C] [--years N]
+//! [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--auto-advance] [--model-url URL]
+//! [--model NAME] [--reader-model NAME] [--reader-replies DIR] [--reader-concurrency N]
+//! [--reports N] [--specialist NAME] [--approve-as NAME]`, `trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N]
 //! [--text-years N] [--positions N] [--refresh]`, and `trade texts --root DIR --filings FILE`.
 //!
 //! `serve` and `agent` use a model behind an OpenAI-compatible API when `--model-url` and
@@ -13,6 +13,11 @@
 //! time, for a model you run yourself); unset, it costs nothing. `backtest` and `evaluate`
 //! never use a model.
 //!
+//! `serve --auto-advance` advances every running task by itself, within two seconds of its
+//! being framed, of a person's decision, or of a deadline that sends it back to work.
+//! Without it a task waits until someone calls `POST /v1/tasks/{id}/advance`, and that
+//! wait counts as working time.
+//!
 //! `--reader-model NAME` (at `--model-url`) reads the filings for the specialists of a task
 //! type that asks for it, the research-only one: `serve`, `research` and `read-check` take
 //! it. Its replies are kept in the data folder's `readings.jsonl`, so a filing is read once
@@ -22,6 +27,10 @@
 //! `--reader-replies DIR` is for a reader that is not a server, such as a person or an
 //! agent: each prompt is left in DIR as `<key>.prompt.txt`, the reading waits, and a reply
 //! written there as `<key>.reply.json` is read on the next run.
+//! `--reader-concurrency N` asks for N replies at once instead of one: for a model server
+//! that answers several together (Ollama with `OLLAMA_NUM_PARALLEL`, or a hosted API). The
+//! readings come out the same; a server asked for more than it answers together makes the
+//! rest wait.
 //!
 //! `evaluate` compares the quant screen alone with the committee on the strategy's dates
 //! and says what this sample can and cannot show; with `--root` it also writes the run to
@@ -38,7 +47,9 @@
 //!
 //! `data` builds a folder of real market data for `--root`: annual reports from SEC EDGAR
 //! and prices from Yahoo. The SEC asks who is calling, so `SEC_CONTACT` must be set to a name
-//! and an email address; it is sent to sec.gov and kept nowhere.
+//! and an email address; it is sent to sec.gov and kept nowhere. The data ends with the last
+//! day whose trading is over, or on `--as-of` when that is earlier. Prices are kept under
+//! the dates asked for, so they are asked for again only once another day has closed.
 //!
 //! `texts` builds a folder with only the text of the 10-Ks listed in FILE (one JSON object a
 //! line, with `cik` and `accession`), each with a report of the same company some years
@@ -65,10 +76,11 @@ use trade_server::{AgentModel, App, Harness, RESEARCH, Step};
 const DEMO_DAY: &str = "2026-02-10";
 
 const USAGE: &str = "usage: trade <serve|agent|backtest|evaluate|research|read-check> [--db URL] \
-    [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--model-url URL] [--model NAME] \
-    [--reader-model NAME] [--reader-replies DIR] [--reports N] [--specialist NAME] \
-    [--approve-as NAME]\n       \
-    trade data --root DIR [--tickers A,B,C] [--years N] [--text-years N] [--positions N] [--refresh]\n       \
+    [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--auto-advance] [--model-url URL] \
+    [--model NAME] [--reader-model NAME] [--reader-replies DIR] [--reader-concurrency N] \
+    [--reports N] [--specialist NAME] [--approve-as NAME]\n       \
+    trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N] [--text-years N] \
+    [--positions N] [--refresh]\n       \
     trade texts --root DIR --filings FILE";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -80,12 +92,16 @@ struct Args {
     root: PathBuf,
     addr: String,
     dev: bool,
+    /// `serve`: advance running tasks without being asked.
+    auto_advance: bool,
     model_url: Option<String>,
     model: Option<String>,
     /// The model that reads for the specialists, at `model_url`.
     reader_model: Option<String>,
     /// Where that reader's prompts are left and its replies found, when it is not a server.
     reader_replies: Option<PathBuf>,
+    /// How many replies the reader is asked for at once.
+    reader_concurrency: usize,
     approve_as: Option<String>,
     /// `--root` as given; `data` writes there and nowhere by default.
     out: Option<PathBuf>,
@@ -112,10 +128,12 @@ fn parse_args() -> Result<Args> {
         root: PathBuf::new(),
         addr: "127.0.0.1:8000".into(),
         dev: env("AITRADER_ENABLE_DEV_ENDPOINTS").is_some_and(|v| v == "true"),
+        auto_advance: false,
         model_url: env("AITRADER_MODEL_URL"),
         model: env("AITRADER_MODEL"),
         reader_model: None,
         reader_replies: None,
+        reader_concurrency: 1,
         approve_as: None,
         out: None,
         tickers: DEFAULT_TICKERS.into(),
@@ -137,7 +155,11 @@ fn parse_args() -> Result<Args> {
             parsed.refresh = true;
             continue;
         }
-        const FLAGS: [&str; 16] = [
+        if flag == "--auto-advance" {
+            parsed.auto_advance = true;
+            continue;
+        }
+        const FLAGS: [&str; 17] = [
             "--db",
             "--as-of",
             "--root",
@@ -146,6 +168,7 @@ fn parse_args() -> Result<Args> {
             "--model",
             "--reader-model",
             "--reader-replies",
+            "--reader-concurrency",
             "--approve-as",
             "--tickers",
             "--years",
@@ -170,6 +193,11 @@ fn parse_args() -> Result<Args> {
             "--model" => parsed.model = Some(value),
             "--reader-model" => parsed.reader_model = Some(value),
             "--reader-replies" => parsed.reader_replies = Some(PathBuf::from(value)),
+            "--reader-concurrency" => {
+                let replies = value.parse().ok().filter(|n| (1..=64).contains(n));
+                parsed.reader_concurrency =
+                    replies.ok_or("--reader-concurrency needs a number from 1 to 64")?
+            }
             "--tickers" => parsed.tickers = value,
             "--years" => parsed.years = value.parse().map_err(|_| "--years needs a number")?,
             "--text-years" => {
@@ -230,7 +258,7 @@ async fn data(args: &Args) -> Result<()> {
         benchmark: "SPY".into(),
         sec_contact: std::env::var("SEC_CONTACT").ok(),
         refresh: args.refresh,
-        until: None,
+        until: args.as_of.clone(),
     })
     .await?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -280,7 +308,8 @@ fn redacted(url: &str) -> String {
     }
 }
 
-/// The HTTP API, with the deadline sweeper running every 30 seconds.
+/// The HTTP API, with the deadline sweeper running every 30 seconds and, with
+/// `--auto-advance`, running tasks advanced every two.
 async fn serve(h: Harness, args: &Args) -> Result<()> {
     let origins: Vec<String> = std::env::var("AITRADER_CORS_ORIGINS")
         .unwrap_or_else(|_| "http://localhost:3000".into())
@@ -298,12 +327,17 @@ async fn serve(h: Harness, args: &Args) -> Result<()> {
             }
         }
     });
+    if args.auto_advance {
+        app.advance_on_its_own(std::time::Duration::from_secs(2));
+    }
     let listener = tokio::net::TcpListener::bind(&args.addr).await?;
+    let on = |yes: bool| if yes { "on" } else { "off" };
     println!(
-        "listening on http://{} (database: {}, dev endpoints: {})",
+        "listening on http://{} (database: {}, dev endpoints: {}, auto-advance: {})",
         args.addr,
         redacted(&args.db),
-        if args.dev { "on" } else { "off" }
+        on(args.dev),
+        on(args.auto_advance)
     );
     axum::serve(listener, app.router(&origins)).await?;
     Ok(())
@@ -389,7 +423,8 @@ async fn run() -> Result<()> {
             }
             _ => ReadingCache::memory(),
         };
-        let mut reader = ReaderModel::load(&args.root, model, model_price()?, cache)?;
+        let mut reader = ReaderModel::load(&args.root, model, model_price()?, cache)?
+            .at_once(args.reader_concurrency);
         if let Some(folder) = &args.reader_replies {
             reader = reader.answered_from(folder.clone());
         }

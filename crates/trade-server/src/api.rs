@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::request::Parts;
@@ -176,7 +176,12 @@ struct Inner {
     harness: Harness,
     changes: broadcast::Sender<Change>,
     dev: bool,
+    /// When a task last failed to advance on its own; see [`App::advance_running`].
+    failed: Mutex<BTreeMap<TaskId, Instant>>,
 }
+
+/// How long a task whose advance failed is left alone before it is tried again.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
 
 impl App {
     /// `dev` adds the `/v1/dev` endpoints for frontend work; never in production.
@@ -186,6 +191,7 @@ impl App {
             harness,
             changes,
             dev,
+            failed: Mutex::default(),
         }))
     }
 
@@ -246,6 +252,57 @@ impl App {
             self.announce("task.updated", task_id).await;
         }
         Ok(handled.len())
+    }
+
+    /// Advance every running task that nobody is advancing, each in the background, and
+    /// announce what changed. A task is running once it is framed and whenever a person's
+    /// decision or a passed deadline sends it back to work, so with this nobody has to call
+    /// `advance` (Diagram 0 START; Diagram 4a). A task whose advance failed is left alone
+    /// for `RETRY_AFTER`. Returns the advances it started.
+    pub async fn advance_running(&self) -> Result<Vec<tokio::task::JoinHandle<()>>, GateError> {
+        let store = &self.0.harness.store;
+        let (running, _) = store.task_page(Some("RUNNING"), None, 100, 0).await?;
+        let mut started = Vec::new();
+        for task in running {
+            let id = task.task_id;
+            let rested = |failed: &Instant| failed.elapsed() >= RETRY_AFTER;
+            if !self.failed().get(&id).is_none_or(rested) {
+                continue;
+            }
+            let app = self.clone();
+            started.push(tokio::spawn(async move {
+                match app.0.harness.advance_if_idle(&id).await {
+                    None => return,
+                    Some(Ok(_)) => {
+                        app.failed().remove(&id);
+                    }
+                    Some(Err(e)) => {
+                        eprintln!("advancing {id} failed: {e}");
+                        app.failed().insert(id.clone(), Instant::now());
+                    }
+                }
+                app.announce("task.updated", &id).await;
+            }));
+        }
+        Ok(started)
+    }
+
+    /// `advance_running` every `every`, for as long as the server runs.
+    pub fn advance_on_its_own(&self, every: Duration) -> tokio::task::JoinHandle<()> {
+        let app = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            loop {
+                tick.tick().await;
+                if let Err(e) = app.advance_running().await {
+                    eprintln!("advancing running tasks failed: {e}");
+                }
+            }
+        })
+    }
+
+    fn failed(&self) -> MutexGuard<'_, BTreeMap<TaskId, Instant>> {
+        self.0.failed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn announce(&self, kind: &'static str, task_id: &TaskId) {

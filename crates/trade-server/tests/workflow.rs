@@ -437,6 +437,39 @@ async fn a_round_of_research_does_not_use_up_the_turns() {
     assert_eq!(h.task(&task).await.unwrap().turns_used, 4);
 }
 
+/// A task is advanced by one caller at a time. Two at once would not place an order twice,
+/// but both would run the round of research and book its cost: the second now waits, and
+/// finds the research done.
+#[tokio::test]
+async fn two_advances_of_one_task_at_once_run_its_research_once() {
+    let h = common::harness().await;
+    let specialists = |events: Vec<trade_store::TaskEvent>| {
+        let costs = events.iter();
+        costs
+            .filter(|e| e.kind == "cost" && e.actor == "specialists")
+            .count()
+    };
+    // What one advance books for the round: a set cost for each company examined.
+    let alone = common::start_with(&h, "2026-02-10", false).await;
+    h.advance(&alone).await.unwrap();
+    let once = specialists(h.store.events(&alone).await.unwrap());
+    assert!(once > 0);
+
+    let both = common::start_with(&h, "2026-05-01", false).await;
+    let (first, second) = tokio::join!(h.advance(&both), h.advance(&both));
+    // The first stops at the draft's approval; the second finds the task waiting for it.
+    assert!(matches!(first.unwrap(), Step::NeedsApproval { .. }));
+    assert!(matches!(
+        second.unwrap(),
+        Step::Waiting("AWAITING_APPROVAL")
+    ));
+    // The round was booked once.
+    assert_eq!(specialists(h.store.events(&both).await.unwrap()), once);
+    // Someone advancing a task is not joined by the server's own pass.
+    let (held, idle) = tokio::join!(h.advance(&both), h.advance_if_idle(&both));
+    assert!(held.is_ok() && idle.is_none());
+}
+
 /// A used-up limit stops the work; what was finished is verified and delivered as partial.
 #[tokio::test]
 async fn a_used_up_limit_waits_for_the_owner_then_delivers_what_was_finished() {

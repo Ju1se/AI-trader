@@ -3,11 +3,15 @@
 //! cannot make changes the verdict, beside the keywords' own reading; the filing that tries
 //! to give orders is never sent; every request holds the reply to the findings schema; the
 //! same research again reads nothing and costs nothing but verification; and `read-check`
-//! scores both readers against labels and counts failed readings by why.
+//! scores both readers against labels and counts failed readings by why; and several replies
+//! asked for at once read the same in less time, are paid for by the hour once, and stop
+//! at the task's limits.
 
 mod common;
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::routing::post;
@@ -25,11 +29,15 @@ use trade_store::Store;
 const CAT_SENTENCE: &str =
     "Dealer network scale advantage supported resilient aftermarket revenue and debt reduction.";
 
-/// Every prompt the model was sent, and the reply format each asked for.
+/// Every prompt the model was sent, and the reply format each asked for; how long it takes
+/// to answer, and the most replies it was working on at once.
 #[derive(Clone, Default)]
 struct Script {
     prompts: Arc<Mutex<Vec<String>>>,
     formats: Arc<Mutex<Vec<Value>>>,
+    delay_ms: Arc<AtomicU64>,
+    in_flight: Arc<AtomicUsize>,
+    most_at_once: Arc<AtomicUsize>,
 }
 
 /// The footnote specialist reading CAT_IND reports a material weakness, quoting a real
@@ -38,6 +46,13 @@ struct Script {
 async fn reply(State(script): State<Script>, Json(body): Json<Value>) -> Json<Value> {
     let messages = body["messages"].to_string();
     script.prompts.lock().unwrap().push(messages.clone());
+    let now = script.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+    script.most_at_once.fetch_max(now, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(
+        script.delay_ms.load(Ordering::SeqCst),
+    ))
+    .await;
+    script.in_flight.fetch_sub(1, Ordering::SeqCst);
     script
         .formats
         .lock()
@@ -62,6 +77,15 @@ async fn reply(State(script): State<Script>, Json(body): Json<Value>) -> Json<Va
 }
 
 async fn scripted_reader() -> (ReaderModel, Script) {
+    // 1,000 prompt tokens at $10 a million: exactly a cent a reply.
+    let price = ModelPrice {
+        usd_per_mtok_prompt: 10.0,
+        ..ModelPrice::default()
+    };
+    scripted(price, ReadingCache::memory()).await
+}
+
+async fn scripted(price: ModelPrice, cache: ReadingCache) -> (ReaderModel, Script) {
     let script = Script::default();
     let app = Router::new()
         .route("/v1/chat/completions", post(reply))
@@ -70,13 +94,27 @@ async fn scripted_reader() -> (ReaderModel, Script) {
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let model = ChatModel::new(&url, "scripted-reader", None).unwrap();
-    // 1,000 prompt tokens at $10 a million: exactly a cent a reply.
-    let price = ModelPrice {
-        usd_per_mtok_prompt: 10.0,
-        ..ModelPrice::default()
-    };
-    let reader = ReaderModel::load(&common::root(), model, price, ReadingCache::memory()).unwrap();
+    let reader = ReaderModel::load(&common::root(), model, price, cache).unwrap();
     (reader, script)
+}
+
+/// The demo harness with a research task type that has room for two cents of replies.
+async fn two_cents_of_reading(reader: ReaderModel) -> Harness {
+    let root = common::root();
+    let strategy = trade_server::Strategy::load(root.join("config/strategy.toml")).unwrap();
+    let mut types = load_task_types(root.join("config/task_types")).unwrap();
+    let research_type = types.iter_mut().find(|t| t.task_type == RESEARCH).unwrap();
+    let limits = &mut research_type.budget_limits;
+    limits.max_spend = UsdCents::from_cents(limits.reserved_close_spend.cents() + 2);
+    research_type.version.push_str("-test");
+    let market = FixtureMarket::load(root.join("fixtures/market.json")).unwrap();
+    let store = Store::connect(":memory:").await.unwrap();
+    let broker = PaperBroker::new(PAPER_BROKER_KEY);
+    let key = Some(PAPER_BROKER_KEY.to_string());
+    Harness::new(store, market, broker, key, strategy, types)
+        .await
+        .unwrap()
+        .with_reader(reader)
 }
 
 async fn research(h: &Harness, trigger: &str) -> (TaskId, DeliveryManifest) {
@@ -164,21 +202,7 @@ async fn a_model_reads_for_the_specialists_beside_the_keywords() {
 #[tokio::test]
 async fn reading_stops_when_the_task_runs_out_of_budget() {
     let (reader, script) = scripted_reader().await;
-    let root = common::root();
-    let strategy = trade_server::Strategy::load(root.join("config/strategy.toml")).unwrap();
-    let mut types = load_task_types(root.join("config/task_types")).unwrap();
-    let research_type = types.iter_mut().find(|t| t.task_type == RESEARCH).unwrap();
-    let limits = &mut research_type.budget_limits;
-    limits.max_spend = UsdCents::from_cents(limits.reserved_close_spend.cents() + 2);
-    research_type.version.push_str("-test");
-    let market = FixtureMarket::load(root.join("fixtures/market.json")).unwrap();
-    let store = Store::connect(":memory:").await.unwrap();
-    let broker = PaperBroker::new(PAPER_BROKER_KEY);
-    let key = Some(PAPER_BROKER_KEY.to_string());
-    let h = Harness::new(store, market, broker, key, strategy, types)
-        .await
-        .unwrap()
-        .with_reader(reader);
+    let h = two_cents_of_reading(reader).await;
 
     let (task, manifest) = research(&h, "read-budget").await;
     assert_eq!(script.prompts.lock().unwrap().len(), 2);
@@ -193,6 +217,82 @@ async fn reading_stops_when_the_task_runs_out_of_budget() {
     let stopped = "read_by:keywords:stopped_by_limit:max_spend".to_string();
     let outputs = decisions.iter().flat_map(|d| &d.worker_outputs);
     assert!(outputs.filter(|o| o.assumptions.contains(&stopped)).count() > 2);
+}
+
+/// Asked for four replies at once, the round still stops at the limit: nothing new is asked
+/// once two cents are spent, and only the replies already asked for come on top, three at
+/// most.
+#[tokio::test]
+async fn a_round_of_several_replies_at_once_stops_at_the_limit_too() {
+    let (reader, script) = scripted_reader().await;
+    let h = two_cents_of_reading(reader.at_once(4)).await;
+
+    let (_, manifest) = research(&h, "read-budget-4").await;
+    let asked = script.prompts.lock().unwrap().len();
+    assert!((4..=5).contains(&asked), "{asked} replies were asked for");
+    let fell_back = |gap: &String| gap.starts_with("model_reading_fell_back_to_keywords:");
+    assert!(manifest.report.unwrap().data_gaps.iter().any(fell_back));
+}
+
+/// Diagram 2 DECOMPOSE: readings do not depend on each other, so a model server that
+/// answers several at once is asked for several. The readings are the same as one at a
+/// time; the round takes less time; and an hour of the model is paid for once.
+#[tokio::test]
+async fn replies_asked_for_together_read_the_same_in_less_time() {
+    let h = common::harness().await;
+    let labels = std::env::temp_dir().join("no-such-labels.jsonl");
+    let (s, official) = (&h.strategy, &h.strategy.research.official_sources);
+    // A dollar a second of the model's time, and nothing a token.
+    let by_the_hour = || ModelPrice {
+        usd_per_hour: 3_600.0,
+        ..ModelPrice::default()
+    };
+    let mut runs = Vec::new();
+    for (at_once, delay_ms) in [(1, 0), (4, 150)] {
+        let name = format!("readings-{}-{at_once}.jsonl", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&file);
+        let cache = ReadingCache::file(file.clone()).unwrap();
+        let (reader, script) = scripted(by_the_hour(), cache).await;
+        script.delay_ms.store(delay_ms, Ordering::SeqCst);
+        let reader = reader.at_once(at_once);
+        let scope = Scope::default();
+        let out = read_check(
+            &h.market,
+            &s.specialists,
+            official,
+            &labels,
+            Some(&reader),
+            scope,
+        )
+        .await
+        .unwrap();
+        // The server worked on as many replies at once as it was asked for, and no more.
+        assert_eq!(script.most_at_once.load(Ordering::SeqCst), at_once);
+        // Each of the 21 replies is kept once, whoever came back first.
+        let kept = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            (out["model"]["replies"].as_u64(), kept.lines().count()),
+            (Some(21), 21)
+        );
+        std::fs::remove_file(&file).unwrap();
+        runs.push(out);
+    }
+    let (one, four) = (&runs[0], &runs[1]);
+    for same in ["pairs", "readers", "unlabelled"] {
+        assert_eq!(one[same], four[same], "{same}");
+    }
+    assert_eq!(one["model"]["failed_by"], four["model"]["failed_by"]);
+    // One at a time, 21 replies of 0.15 s take over three seconds; four at a time took
+    // under a third of that, and the model's time is paid for as it passed, not per reply.
+    let of = |key: &str| four["model"][key].as_f64().unwrap();
+    let one_at_a_time = 21.0 * 0.15;
+    assert!(
+        of("wall_seconds") * 3.0 < one_at_a_time,
+        "{}",
+        of("wall_seconds")
+    );
+    assert!(of("usd") <= of("wall_seconds") && of("usd") * 3.0 < one_at_a_time);
 }
 
 /// A reader that is not a server is answered from a folder: the prompts are left there, the

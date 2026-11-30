@@ -3,9 +3,12 @@
 //! Yahoo gives two closes. `close` is already divided by every later split, so it is on
 //! today's share basis; `adj_close` is also lowered by dividends paid since. Returns are
 //! measured with the second; market value and trading value with the first.
+//!
+//! A day's close is only known once its trading is over, so nothing is asked for beyond
+//! the last day that has closed: see [`last_closed_session`].
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use trade_core::{date_of_day, day_number};
@@ -44,6 +47,30 @@ impl PriceHistory {
         let day = before.checked_sub(1).and_then(|at| self.days.get(at));
         day.map_or(0.0, |d| d.close)
     }
+
+    /// The same history without the days after `until`. Later splits stay: the closes are
+    /// on the share basis of the day Yahoo answered, and `split_factor` needs every split
+    /// up to that day to say how many of those shares an earlier share is.
+    pub fn until(mut self, until: &str) -> Self {
+        self.days.retain(|day| day.date.as_str() <= until);
+        self
+    }
+}
+
+/// The last day whose trading in New York was over at `now` (seconds since 1970): a
+/// weekday, counted as closed from 22:00 UTC, an hour or two after the closing bell. Before
+/// that, Yahoo answers the day so far as if it were the close. Holidays are not known
+/// here; a holiday has no prices, so asking through one gives the days before it.
+pub fn last_closed_session(now: u64) -> i64 {
+    let mut day = (now / 86_400) as i64;
+    if now % 86_400 < 22 * 3_600 {
+        day -= 1;
+    }
+    // Day 0 was a Thursday: counting from Monday, days 5 and 6 are the weekend.
+    while (day + 3).rem_euclid(7) >= 5 {
+        day -= 1;
+    }
+    day
 }
 
 /// The chart answer as a price history. Days without a close (holidays in the answer) are
@@ -90,7 +117,11 @@ pub fn parse_chart(chart: &Value) -> Result<PriceHistory, String> {
     Ok(PriceHistory { days, splits })
 }
 
-/// A ticker's daily prices and splits from `since` to `until`, cached in `folder`.
+/// A ticker's daily prices from `since` to `until`, and its splits, cached in `folder`.
+///
+/// When `until` is in the past, Yahoo is asked through the last day that has closed, and
+/// the days after `until` are dropped: its closes are on the share basis of the day it
+/// answers, so a split since `until` has to come with them.
 pub async fn fetch_prices(
     http: &reqwest::Client,
     folder: &Path,
@@ -98,18 +129,20 @@ pub async fn fetch_prices(
     since: &str,
     until: &str,
 ) -> Result<PriceHistory, String> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let closed = last_closed_session(now.map_or(0, |since_1970| since_1970.as_secs()));
     let url = format!(
         "https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?period1={}&period2={}\
          &interval=1d&events=div%2Csplits",
         day_number(since) * 86_400,
-        (day_number(until) + 1) * 86_400,
+        (day_number(until).max(closed) + 1) * 86_400,
     );
-    // Named by the range asked for: another range, or another day, is fetched afresh.
+    // Named by the range asked for, and kept: the same range is never asked for again.
     let path = folder.join(format!("{ticker}-prices-{since}-{until}.json"));
     // Yahoo answers a browser's name and refuses an empty one.
     let body = cached(http, &url, path, "Mozilla/5.0", Duration::from_secs(1)).await?;
     let chart = serde_json::from_slice(&body).map_err(|e| format!("bad_chart:{ticker}:{e}"))?;
-    parse_chart(&chart)
+    Ok(parse_chart(&chart)?.until(until))
 }
 
 #[cfg(test)]
@@ -151,5 +184,37 @@ mod tests {
         // Before the first day there is no price, not a later one.
         assert_eq!(history.close_on("2024-02-01"), 0.0);
         assert!(parse_chart(&json!({"chart": {"error": "nope", "result": null}})).is_err());
+    }
+
+    /// Data that ends in the past is asked for through today, so a split since then is
+    /// known: the closes Yahoo gives are already divided by it.
+    #[test]
+    fn a_split_after_the_last_day_kept_still_counts() {
+        // 100 shares at 100 on Friday; two for one on Monday, so Yahoo now says 50.
+        let chart = json!({"chart": {"error": null, "result": [{
+            "timestamp": [1708698600, 1708957800],
+            "indicators": {"quote": [{"close": [50.0, 51.0], "volume": [1.0e7, 2.0e7]}]},
+            "events": {"splits": {"1708957800": {
+                "date": 1708957800, "numerator": 2.0, "denominator": 1.0,
+            }}},
+        }]}});
+        let history = parse_chart(&chart).unwrap().until("2024-02-23");
+        assert_eq!(history.days.len(), 1);
+        let shares = 100.0 * history.split_factor("2024-02-23");
+        assert_eq!(history.close_on("2024-02-23") * shares, 10_000.0);
+    }
+
+    #[test]
+    fn a_day_counts_once_its_trading_is_over() {
+        let at = |date: &str, hour: u64| day_number(date) as u64 * 86_400 + hour * 3_600;
+        let closed = |date: &str, hour: u64| date_of_day(last_closed_session(at(date, hour)));
+        // Friday 2026-11-27: still trading at 15:00 UTC, over by 22:00.
+        assert_eq!(closed("2026-11-27", 15), "2026-11-26");
+        assert_eq!(closed("2026-11-27", 22), "2026-11-27");
+        // The weekend and Monday morning change nothing, across midnight UTC too.
+        assert_eq!(closed("2026-11-28", 23), "2026-11-27");
+        assert_eq!(closed("2026-11-30", 0), "2026-11-27");
+        assert_eq!(closed("2026-11-30", 21), "2026-11-27");
+        assert_eq!(closed("2026-11-30", 22), "2026-11-30");
     }
 }

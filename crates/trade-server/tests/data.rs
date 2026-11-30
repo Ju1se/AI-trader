@@ -157,7 +157,7 @@ async fn a_data_folder_is_built_from_cached_answers_and_runs_like_any_other() {
     put(&sec, "company_tickers.json", &Value::Object(listed));
     put(&raw, &prices("SPY"), &chart(300.0, 0.08));
 
-    let summary = build_root(&DataArgs {
+    let args = || DataArgs {
         root: root.clone(),
         repo: common::root(),
         tickers: ["AAA", "BBB", "CCC", "NOPE"].map(String::from).to_vec(),
@@ -169,9 +169,13 @@ async fn a_data_folder_is_built_from_cached_answers_and_runs_like_any_other() {
         sec_contact: None, // everything is in the cache, so nobody is asked
         refresh: false,
         until: Some(until.into()),
-    })
-    .await
-    .unwrap();
+    };
+    let summary = build_root(&args()).await.unwrap();
+    // Built again for the same last day, nobody is asked and the market file is the same.
+    let market = || std::fs::read(root.join("fixtures/market.json")).unwrap();
+    let first = market();
+    build_root(&args()).await.unwrap();
+    assert!(market() == first, "a rebuild changed the market file");
     assert_eq!(
         (&summary["securities"], &summary["annual_reports"]),
         (&json!(3), &json!(9))

@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::time::{Duration, Instant};
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -855,4 +857,41 @@ async fn an_approval_shows_the_tier_of_its_own_task_type_version() {
     .await;
     assert_eq!(detail["approvals"][0]["tier"], "R2", "{detail}");
     std::fs::remove_file(&path).unwrap();
+}
+
+/// With `--auto-advance` nobody calls `advance`: a task starts once it is framed, and moves
+/// on within three seconds of each decision (Diagram 0 START; Diagram 4a).
+#[tokio::test]
+async fn a_task_advances_on_its_own_when_the_server_is_told_to() {
+    let (app, router) = app(false).await;
+    // The server looks every two seconds; here more often, to keep the test short.
+    let driver = app.advance_on_its_own(Duration::from_millis(20));
+    let id = create(&router, Some("2026-02-10")).await;
+    let path = format!("/v1/tasks/{id}");
+    let mut approved = Vec::new();
+    let delivered = loop {
+        let since = Instant::now();
+        // Until it waits for a person again: for an approval, or for its acceptance.
+        let task = loop {
+            let (_, task) = call(&router, "GET", &path, Some("alice"), None).await;
+            if ["AWAITING_APPROVAL", "SETTLING"].contains(&state(&task)) {
+                break task;
+            }
+            let waited = since.elapsed() < Duration::from_secs(3);
+            assert!(waited, "still {} after three seconds", state(&task));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        if state(&task) != "AWAITING_APPROVAL" {
+            break task;
+        }
+        let approvals = task["approvals"].as_array().unwrap();
+        let pending = approvals.iter().find(|a| a["status"] == "PENDING").unwrap();
+        let (status, body) =
+            decide(&router, pending["id"].as_str().unwrap(), "bob", "approve").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        approved.push(pending["tool"].as_str().unwrap().to_string());
+    };
+    driver.abort();
+    assert_eq!(state(&delivered), "SETTLING");
+    assert_eq!(approved, [DRAFT_TOOL, "submit_paper_orders"]);
 }

@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use trade_adapters::{Sources, build_dataset};
+use trade_adapters::{Sources, build_dataset, last_closed_session};
 use trade_core::{AsOfDate, date_of_day, day_number};
 
 /// Fifty large United States companies across industries, all listed today. Banks and
@@ -41,7 +41,7 @@ pub struct DataArgs {
     /// facts and filings list, and prices) instead of using the cache. 10-K texts never
     /// change and stay cached.
     pub refresh: bool,
-    /// The last day of data; today when not given.
+    /// The last day of data: the last day whose trading is over, or this earlier day.
     pub until: Option<String>,
 }
 
@@ -146,9 +146,22 @@ pub async fn build_root(args: &DataArgs) -> Result<Value, String> {
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_secs();
+    // A day still trading has no close yet, so the data never ends later than the last day
+    // that has. The dates, and with them the names of the cached prices, then stay the
+    // same until a new day closes: not across midnight, and not over a weekend.
+    let closed = last_closed_session(seconds);
     let last = match &args.until {
-        Some(day) => day_number(AsOfDate::new(day.as_str()).map_err(|e| e.0)?.as_str()),
-        None => (seconds / 86_400) as i64,
+        Some(day) => {
+            let asked = day_number(AsOfDate::new(day.as_str()).map_err(|e| e.0)?.as_str());
+            if asked > closed {
+                eprintln!(
+                    "{day} has not closed: the data ends on {}",
+                    date_of_day(closed)
+                );
+            }
+            asked.min(closed)
+        }
+        None => closed,
     };
     let back = |years: u32| date_of_day(last - (f64::from(years) * 365.25) as i64);
     let (since, text_since, until) = (back(args.years), back(args.text_years), date_of_day(last));

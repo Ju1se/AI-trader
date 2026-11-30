@@ -6,6 +6,7 @@
 //! a person: research, the gated draft, the gated orders, then verification and delivery.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use trade_adapters::{FixtureMarket, PaperBroker, ScopedView};
@@ -131,7 +132,11 @@ pub struct Harness {
     pub agent: Option<AgentModel>,
     /// The model that reads for the specialists of a task type that asks for one.
     pub reader: Option<ReaderModel>,
+    /// One turn a task: whoever advances it holds its turn (see [`Harness::advance`]).
+    turns: Mutex<BTreeMap<TaskId, Turn>>,
 }
+
+type Turn = Arc<tokio::sync::Mutex<()>>;
 
 fn not_now(task: &TaskRecord, to: &'static str) -> GateError {
     TransitionError {
@@ -196,6 +201,7 @@ impl Harness {
             broker_api_key,
             agent: None,
             reader: None,
+            turns: Mutex::default(),
         })
     }
 
@@ -428,8 +434,46 @@ impl Harness {
     // ---- The execution loop ------------------------------------------------------------
 
     /// Drive the task until it needs a person or is delivered. Each round reads the task
-    /// again, so this is safe to call at any time, any number of times.
+    /// again, so this is safe to call at any time, any number of times. A task is advanced
+    /// by one caller at a time: a second one waits its turn and then finds what the first
+    /// left. Two at once would not place an order twice, but both would run the research.
+    /// The turns are this process's own; several servers on one database are not supported.
     pub async fn advance(&self, task_id: &TaskId) -> Result<Step, GateError> {
+        let turn = self.turn_of(task_id);
+        let step = {
+            let _held = turn.lock().await;
+            self.advance_in_turn(task_id).await
+        };
+        self.give_back(task_id, turn);
+        step
+    }
+
+    /// `advance`, unless someone is advancing the task already: then `None`, at once.
+    pub async fn advance_if_idle(&self, task_id: &TaskId) -> Option<Result<Step, GateError>> {
+        let turn = self.turn_of(task_id);
+        let step = match turn.try_lock() {
+            Ok(_held) => Some(self.advance_in_turn(task_id).await),
+            Err(_) => None,
+        };
+        self.give_back(task_id, turn);
+        step
+    }
+
+    fn turn_of(&self, task_id: &TaskId) -> Turn {
+        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.entry(task_id.clone()).or_default().clone()
+    }
+
+    /// Forget the task's turn once nobody holds it or waits for it.
+    fn give_back(&self, task_id: &TaskId, turn: Turn) {
+        let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+        // This one and the table's: nobody else has it.
+        if Arc::strong_count(&turn) == 2 {
+            turns.remove(task_id);
+        }
+    }
+
+    async fn advance_in_turn(&self, task_id: &TaskId) -> Result<Step, GateError> {
         for _ in 0..MAX_ROUNDS {
             let task = self.task(task_id).await?;
             let step = match task.state() {

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use trade_adapters::{ChatMessage, ChatModel, Reply};
@@ -154,6 +155,29 @@ pub struct ReadStats {
     pub usd: f64,
 }
 
+impl ReadStats {
+    fn add(&mut self, more: &ReadStats) {
+        self.replies += more.replies;
+        self.cached += more.cached;
+        self.not_read += more.not_read;
+        self.seconds.extend(&more.seconds);
+        self.usd += more.usd;
+    }
+}
+
+/// The time `spans` cover, counting once the time several of them share.
+fn covered(mut spans: Vec<(f64, f64)>) -> f64 {
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut total, mut end) = (0.0, f64::NEG_INFINITY);
+    for (from, to) in spans {
+        if to > end {
+            total += to - from.max(end);
+            end = to;
+        }
+    }
+    total
+}
+
 /// One specialist's question: its name, its items, what they mean, and whether to report
 /// only what went wrong.
 #[derive(Clone, Copy)]
@@ -173,6 +197,8 @@ pub struct ReaderModel {
     /// Set when the reader is not a server to call: prompts are left in this folder and the
     /// replies are read from it (see [`ReaderModel::answered_from`]).
     replies: Option<PathBuf>,
+    /// How many replies are asked for at once (see [`ReaderModel::at_once`]).
+    at_once: usize,
 }
 
 impl ReaderModel {
@@ -193,7 +219,17 @@ impl ReaderModel {
             template,
             cache,
             replies: None,
+            at_once: 1,
         })
+    }
+
+    /// The same reader asking for `replies` at once, for a model server that answers
+    /// several together (Diagram 2 DECOMPOSE: independent work in parallel). Asked for more
+    /// than it answers together, a server makes the rest wait, and a reply that waits too
+    /// long is given up as unreachable.
+    pub fn at_once(mut self, replies: usize) -> Self {
+        self.at_once = replies.max(1);
+        self
     }
 
     /// The same reader, answered out of band: by a person, or by a model that cannot be
@@ -326,10 +362,65 @@ impl ReaderModel {
         }
     }
 
-    /// Every examined company's latest official filings, read for every specialist. A
-    /// report with any section that tries to give instructions goes to the keywords whole.
+    /// One reading of a round, with what it took and when, in seconds since `started`.
+    async fn read_in_round(
+        &self,
+        (ask, read): &(Ask<'_>, Vec<&UntrustedFiling>),
+        (started, so_far): (Instant, &Mutex<ReadStats>),
+        limit_reached: &(dyn Fn(&ReadStats) -> Option<String> + Sync),
+    ) -> (Reading, ReadStats, (f64, f64)) {
+        let mut own = ReadStats::default();
+        let from = started.elapsed().as_secs_f64();
+        let reading = if read.iter().any(|f| f.injection_flagged) {
+            Reading::NotRead("instructions_in_the_text".into())
+        } else {
+            let stop = (so_far.lock().ok()).and_then(|taken| limit_reached(&taken));
+            (self.read_one(*ask, read, stop.as_deref(), &mut own)).await
+        };
+        own.not_read = usize::from(matches!(reading, Reading::NotRead(_)));
+        if let Ok(mut taken) = so_far.lock() {
+            taken.add(&own);
+        }
+        (reading, own, (from, started.elapsed().as_secs_f64()))
+    }
+
+    /// Every reading in `asked`, in that order, with `at_once` of them in flight together.
+    /// A report with any section that tries to give instructions is not sent.
     /// `limit_reached` is asked before each reading, with what the round has taken so far:
-    /// once it names a limit, the model is asked nothing more and the keywords read the rest.
+    /// once it names a limit, the model is asked nothing more. The replies already asked for
+    /// still arrive, so a round may pass a limit by one reply less than are asked at once.
+    pub async fn read_many(
+        &self,
+        asked: &[(Ask<'_>, Vec<&UntrustedFiling>)],
+        limit_reached: &(dyn Fn(&ReadStats) -> Option<String> + Sync),
+    ) -> (Vec<Reading>, ReadStats) {
+        let round = (Instant::now(), &Mutex::new(ReadStats::default()));
+        // Nothing is asked until a reading's turn comes: the stream starts them in order.
+        let waiting: Vec<_> = (asked.iter())
+            .map(|one| self.read_in_round(one, round, limit_reached))
+            .collect();
+        let done: Vec<_> = futures_util::stream::iter(waiting)
+            .buffered(self.at_once)
+            .collect()
+            .await;
+        // Added up in the order asked, whatever order the replies came in.
+        let (mut readings, mut stats, mut busy) = (Vec::new(), ReadStats::default(), Vec::new());
+        for (reading, own, span) in done {
+            if own.replies > 0 {
+                busy.push(span);
+            }
+            stats.add(&own);
+            readings.push(reading);
+        }
+        // An hour of the model is paid for once, however many replies it worked on in it.
+        let apart: f64 = stats.seconds.iter().sum();
+        stats.usd -= self.price.usd(0, 0, (apart - covered(busy)).max(0.0));
+        (readings, stats)
+    }
+
+    /// Every examined company's latest official filings, read for every specialist. A
+    /// report that is not read, for whatever reason, goes to the keywords whole: see
+    /// [`ReaderModel::read_many`] for when.
     pub async fn read_all(
         &self,
         specialists: &Specialists,
@@ -339,30 +430,29 @@ impl ReaderModel {
         negatives_only: bool,
         limit_reached: &(dyn Fn(&ReadStats) -> Option<String> + Sync),
     ) -> Result<(ModelReadings, ReadStats), String> {
-        let mut readings = ModelReadings::new(self.model.name(), negatives_only);
-        let mut stats = ReadStats::default();
+        let mut filed = Vec::with_capacity(examine.len());
         for ticker in examine {
-            let filings = view.get_pit_filings(ticker, as_of)?;
+            filed.push(view.get_pit_filings(ticker, as_of)?);
+        }
+        let mut asked = Vec::new();
+        for filings in &filed {
             for (specialist, rules) in specialists.readers() {
-                let read = rules.counted(&filings);
-                if read.is_empty() {
-                    continue;
+                let read = rules.counted(filings);
+                if !read.is_empty() {
+                    let ask = Ask {
+                        specialist,
+                        rules,
+                        meanings: &specialists.meanings,
+                        negatives_only,
+                    };
+                    asked.push((ask, read));
                 }
-                let ask = Ask {
-                    specialist,
-                    rules,
-                    meanings: &specialists.meanings,
-                    negatives_only,
-                };
-                let reading = if read.iter().any(|f| f.injection_flagged) {
-                    Reading::NotRead("instructions_in_the_text".into())
-                } else {
-                    let stop = limit_reached(&stats);
-                    (self.read_one(ask, &read, stop.as_deref(), &mut stats)).await
-                };
-                stats.not_read += usize::from(matches!(reading, Reading::NotRead(_)));
-                readings.insert(specialist, &read, reading);
             }
+        }
+        let (read, stats) = self.read_many(&asked, limit_reached).await;
+        let mut readings = ModelReadings::new(self.model.name(), negatives_only);
+        for ((ask, filings), reading) in asked.iter().zip(read) {
+            readings.insert(ask.specialist, filings, reading);
         }
         Ok((readings, stats))
     }
@@ -426,6 +516,15 @@ fn findings_in(reply: &str) -> Result<Vec<RawFinding>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_shared_by_several_replies_is_counted_once() {
+        // Two replies overlap from 1 to 2, a third stands apart: 3 + 1 seconds, not 5.
+        assert_eq!(covered(vec![(1.0, 3.0), (0.0, 2.0), (5.0, 6.0)]), 4.0);
+        // One inside another adds nothing; none at all is no time.
+        assert_eq!(covered(vec![(0.0, 4.0), (1.0, 2.0)]), 4.0);
+        assert_eq!(covered(vec![]), 0.0);
+    }
 
     #[test]
     fn replies_are_read_leniently_and_kept_once() {
