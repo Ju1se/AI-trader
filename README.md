@@ -119,6 +119,7 @@ cargo run -p trade-server --bin trade -- research --root /tmp/edgar --model-url 
 - 换模型之前先量:`trade read-check --root /tmp/edgar [--model-url ... --reader-model M]` 用关键词和模型各读 40 份年报,和 `fixtures/reading_labels.jsonl` 的人工标注比准确率和召回,并列出没标过的。
 - 年报里没有发给专家的部分(审计报告、财务报表附注、各节截断之后的正文)按触发词搜过,搜到的段落存成这份年报的 `passages` 一节。它在研究里不计入、不引用;`trade read-check --passages` 单独量模型读这些段落读得准不准(只为 footnote_forensics,只读负面事项),过线之前不用。风险因素一节只搜 SEC 已经做了的事(formal order、Wells notice、收到传票);一节都没切出来的年报不出段落。
 - 专家只读最新一份年报。最新财报对应的年报没有原文时,不拿更早的年报顶替,`data_gaps` 里记 `X:no_filing_text`。
+- 年报的各节按「Item N.」标题切。一节都切不出来时,再按松写的标题找(编号后没有标点、「Item」被空格拆开);还没有,就按年报末尾的条目索引和页脚页码切(Intel、McDonald's、Honeywell 近年的年报没有 Item 标题)。按索引切时,标题不在索引所指的那一页上,这一节就不切。
 - `read-check` 还能读别的公司的年报:`trade texts --root /tmp/validation --filings fixtures/validation_filings.jsonl` 只取清单上的 10-K(每份配同一家公司几年前后的一份作对照),不取价格和财务数字;然后 `trade read-check --root /tmp/validation --reports 200 --specialist footnote_forensics`。和 `trade data` 一样要先设 `SEC_CONTACT`。
 
 ## 失败场景
