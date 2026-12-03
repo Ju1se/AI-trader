@@ -357,7 +357,8 @@ fn answers(text: &str) -> Result<BTreeMap<usize, Option<bool>>, String> {
             false if line.is_empty() => continue,
             false => {
                 let (n, word) = line.split_once(BREAKS).ok_or_else(unread)?;
-                (n.trim().parse::<usize>().map_err(|_| unread())?, word)
+                let n = n.trim().parse::<usize>().map_err(|_| unread())?;
+                (n, word.trim_start_matches(BREAKS))
             }
         };
         let answered = answer(word).ok_or_else(unread)?;
@@ -544,13 +545,15 @@ mod tests {
 
     #[test]
     fn answers_come_as_a_list_or_on_the_sheet_itself() {
-        let list = answers("144,是\n145\u{ff0c}否\n\n146: \u{ff1f}\n147 Yes\n148\tn\n").unwrap();
+        let list =
+            answers("144,是\n145\u{ff0c}否\n\n146: \u{ff1f}\n147 Yes\n148\tn\n149 , 否\n").unwrap();
         let expected = [
             (144, Some(true)),
             (145, Some(false)),
             (146, None),
             (147, Some(true)),
             (148, Some(false)),
+            (149, Some(false)),
         ];
         assert_eq!(list, expected.into());
         assert!(answers("144,是\n145,maybe").unwrap_err().contains("line 2"));
