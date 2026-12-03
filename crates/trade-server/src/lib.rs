@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod api;
+pub mod changes;
 pub mod config;
 pub mod data;
 pub mod evaluate;
