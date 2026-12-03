@@ -492,6 +492,13 @@ static ENTITY: LazyLock<Regex> = LazyLock::new(|| pattern(r"&(#x?[0-9a-fA-F]+|[a
 static SPACE: LazyLock<Regex> = LazyLock::new(|| pattern(r"\s+"));
 static HEADING: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"(?i)item\s*(\d{1,2}\s*[abc]?)(?:\s*[.:\u{2014}\u{2013}-])+"));
+/// Item headings as some reports write them: with no mark after the number ("ITEM 1A Risk
+/// Factors", General Mills 2011 to 2019) or with the word broken by a stray space ("I tem
+/// 1A.", "It em 3.", Union Pacific 2015 to 2020). A number with no mark after it takes its
+/// letter only when the letter stands alone: "Item 1 Business" is item 1, not 1B.
+static LOOSE_HEADING: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(r"(?i)\bi\s?t\s?e\s?m\s*(\d{1,2}(?:\s*[abc]\b)?)(?:\s*[.:\u{2014}\u{2013}-])*")
+});
 /// What leads to an item's number when the text only mentions the item: a word ("see Item
 /// 1A", "See also \u{201c}Item 1A", "under: \u{201c}Item 7", "required for Item 1A"), an opening
 /// quote, or the comma, semicolon or bracket of a list ("Financial Statements and
@@ -629,45 +636,30 @@ pub fn sections(document: &str, limit: usize) -> BTreeMap<String, String> {
     sections_of_text(&plain_text(document), limit)
 }
 
-/// `sections` on a 10-K already turned into plain text.
+/// `sections` on a 10-K already turned into plain text. The headings are looked for as
+/// they are usually written; only a report where that finds no section at all is searched
+/// for headings written loosely.
 fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
-    let headings: Vec<(usize, usize, String)> = HEADING
-        .captures_iter(text)
-        .filter_map(|found| {
-            let (whole, item) = (found.get(0)?, found.get(1)?);
-            let named = mentioned(&text[..whole.start()]) || closes_a_quote(&text[whole.end()..]);
-            (!named).then(|| {
-                let item: String = item.as_str().split_whitespace().collect();
-                (whole.start(), whole.end(), item.to_ascii_lowercase())
-            })
-        })
-        .collect();
+    let mut spans = under_headings(text, &headings(text, &HEADING));
+    if spans.is_empty() {
+        spans = under_headings(text, &headings(text, &LOOSE_HEADING));
+    }
     let mut found = BTreeMap::new();
     // What the passages are not taken from: the text before the first section, the risk
     // factors, and the part of every other section that is sent as it is.
     let mut read_already = Vec::new();
     let mut risk = None;
-    for (name, item, title) in SECTIONS {
-        let title = pattern(title);
-        let (from, to) = headings
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, end, which))| which == item && title.is_match(&text[*end..]))
-            .map(|(k, (_, end, _))| (*end, headings.get(k + 1).map_or(text.len(), |next| next.0)))
-            .max_by_key(|(from, to)| to - from)
-            .unwrap_or_default();
+    for (name, from, to) in spans {
         let body = &text[from..to];
-        if body.len() > 500 {
-            let long = LONG_SECTIONS.contains(&name);
-            let limit = if long { 2 * limit } else { limit };
-            let cut = cut_to(body.trim(), limit);
-            let sent = from + (body.len() - body.trim_start().len()) + cut.len();
-            if name == "risk_factors" {
-                risk = Some((from, to));
-            }
-            read_already.push((from, if name == "risk_factors" { to } else { sent }));
-            found.insert(name.to_string(), cut);
+        let long = LONG_SECTIONS.contains(&name);
+        let limit = if long { 2 * limit } else { limit };
+        let cut = cut_to(body.trim(), limit);
+        let sent = from + (body.len() - body.trim_start().len()) + cut.len();
+        if name == "risk_factors" {
+            risk = Some((from, to));
         }
+        read_already.push((from, if name == "risk_factors" { to } else { sent }));
+        found.insert(name.to_string(), cut);
     }
     // A report none of whose sections is found has no passages either: nothing tells its
     // cover page from its body, and a report of passages alone would pass for the latest.
@@ -678,6 +670,51 @@ fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
         }
     }
     found
+}
+
+/// The item headings in `text` that `pattern` finds, without the mentions in running text:
+/// where each starts and ends, and its item number. A number with no mark after it is a
+/// heading only before a title, which opens with a capital or a bracket ("Item 4
+/// [Reserved]"): "Item 8 of this report" is not one.
+fn headings(text: &str, pattern: &Regex) -> Vec<(usize, usize, String)> {
+    pattern
+        .captures_iter(text)
+        .filter_map(|found| {
+            let (whole, item) = (found.get(0)?, found.get(1)?);
+            let title = text[whole.end()..].trim_start().chars().next();
+            let bare = whole.end() == item.end()
+                && !title.is_some_and(|first| first.is_uppercase() || first == '[');
+            let named = mentioned(&text[..whole.start()]) || closes_a_quote(&text[whole.end()..]);
+            (!bare && !named).then(|| {
+                let item: String = item.as_str().split_whitespace().collect();
+                (whole.start(), whole.end(), item.to_ascii_lowercase())
+            })
+        })
+        .collect()
+}
+
+/// Where each section stands under `headings`: its name, and where its body starts and
+/// ends. A section runs to the next heading, the longest of several candidates is the
+/// section, and one of 500 characters or fewer is left out.
+fn under_headings(
+    text: &str,
+    headings: &[(usize, usize, String)],
+) -> Vec<(&'static str, usize, usize)> {
+    let mut spans = Vec::new();
+    for (name, item, title) in SECTIONS {
+        let title = pattern(title);
+        let (from, to) = headings
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, end, which))| which == item && title.is_match(&text[*end..]))
+            .map(|(k, (_, end, _))| (*end, headings.get(k + 1).map_or(text.len(), |next| next.0)))
+            .max_by_key(|(from, to)| to - from)
+            .unwrap_or_default();
+        if to - from > 500 {
+            spans.push((name, from, to));
+        }
+    }
+    spans
 }
 
 /// The words a 10-K states these in, wherever it does: doubt about going on as a going
@@ -1644,5 +1681,66 @@ pub(crate) mod tests {
         assert!(found["business"].ends_with("We call it \"the Plan.\""));
         // A heading may have two marks after its number.
         assert!(found["controls"].starts_with("CONTROLS AND PROCEDURES No material weakness"));
+    }
+
+    /// Headings as General Mills wrote them from 2011 to 2019: no mark after the number.
+    /// "Item 1 Business" is item 1 and not 1B, and "Item 8 of this report" is no heading.
+    #[test]
+    fn a_heading_may_have_no_mark_after_its_number() {
+        let contents = "<p>Item 1 Business 3 Item 1A Risk Factors 8 Item 1B Unresolved Staff \
+                        Comments 12 Item 7 Management's Discussion 16 Item 8 Financial \
+                        Statements 40</p>";
+        let page = format!(
+            "{contents}<p>ITEM 1 Business</p><p>{}Terms are defined in Item 8 of this report. \
+             {}</p><p>ITEM 1A Risk Factors</p><p>{}</p><p>ITEM 1B Unresolved Staff Comments</p>\
+             <p>None.</p><p>ITEM 7 Management's Discussion and Analysis</p><p>{}</p>\
+             <p>ITEM 8 Financial Statements and Supplementary Data</p><p>{}</p>",
+            "We make cereal. ".repeat(40),
+            "We also make yogurt. ".repeat(30),
+            "Demand may fall. ".repeat(40),
+            "Sales rose. ".repeat(60),
+            "Inventories are stated at cost. ".repeat(40),
+        );
+        let found = sections(&page, 6_000);
+        assert!(found["business"].starts_with("Business We make cereal."));
+        assert!(found["business"].ends_with("We also make yogurt."));
+        assert!(found["risk_factors"].starts_with("Risk Factors Demand may fall."));
+        assert!(found["risk_factors"].ends_with("Demand may fall."));
+        assert!(found["mdna"].ends_with("Sales rose."));
+    }
+
+    /// Headings as Union Pacific's reports of 2015 to 2020 have them: the table of contents
+    /// is whole, and in the body a stray space breaks the word ("I tem", "It em").
+    #[test]
+    fn a_heading_may_have_its_word_broken_by_a_space() {
+        let page = format!(
+            "<p>Item 1. Business 5 Item 1A. Risk Factors 10 Item 3. Legal Proceedings 16 \
+             Item 4. Mine Safety Disclosures 19</p><p>PA RT I It em 1. Business</p><p>{}</p><p>I tem 1A. Risk Factors</p><p>The \
+             information set forth in this It em 1A should be read with the rest. {}</p>\
+             <p>It em 3. Legal Proceedings</p><p>{}</p><p>It em 4. Mine Safety Disclosures</p>",
+            "We run a railroad. ".repeat(40),
+            "Demand may fall. ".repeat(40),
+            "We are involved in claims. ".repeat(30),
+        );
+        let found = sections(&page, 6_000);
+        assert!(found["business"].starts_with("Business We run a railroad."));
+        assert!(found["business"].ends_with("We run a railroad."));
+        assert!(found["risk_factors"].starts_with("Risk Factors The information set forth"));
+        assert!(found["risk_factors"].ends_with("Demand may fall."));
+        assert!(found["legal"].ends_with("We are involved in claims."));
+    }
+
+    /// The loose headings are looked for only when the usual ones give no section at all: a
+    /// report that was cut before is cut the same way, and what was read of it stands.
+    #[test]
+    fn loose_headings_are_not_looked_for_where_the_usual_ones_are_found() {
+        let page = format!(
+            "<h2>Item 1. Business</h2><p>{}</p><p>ITEM 7 Management's Discussion</p><p>{}</p>",
+            "We make widgets. ".repeat(40),
+            "Sales rose. ".repeat(60),
+        );
+        let found = sections(&page, 6_000);
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["business"]);
+        assert!(found["business"].ends_with("Sales rose."));
     }
 }
