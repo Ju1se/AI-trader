@@ -2,7 +2,7 @@
 //! Command line: `trade <serve|agent|backtest|evaluate|research|track|read-check> [--db URL]
 //! [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--auto-advance] [--model-url URL]
 //! [--model NAME] [--reader-model NAME] [--reader-replies DIR] [--reader-concurrency N]
-//! [--reports N] [--specialist NAME] [--approve-as NAME]`, `trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N]
+//! [--reports N] [--specialist NAME] [--passages] [--approve-as NAME]`, `trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N]
 //! [--text-years N] [--positions N] [--refresh]`, `trade forward --root DIR` with the options
 //! of `data` and of `research`, and `trade texts --root DIR --filings FILE`.
 //!
@@ -61,7 +61,10 @@
 //! cannot read now goes to the keywords and is counted in the line.
 //!
 //! `read-check --reports N` reads that many reports instead of 40, and `--specialist NAME`
-//! reads and scores for that specialist alone.
+//! reads and scores for that specialist alone. `--passages` checks the reading of the
+//! passages found by search in the rest of each report, apart from the sections: they are
+//! read in a call of their own, for the items a report is vetoed for, and count for nothing
+//! in `research` until they pass here.
 //!
 //! `data` builds a folder of real market data for `--root`: annual reports from SEC EDGAR
 //! and prices from Yahoo. The SEC asks who is calling, so `SEC_CONTACT` must be set to a name
@@ -101,7 +104,7 @@ const DEMO_DAY: &str = "2026-02-10";
 const USAGE: &str = "usage: trade <serve|agent|backtest|evaluate|research|track|read-check> [--db URL] \
     [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--auto-advance] [--model-url URL] \
     [--model NAME] [--reader-model NAME] [--reader-replies DIR] [--reader-concurrency N] \
-    [--reports N] [--specialist NAME] [--approve-as NAME]\n       \
+    [--reports N] [--specialist NAME] [--passages] [--approve-as NAME]\n       \
     trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N] [--text-years N] \
     [--positions N] [--refresh]\n       \
     trade forward --root DIR [the options of data and of research]\n       \
@@ -140,6 +143,8 @@ struct Args {
     /// `read-check`: how many reports, and for which specialist alone.
     reports: Option<usize>,
     specialist: Option<String>,
+    /// `read-check`: the passages found by search, instead of the sections.
+    passages: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -168,6 +173,7 @@ fn parse_args() -> Result<Args> {
         filings: None,
         reports: None,
         specialist: None,
+        passages: false,
     };
     let mut root = None;
     while let Some(flag) = args.next() {
@@ -177,6 +183,10 @@ fn parse_args() -> Result<Args> {
         }
         if flag == "--refresh" {
             parsed.refresh = true;
+            continue;
+        }
+        if flag == "--passages" {
+            parsed.passages = true;
             continue;
         }
         if flag == "--auto-advance" {
@@ -681,6 +691,7 @@ async fn run() -> Result<()> {
             let scope = Scope {
                 reports: args.reports.unwrap_or(Scope::default().reports),
                 specialist: args.specialist.as_deref(),
+                passages: args.passages,
             };
             let mut out =
                 read_check(&h.market, specialists, official, &labels, reader, scope).await?;
@@ -689,6 +700,7 @@ async fn run() -> Result<()> {
                 "readers": out["readers"],
                 "reports": out["reports"],
                 "labels": out["labels"],
+                "read": out["read"],
             });
             out["trial"] = ledger(&args, "read-check", headline)?;
             out
