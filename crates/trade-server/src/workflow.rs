@@ -134,6 +134,9 @@ pub struct Harness {
     pub reader: Option<ReaderModel>,
     /// One turn a task: whoever advances it holds its turn (see [`Harness::advance`]).
     turns: Mutex<BTreeMap<TaskId, Turn>>,
+    /// What the reader's round took for each task researched in this process, for the
+    /// record: the cost entry holds the same as words.
+    rounds: Mutex<BTreeMap<TaskId, ReadStats>>,
 }
 
 type Turn = Arc<tokio::sync::Mutex<()>>;
@@ -186,6 +189,16 @@ impl Harness {
             .collect();
         let task_type = (task_types.get(REBALANCE).cloned())
             .ok_or_else(|| GateError::not_found("task_type", REBALANCE))?;
+        // A task type may name the specialists a model reads for: only ones there are.
+        let known = strategy.specialists.readers().map(|(name, _)| name);
+        for config in task_types.values() {
+            if let Some(odd) =
+                (config.reader_specialists.iter()).find(|s| !known.contains(&s.as_str()))
+            {
+                let what = format!("{}: reader_specialists names {odd:?}", config.task_type);
+                return Err(GateError::not_found("specialist", &what));
+            }
+        }
         if store.calibrations().await?.is_empty() {
             for (agent, confidence) in market.seed_calibrations() {
                 store.set_calibration(agent, *confidence, 0.0).await?;
@@ -202,7 +215,14 @@ impl Harness {
             agent: None,
             reader: None,
             turns: Mutex::default(),
+            rounds: Mutex::default(),
         })
+    }
+
+    /// What the reader's round of this task took, if a model read for it in this process.
+    pub fn reading_round(&self, task_id: &TaskId) -> Option<ReadStats> {
+        let rounds = self.rounds.lock().unwrap_or_else(PoisonError::into_inner);
+        rounds.get(task_id).cloned()
     }
 
     pub fn draft_tool(&self) -> CreateDraft {
@@ -643,7 +663,7 @@ impl Harness {
                     so_far.spend = UsdCents::from_cents(spent);
                     used_up_limit(&so_far, &config, self.store.now(), false).map(str::to_string)
                 };
-                let specialists = &strategy.specialists;
+                let specialists = (&strategy.specialists, &config.reader_specialists[..]);
                 let round = reader.read_all(
                     specialists,
                     &view,
@@ -666,6 +686,10 @@ impl Harness {
             panel,
             readings,
         )?;
+        if let Some((_, stats)) = &read {
+            let mut rounds = self.rounds.lock().unwrap_or_else(PoisonError::into_inner);
+            rounds.insert(task.task_id.clone(), stats.clone());
+        }
         match &read {
             // The model is metered: one entry for the round, rounded up once.
             Some((_, stats)) if stats.replies > 0 => {

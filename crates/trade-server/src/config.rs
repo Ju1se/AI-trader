@@ -23,6 +23,25 @@ pub struct Strategy {
     pub specialists: Specialists,
     #[serde(default)]
     pub backtest: BacktestConfig,
+    #[serde(default)]
+    pub track: TrackParams,
+}
+
+/// How forward records are followed up (`trade track`). Set before any record is due, so
+/// that nobody picks the horizon that looks best afterwards.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrackParams {
+    /// Days after a record's date at which it is settled.
+    pub horizons_days: Vec<u32>,
+}
+
+impl Default for TrackParams {
+    fn default() -> Self {
+        Self {
+            horizons_days: vec![30, 90, 180, 365],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

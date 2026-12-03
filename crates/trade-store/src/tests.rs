@@ -46,6 +46,7 @@ fn config() -> TaskTypeConfig {
         waits: Default::default(),
         plan: Vec::new(),
         reader: Default::default(),
+        reader_specialists: vec![],
     }
 }
 
@@ -172,6 +173,18 @@ async fn foreign_keys_are_enforced() {
     let store = store().await;
     // The task type was never registered.
     assert!(store.create_task(&queued("T1"), "test").await.is_err());
+}
+
+/// An in-memory database lives in its one connection. A pool that retired that connection
+/// (idle for ten minutes, or thirty minutes old, by default) would open a new, empty
+/// database: a research task that read for 26 minutes then failed with "no such table".
+#[tokio::test]
+async fn the_connection_of_an_in_memory_database_is_never_retired() {
+    let store = Store::connect(":memory:").await.unwrap();
+    let options = store.pool.options();
+    assert_eq!(options.get_max_connections(), 1);
+    assert_eq!(options.get_idle_timeout(), None);
+    assert_eq!(options.get_max_lifetime(), None);
 }
 
 #[tokio::test]

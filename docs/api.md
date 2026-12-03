@@ -313,6 +313,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | `budget_limits` | 上限:`max_turns`、`max_spend` 和 `reserved_close_spend`(分)、`max_wall_ms`(毫秒,每段运行时间)、`max_retries`、`max_consecutive_denials`、`max_reworks` |
 | `done_criteria` | 验收标准 |
 | `reader` | 谁读专家的年报原文:`keywords`(关键词)、`model`(模型读,代码核对原句)、`model_negatives`(模型只读负面事项)。只有不写东西的任务类型能用模型;调仓是 `keywords`,只研究的是 `model`,服务没配阅读模型时照旧用关键词 |
+| `reader_specialists` | 模型替哪几个专家读,其余专家用关键词;空列表是全部。只研究的是 `["footnote_forensics"]`,只有它在没参与调试的年报上量过 |
 | `waits` | 各种等待的期限(秒):`input_ttl_s`、`approval_ttl_s`、`settle_window_s`、`handoff_ack_ttl_s`、`limit_ttl_s`;以及 `approver_role`、`escalation_owner_id`、`backup_owner_id` |
 
 ## 实时事件

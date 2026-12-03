@@ -10,6 +10,7 @@ pub mod evaluate;
 pub mod readcheck;
 pub mod reader;
 pub mod tools;
+pub mod track;
 pub mod workflow;
 
 pub use agent::AgentModel;

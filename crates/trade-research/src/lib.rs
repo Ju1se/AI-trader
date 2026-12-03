@@ -340,6 +340,8 @@ pub struct ModelReadings {
     pub model: String,
     /// The model reads only what went wrong; good signs come from the keywords.
     pub negatives_only: bool,
+    /// The specialists the model reads for; empty means all of them.
+    only: BTreeSet<String>,
     by: BTreeMap<(String, String), Reading>,
 }
 
@@ -354,8 +356,21 @@ impl ModelReadings {
         Self {
             model: model.into(),
             negatives_only,
+            only: BTreeSet::new(),
             by: BTreeMap::new(),
         }
+    }
+
+    /// The same readings, for these specialists only: any other specialist reads with the
+    /// keywords by design, which is no gap. An empty list is every specialist.
+    pub fn only_for(mut self, specialists: &[String]) -> Self {
+        self.only = specialists.iter().cloned().collect();
+        self
+    }
+
+    /// Whether the model reads for `specialist`.
+    pub fn reads_for(&self, specialist: &str) -> bool {
+        self.only.is_empty() || self.only.contains(specialist)
     }
 
     /// File `reading` for what `specialist` read: the counted records of `read`.
@@ -369,7 +384,7 @@ impl ModelReadings {
     fn scan(&self, specialist: &str, rules: &FilingRules, filings: &[UntrustedFiling]) -> Scan {
         let mut scan = rules.scan(filings);
         let read = rules.counted(filings);
-        if read.is_empty() {
+        if read.is_empty() || !self.reads_for(specialist) {
             return scan;
         }
         let why = match self.by.get(&(specialist.into(), reading_key(&read))) {

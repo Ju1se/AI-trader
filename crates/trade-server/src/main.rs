@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
-//! Command line: `trade <serve|agent|backtest|evaluate|research|read-check> [--db URL]
+//! Command line: `trade <serve|agent|backtest|evaluate|research|track|read-check> [--db URL]
 //! [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--auto-advance] [--model-url URL]
 //! [--model NAME] [--reader-model NAME] [--reader-replies DIR] [--reader-concurrency N]
 //! [--reports N] [--specialist NAME] [--approve-as NAME]`, `trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N]
-//! [--text-years N] [--positions N] [--refresh]`, and `trade texts --root DIR --filings FILE`.
+//! [--text-years N] [--positions N] [--refresh]`, `trade forward --root DIR` with the options
+//! of `data` and of `research`, and `trade texts --root DIR --filings FILE`.
 //!
 //! `serve` and `agent` use a model behind an OpenAI-compatible API when `--model-url` and
 //! `--model` are given (or `AITRADER_MODEL_URL` and `AITRADER_MODEL`; `AITRADER_MODEL_API_KEY`
@@ -42,6 +43,23 @@
 //! comes next, these lines are the forward record. Read by a model, the line holds the
 //! keywords' selection and scores beside the model's.
 //!
+//! A research line also says what it rests on: the last day of the data, the task type's
+//! version, who read for each specialist and how many readings fell back to the keywords,
+//! the quant screen's own selection and the companies it chose from, and what the run took.
+//!
+//! `track --root DIR` settles every research line of that folder's ledger at the horizons
+//! the strategy sets (`[track] horizons_days`), against the daily prices the folder keeps:
+//! what each selection earned net of the cost of buying, against the index over the same
+//! two days, and where the model's reading and the keywords' held different names. A
+//! horizon that has not closed is `pending`; a holding without a price is named.
+//!
+//! `forward --root DIR` does one period in one go: `data` up to the last day that has
+//! closed, `research` on that day unless the ledger has it already, then `track`. Prices
+//! need nobody's leave; new annual reports are only looked for with `--refresh`, which needs
+//! `SEC_CONTACT`. With `--reader-model`, readings the model made before come from the
+//! folder's cache whether or not the model can be reached; a report it has not read and
+//! cannot read now goes to the keywords and is counted in the line.
+//!
 //! `read-check --reports N` reads that many reports instead of 40, and `--specialist NAME`
 //! reads and scores for that specialist alone.
 //!
@@ -59,28 +77,34 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::time::Instant;
 
 use serde_json::json;
 use trade_adapters::ChatModel;
-use trade_core::{ReaderKind, ResearchReport, TaskState};
+use trade_core::{
+    AsOfDate, CommitteeDecision, PitMarketSource, ReaderKind, ResearchReport, TaskState,
+    TaskTypeConfig,
+};
 use trade_quant::{pitfalls, quant_schedule, settle};
 use trade_server::agent::{ModelPrice, OBSERVATION, REPLY};
 use trade_server::api::step_view;
-use trade_server::data::{DEFAULT_TICKERS, DataArgs, TextArgs, build_root, build_texts};
+use trade_server::data::{BENCHMARK, DEFAULT_TICKERS, DataArgs, TextArgs, build_root, build_texts};
 use trade_server::evaluate::{evaluate, record};
 use trade_server::readcheck::{Scope, read_check};
 use trade_server::reader::{ReaderModel, ReadingCache};
+use trade_server::track::{latest_line, track};
 use trade_server::{AgentModel, App, Harness, RESEARCH, Step};
 
 /// The demo data's day, for `agent` without `--as-of`.
 const DEMO_DAY: &str = "2026-02-10";
 
-const USAGE: &str = "usage: trade <serve|agent|backtest|evaluate|research|read-check> [--db URL] \
+const USAGE: &str = "usage: trade <serve|agent|backtest|evaluate|research|track|read-check> [--db URL] \
     [--root DIR] [--as-of DATE] [--addr HOST:PORT] [--dev] [--auto-advance] [--model-url URL] \
     [--model NAME] [--reader-model NAME] [--reader-replies DIR] [--reader-concurrency N] \
     [--reports N] [--specialist NAME] [--approve-as NAME]\n       \
     trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N] [--text-years N] \
     [--positions N] [--refresh]\n       \
+    trade forward --root DIR [the options of data and of research]\n       \
     trade texts --root DIR --filings FILE";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -240,14 +264,10 @@ fn ledger(args: &Args, kind: &str, headline: serde_json::Value) -> Result<serde_
     }
 }
 
-/// `trade data`: build a folder of real data from the SEC and Yahoo.
-async fn data(args: &Args) -> Result<()> {
-    let root = args
-        .out
-        .clone()
-        .ok_or("data needs --root: the folder to write")?;
+/// What `trade data` builds in `root`, as the command line asks.
+fn data_args(args: &Args, root: PathBuf) -> DataArgs {
     let tickers = args.tickers.split(',').map(|t| t.trim().to_uppercase());
-    let summary = build_root(&DataArgs {
+    DataArgs {
         root,
         repo: repository(),
         tickers: tickers.filter(|t| !t.is_empty()).collect(),
@@ -255,12 +275,20 @@ async fn data(args: &Args) -> Result<()> {
         text_years: args.text_years.unwrap_or(args.years),
         positions: args.positions,
         section_chars: 6_000,
-        benchmark: "SPY".into(),
+        benchmark: BENCHMARK.into(),
         sec_contact: std::env::var("SEC_CONTACT").ok(),
         refresh: args.refresh,
         until: args.as_of.clone(),
-    })
-    .await?;
+    }
+}
+
+/// `trade data`: build a folder of real data from the SEC and Yahoo.
+async fn data(args: &Args) -> Result<()> {
+    let root = args
+        .out
+        .clone()
+        .ok_or("data needs --root: the folder to write")?;
+    let summary = build_root(&data_args(args, root)).await?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }
@@ -385,14 +413,8 @@ async fn agent(h: &Harness, args: &Args) -> Result<()> {
     Ok(())
 }
 
-async fn run() -> Result<()> {
-    let args = parse_args()?;
-    if args.command == "data" {
-        return data(&args).await;
-    }
-    if args.command == "texts" {
-        return texts(&args).await;
-    }
+/// The harness on the command line's folder, with the models it names.
+async fn open(args: &Args) -> Result<Harness> {
     let mut h = Harness::open(&args.root, &args.db).await?;
     let uses_model = matches!(args.command.as_str(), "serve" | "agent");
     if let (true, Some(url), Some(model)) = (uses_model, &args.model_url, &args.model) {
@@ -401,8 +423,9 @@ async fn run() -> Result<()> {
         h = h.with_agent(agent);
     }
     if let Some(name) = &args.reader_model {
-        if !matches!(args.command.as_str(), "serve" | "research" | "read-check") {
-            return Err("--reader-model is for serve, research and read-check".into());
+        let reads = ["serve", "research", "read-check", "forward"];
+        if !reads.contains(&args.command.as_str()) {
+            return Err("--reader-model is for serve, research, read-check and forward".into());
         }
         // A reader answered from a folder is never called: any address will do.
         let url = match (&args.model_url, &args.reader_replies) {
@@ -430,6 +453,195 @@ async fn run() -> Result<()> {
         }
         h = h.with_reader(reader);
     }
+    Ok(h)
+}
+
+/// By specialist: who the task type has read for it, and how the reading of each examined
+/// company went. A reading the model was to make and did not is counted with its reason.
+fn readers(
+    decisions: &[CommitteeDecision],
+    model: Option<&str>,
+    config: &TaskTypeConfig,
+) -> BTreeMap<String, serde_json::Value> {
+    let mut by: BTreeMap<&str, (usize, usize, BTreeMap<&str, usize>)> = BTreeMap::new();
+    for output in decisions.iter().flat_map(|d| &d.worker_outputs) {
+        let (by_model, by_keywords, fell_back) = by.entry(&output.agent).or_default();
+        let note = (output.assumptions.iter()).find_map(|a| a.strip_prefix("read_by:"));
+        match note.map(|who| who.strip_prefix("keywords:")) {
+            Some(None) => *by_model += 1,
+            Some(Some(why)) => {
+                *by_keywords += 1;
+                *fell_back.entry(why).or_default() += 1;
+            }
+            None => *by_keywords += 1,
+        }
+    }
+    let named = |agent: &str| {
+        let only = &config.reader_specialists;
+        config.reader != ReaderKind::Keywords
+            && (only.is_empty() || only.iter().any(|s| s == agent))
+    };
+    by.into_iter()
+        .map(|(agent, (by_model, by_keywords, fell_back))| {
+            let reader = model.filter(|_| named(agent)).unwrap_or("keywords");
+            let counts = json!({"reader": reader, "by_model": by_model,
+                                "by_keywords": by_keywords, "fell_back": fell_back});
+            (agent.to_string(), counts)
+        })
+        .collect()
+}
+
+/// `trade research`: one research-only task as of `as_of`, the data's last day when none is
+/// given, and its line in the ledger: the forward record. With `fewer_than`, the line is
+/// written only if fewer readings than that fell back to the keywords: the day has a line
+/// already, and another one that reads no more would only repeat it.
+async fn research(
+    h: &Harness,
+    args: &Args,
+    as_of: Option<String>,
+    fewer_than: Option<u64>,
+) -> Result<serde_json::Value> {
+    let config = &h.task_types[RESEARCH];
+    if h.reader.is_some() && config.reader == ReaderKind::Keywords {
+        return Err(
+            "--reader-model: this folder's research task type reads with the keywords; \
+             rerun `trade data` to refresh its copy of the task types"
+                .into(),
+        );
+    }
+    let started = Instant::now();
+    let last = h.market.last_trade_date().map(str::to_string);
+    let as_of = (as_of.or_else(|| last.clone())).ok_or("the data has no prices")?;
+    let mut request = h.research_request(&as_of);
+    request.trigger_key = Some(trade_store::new_id(&format!("research-{as_of}")));
+    let (task, _) = h.start("pm_alice", "cli", &request).await?;
+    let step = h.advance(&task.task_id).await?;
+    let report = match &step {
+        Step::Delivered(manifest) => manifest.report.clone(),
+        _ => None,
+    };
+    let mut out = json!({
+        "task": task.task_id,
+        "as_of_date": as_of,
+        "step": step_view(&step),
+        "report": report,
+    });
+    let Some(report) = &report else {
+        return Ok(out);
+    };
+    let weights = |r: &ResearchReport| -> BTreeMap<String, f64> {
+        (r.selection.iter())
+            .map(|(t, w)| (t.clone(), w.as_ratio()))
+            .collect()
+    };
+    let (s, reader) = (&h.strategy, h.reader.as_ref());
+    let gaps = (report.data_gaps.iter())
+        .filter(|g| g.starts_with("model_reading") || g.starts_with("no_model"));
+    // What the record is set against later: the quant screen alone, and every company it
+    // could have chosen, both as they stood on the day.
+    let day = AsOfDate::new(as_of.as_str()).map_err(|e| e.0)?;
+    let quant = quant_schedule(
+        &h.market,
+        std::slice::from_ref(&day),
+        &s.backtest,
+        &s.factors,
+    )?;
+    let universe: Vec<String> = (h.market.get_pit_snapshot(&day, &s.markets)?.into_iter())
+        .map(|security| security.ticker)
+        .collect();
+    let decisions = h.store.evaluations(&task.task_id).await?;
+    let by_specialist = readers(&decisions, reader.map(|r| r.model.name()), config);
+    let fell_back: u64 = (by_specialist.values())
+        .flat_map(|r| r["fell_back"].as_object().into_iter().flatten())
+        .filter_map(|(_, n)| n.as_u64())
+        .sum();
+    let mut headline = json!({
+        "as_of_date": as_of,
+        "data_through": last,
+        "task_type": format!("{RESEARCH}@{}", config.version),
+        "reader": reader.map_or("keywords", |r| r.model.name()),
+        "readers": by_specialist,
+        "fell_back": fell_back,
+        "selection": weights(report),
+        "quant_selection": quant.first().map(|q| &q.weights),
+        "universe": universe,
+        "conclusions": report.conclusions,
+        "reading_gaps": gaps.collect::<Vec<_>>(),
+        "seconds": (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+        "cost_usd": h.task(&task.task_id).await?.spend.to_dollars(),
+    });
+    if let Some(round) = h.reading_round(&task.task_id) {
+        headline["reading"] = json!({
+            "replies": round.replies, "from_cache": round.cached, "not_read": round.not_read,
+            "seconds": round.seconds.iter().sum::<f64>().round().abs(), "usd": round.usd,
+        });
+    }
+    // Side by side: what the keywords' reading would hold on the same day.
+    if let (Some(reader), Some(base)) = (reader, &report.baseline) {
+        headline["template_sha256"] = json!(reader.template_sha256());
+        headline["keyword_selection"] = json!(weights(base));
+        headline["keyword_conclusions"] = json!(base.conclusions);
+    }
+    out["record"] = match fewer_than {
+        Some(before) if fell_back >= before => json!("not written: nothing more was read"),
+        _ => ledger(args, "research", headline)?,
+    };
+    Ok(out)
+}
+
+/// `trade forward`: one period of the forward record, start to finish. The data is brought
+/// up to the last day that has closed; that day is researched and written to the ledger,
+/// once; and every record so far is settled against the prices kept since.
+async fn forward(args: &Args) -> Result<()> {
+    let root = (args.out.clone()).ok_or("forward needs --root: the data folder to carry on")?;
+    let mut wanted = data_args(args, root.clone());
+    // The companies the folder was built with, unless others are named.
+    let kept = std::fs::read_to_string(root.join("run.json")).ok();
+    let kept = kept.and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    if let (true, Some(run)) = (args.tickers == DEFAULT_TICKERS, &kept) {
+        let tickers = run["tickers"].as_array().into_iter().flatten();
+        let tickers: Vec<String> = tickers
+            .filter_map(|t| t.as_str().map(str::to_string))
+            .collect();
+        if !tickers.is_empty() {
+            wanted.tickers = tickers;
+        }
+    }
+    let built = build_root(&wanted).await?;
+    let h = open(args).await?;
+    let day = (h.market.last_trade_date())
+        .ok_or("the data has no prices")?
+        .to_string();
+    let reader = h.reader.as_ref().map_or("keywords", |r| r.model.name());
+    // A day is recorded once. Where the model could not read everything, the day is
+    // researched again, and a new line written if it could read more by now.
+    let earlier = latest_line(&root, &day, reader);
+    let researched = match &earlier {
+        Some((at, 0)) => json!({"as_of_date": day, "kept": format!("recorded already, at {at}")}),
+        _ => research(&h, args, Some(day.clone()), earlier.map(|(_, n)| n)).await?,
+    };
+    let s = &h.strategy;
+    let cost = s.backtest.one_way_cost.as_ratio();
+    let tracked = track(&root, &s.track.horizons_days, cost, BENCHMARK)?;
+    let out = json!({
+        "data": {"to": built["to"], "securities": built["securities"],
+                 "annual_reports": built["annual_reports"], "notes": built["notes"]},
+        "research": researched,
+        "track": tracked,
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+async fn run() -> Result<()> {
+    let args = parse_args()?;
+    match args.command.as_str() {
+        "data" => return data(&args).await,
+        "texts" => return texts(&args).await,
+        "forward" => return forward(&args).await,
+        _ => {}
+    }
+    let h = open(&args).await?;
     let s = &h.strategy;
     let out = match args.command.as_str() {
         "serve" => return serve(h, &args).await,
@@ -455,55 +667,12 @@ async fn run() -> Result<()> {
             out["trial"] = ledger(&args, "evaluate", headline)?;
             out
         }
-        "research" => {
-            if h.reader.is_some() && h.task_types[RESEARCH].reader == ReaderKind::Keywords {
-                return Err(
-                    "--reader-model: this folder's research task type reads with the \
-                            keywords; rerun `trade data` to refresh its copy of the task types"
-                        .into(),
-                );
-            }
-            let last = h.market.last_trade_date().map(str::to_string);
-            let as_of = (args.as_of.clone().or(last)).ok_or("the data has no prices")?;
-            let mut request = h.research_request(&as_of);
-            request.trigger_key = Some(trade_store::new_id(&format!("research-{as_of}")));
-            let (task, _) = h.start("pm_alice", "cli", &request).await?;
-            let step = h.advance(&task.task_id).await?;
-            let report = match &step {
-                Step::Delivered(manifest) => manifest.report.clone(),
-                _ => None,
-            };
-            let mut out = json!({
-                "task": task.task_id,
-                "as_of_date": as_of,
-                "step": step_view(&step),
-                "report": report,
-            });
-            if let Some(report) = &report {
-                let weights = |r: &ResearchReport| -> BTreeMap<String, f64> {
-                    (r.selection.iter())
-                        .map(|(t, w)| (t.clone(), w.as_ratio()))
-                        .collect()
-                };
-                let reader = h.reader.as_ref();
-                let gaps = (report.data_gaps.iter())
-                    .filter(|g| g.starts_with("model_reading") || g.starts_with("no_model"));
-                let mut headline = json!({
-                    "as_of_date": as_of,
-                    "reader": reader.map_or("keywords", |r| r.model.name()),
-                    "selection": weights(report),
-                    "conclusions": report.conclusions,
-                    "reading_gaps": gaps.collect::<Vec<_>>(),
-                });
-                // Side by side: what the keywords' reading would hold on the same day.
-                if let (Some(reader), Some(base)) = (reader, &report.baseline) {
-                    headline["template_sha256"] = json!(reader.template_sha256());
-                    headline["keyword_selection"] = json!(weights(base));
-                    headline["keyword_conclusions"] = json!(base.conclusions);
-                }
-                out["record"] = ledger(&args, "research", headline)?;
-            }
-            out
+        "research" => research(&h, &args, args.as_of.clone(), None).await?,
+        "track" => {
+            let root =
+                (args.out.as_ref()).ok_or("track needs --root: a data folder with a ledger")?;
+            let cost = s.backtest.one_way_cost.as_ratio();
+            track(root, &s.track.horizons_days, cost, BENCHMARK)?
         }
         "read-check" => {
             let labels = repository().join("fixtures/reading_labels.jsonl");

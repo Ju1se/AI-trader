@@ -62,13 +62,18 @@ impl Store {
         } else {
             "postgresql"
         };
-        // An in-memory SQLite database exists only inside its one connection.
-        let max_connections = if url.contains(":memory:") { 1 } else { 5 };
-        let pool = AnyPoolOptions::new()
-            .max_connections(max_connections)
-            .connect(&url)
-            .await
-            .map_err(db)?;
+        // An in-memory SQLite database exists only inside its one connection, so the pool
+        // keeps exactly that one and never retires it. By default a pool closes a connection
+        // idle for ten minutes or older than thirty and opens another: here that other would
+        // be a new, empty database, and a task that read for longer found no tables.
+        let in_memory = url.contains(":memory:");
+        let options = AnyPoolOptions::new().max_connections(if in_memory { 1 } else { 5 });
+        let options = if in_memory {
+            options.idle_timeout(None).max_lifetime(None)
+        } else {
+            options
+        };
+        let pool = options.connect(&url).await.map_err(db)?;
         sqlx::migrate!("../../migrations")
             .run(&pool)
             .await

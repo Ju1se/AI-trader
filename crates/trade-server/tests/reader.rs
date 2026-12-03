@@ -192,16 +192,31 @@ async fn a_model_reads_for_the_specialists_beside_the_keywords() {
     let decisions = h.store.evaluations(&first).await.unwrap();
     let disp = decisions.iter().find(|d| d.ticker == "DISP_CORP").unwrap();
     let note = "read_by:keywords:instructions_in_the_text".to_string();
-    assert!(
-        disp.worker_outputs
-            .iter()
-            .all(|o| o.assumptions.contains(&note))
-    );
+    // The task type has the model read for the footnote specialist alone, the one it was
+    // measured for. The other two read with the keywords by design, and say nothing of it.
+    for output in &disp.worker_outputs {
+        let fell_back = output.assumptions.contains(&note);
+        assert_eq!(
+            fell_back,
+            output.agent == "footnote_forensics",
+            "{}",
+            output.agent
+        );
+    }
+    assert!(prompts.iter().all(|p| p.contains("footnote_forensics")));
+    let by_design = (decisions.iter().flat_map(|d| &d.worker_outputs))
+        .filter(|o| o.agent != "footnote_forensics")
+        .all(|o| o.assumptions.iter().all(|a| !a.starts_with("read_by:")));
+    assert!(by_design);
 
     // A cent a reply, booked once for the round; the same research again reads nothing
     // new and costs only the verifier's cent.
     let (second, _) = research(&h, "read-2").await;
     assert_eq!(script.prompts.lock().unwrap().len(), prompts.len());
+    // What each round took is kept for the record: all fresh at first, all from before then.
+    let round = |task| h.reading_round(task).map(|r| (r.replies, r.cached));
+    assert_eq!(round(&first), Some((prompts.len(), 0)));
+    assert_eq!(round(&second), Some((0, prompts.len())));
     let first_spend = h.task(&first).await.unwrap().spend.cents();
     let second_spend = h.task(&second).await.unwrap().spend.cents();
     assert_eq!((first_spend, second_spend), (1 + prompts.len() as i64, 1));
@@ -212,6 +227,45 @@ async fn a_model_reads_for_the_specialists_beside_the_keywords() {
         ),
         (1, 0)
     );
+}
+
+/// A task type that names no specialists has the model read for all three, as before the
+/// setting existed; one that names a specialist there is not is refused at start-up.
+#[tokio::test]
+async fn a_task_type_says_which_specialists_the_model_reads_for() {
+    let root = common::root();
+    let harness = |named: Vec<String>, reader: Option<ReaderModel>| async {
+        let strategy = trade_server::Strategy::load(root.join("config/strategy.toml")).unwrap();
+        let mut types = load_task_types(root.join("config/task_types")).unwrap();
+        let research_type = types.iter_mut().find(|t| t.task_type == RESEARCH).unwrap();
+        research_type.reader_specialists = named;
+        research_type.version.push_str("-test");
+        let market = FixtureMarket::load(root.join("fixtures/market.json")).unwrap();
+        let store = Store::connect(":memory:").await.unwrap();
+        let broker = PaperBroker::new(PAPER_BROKER_KEY);
+        let key = Some(PAPER_BROKER_KEY.to_string());
+        let h = Harness::new(store, market, broker, key, strategy, types).await;
+        h.map(|h| match reader {
+            Some(reader) => h.with_reader(reader),
+            None => h,
+        })
+    };
+    let (reader, script) = scripted_reader().await;
+    let everyone = harness(vec![], Some(reader)).await.unwrap();
+    research(&everyone, "read-all").await;
+    let prompts = script.prompts.lock().unwrap().clone();
+    for specialist in [
+        "the moat specialist",
+        "management_capalloc",
+        "footnote_forensics",
+    ] {
+        assert!(
+            prompts.iter().any(|p| p.contains(specialist)),
+            "{specialist}"
+        );
+    }
+    let unknown = harness(vec!["astrologer".into()], None).await;
+    assert!(unknown.is_err_and(|e| e.to_string().contains("astrologer")));
 }
 
 /// Diagram 4: the limits hold inside a round of reading. With room for two cents of
