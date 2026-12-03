@@ -1,243 +1,243 @@
-{"record_id": "0000018230-17-000041:mdna", "item": "goodwill impairment", "stated": true}
-{"record_id": "0000018230-17-000041:mdna", "item": "roic-linked", "stated": false}
-{"record_id": "0000018230-18-000042:controls", "item": "unqualified audit", "stated": false}
-{"record_id": "0000018230-18-000042:mdna", "item": "goodwill impairment", "stated": false}
-{"record_id": "0000018230-23-000011:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000018230-23-000011:mdna", "item": "goodwill impairment", "stated": true}
-{"record_id": "0000018230-24-000009:mdna", "item": "goodwill impairment", "stated": false}
-{"record_id": "0000018230-24-000009:mdna", "item": "pricing power", "stated": true}
-{"record_id": "0000032604-12-000012:mdna", "item": "goodwill impairment", "stated": true}
-{"record_id": "0000060667-19-000042:business", "item": "overpaid acquisition", "stated": false}
-{"record_id": "0000060667-19-000042:mdna", "item": "disciplined buyback", "stated": false}
-{"record_id": "0000060667-19-000042:mdna", "item": "dividend growth", "stated": false}
-{"record_id": "0000060667-19-000042:mdna", "item": "goodwill impairment", "stated": true}
-{"record_id": "0000060667-19-000042:mdna", "item": "lost market share", "stated": false}
-{"record_id": "0000078003-16-000077:controls", "item": "material weakness", "stated": true}
-{"record_id": "0000092122-14-000012:controls", "item": "material weakness", "stated": true}
-{"record_id": "0000104169-16-000079:business", "item": "pricing power", "stated": false}
-{"record_id": "0000104169-16-000079:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000104169-16-000079:controls", "item": "material weakness", "stated": true}
-{"record_id": "0000104169-18-000028:business", "item": "pricing power", "stated": false}
-{"record_id": "0000104169-18-000028:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000104169-18-000028:controls", "item": "related-party", "stated": false}
-{"record_id": "0000318154-23-000017:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000318154-23-000017:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0000318154-23-000017:mdna", "item": "debt reduction", "stated": true}
-{"record_id": "0000318154-23-000017:mdna", "item": "disciplined buyback", "stated": false}
-{"record_id": "0000318154-23-000017:mdna", "item": "dividend growth", "stated": true}
-{"record_id": "0000320193-23-000106:business", "item": "margin compression", "stated": false}
-{"record_id": "0000354950-12-000003:mdna", "item": "disciplined buyback", "stated": false}
-{"record_id": "0000354950-12-000003:mdna", "item": "dividend growth", "stated": true}
-{"record_id": "0000354950-12-000003:mdna", "item": "roic-linked", "stated": false}
-{"record_id": "0000354950-12-000003:mdna", "item": "scale advantage", "stated": false}
-{"record_id": "0000732717-12-000025:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000732717-26-000120:mdna", "item": "goodwill impairment", "stated": false}
-{"record_id": "0000764180-18-000028:mdna", "item": "debt reduction", "stated": false}
-{"record_id": "0000796343-11-000003:mdna", "item": "goodwill impairment", "stated": false}
-{"record_id": "0000796343-13-000008:business", "item": "high retention", "stated": false}
-{"record_id": "0000796343-13-000008:business", "item": "network effect", "stated": false}
-{"record_id": "0000796343-13-000008:business", "item": "pricing power", "stated": false}
-{"record_id": "0000796343-13-000008:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000796343-13-000008:business", "item": "switching cost", "stated": false}
-{"record_id": "0000796343-13-000008:mdna", "item": "goodwill impairment", "stated": false}
-{"record_id": "0000796343-14-000004:mdna", "item": "goodwill impairment", "stated": false}
-{"record_id": "0000796343-15-000022:business", "item": "network effect", "stated": false}
-{"record_id": "0000796343-15-000022:mdna", "item": "goodwill impairment", "stated": false}
-{"record_id": "0000796343-16-000224:mdna", "item": "goodwill impairment", "stated": false}
-{"record_id": "0000796343-17-000031:mdna", "item": "goodwill impairment", "stated": false}
-{"record_id": "0000829224-16-000083:business", "item": "high retention", "stated": false}
-{"record_id": "0000829224-16-000083:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000829224-17-000049:business", "item": "high retention", "stated": false}
-{"record_id": "0000829224-17-000049:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000829224-17-000049:mdna", "item": "goodwill impairment", "stated": true}
-{"record_id": "0000829224-17-000049:mdna", "item": "margin compression", "stated": true}
-{"record_id": "0000829224-18-000052:business", "item": "restatement", "stated": false}
-{"record_id": "0000829224-18-000052:mdna", "item": "disciplined buyback", "stated": false}
-{"record_id": "0000829224-18-000052:mdna", "item": "goodwill impairment", "stated": true}
-{"record_id": "0000829224-18-000052:mdna", "item": "margin compression", "stated": true}
-{"record_id": "0000829224-19-000051:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000829224-19-000051:mdna", "item": "disciplined buyback", "stated": false}
-{"record_id": "0000829224-19-000051:mdna", "item": "margin compression", "stated": true}
-{"record_id": "0000930413-18-000292:mdna", "item": "disciplined buyback", "stated": true}
-{"record_id": "0000930413-18-000292:mdna", "item": "dividend growth", "stated": true}
-{"record_id": "0000950123-11-016957:mdna", "item": "debt reduction", "stated": true}
-{"record_id": "0000950123-11-016957:mdna", "item": "disciplined buyback", "stated": false}
-{"record_id": "0000950123-11-016957:mdna", "item": "dividend growth", "stated": true}
-{"record_id": "0001047469-11-001117:business", "item": "commoditized", "stated": false}
-{"record_id": "0001047469-11-001117:business", "item": "scale advantage", "stated": false}
-{"record_id": "0001163165-24-000010:mdna", "item": "disciplined buyback", "stated": false}
-{"record_id": "0001163165-24-000010:mdna", "item": "dividend growth", "stated": true}
-{"record_id": "0001193125-11-049356:business", "item": "network effect", "stated": false}
-{"record_id": "0001193125-11-049356:business", "item": "scale advantage", "stated": false}
-{"record_id": "0001193125-11-049356:mdna", "item": "goodwill impairment", "stated": false}
-{"record_id": "0001193125-11-194791:mdna", "item": "disciplined buyback", "stated": false}
-{"record_id": "0001193125-11-194791:mdna", "item": "dividend growth", "stated": true}
-{"record_id": "0001193125-11-194791:mdna", "item": "goodwill impairment", "stated": false}
-{"record_id": "0001193125-11-194791:mdna", "item": "scale advantage", "stated": false}
-{"record_id": "0001193125-16-472901:mdna", "item": "scale advantage", "stated": false}
-{"record_id": "0001234452-14-000320:business", "item": "switching cost", "stated": false}
-{"record_id": "0001234452-14-000320:controls", "item": "unqualified audit", "stated": false}
-{"record_id": "0001234452-14-000320:mdna", "item": "sec investigation", "stated": false}
-{"record_id": "0001562762-21-000027:mdna", "item": "price war", "stated": true}
-{"record_id": "0001562762-21-000027:mdna", "item": "scale advantage", "stated": false}
-{"record_id": "0001744489-24-000276:mdna", "item": "debt reduction", "stated": true}
-{"record_id": "0001744489-24-000276:mdna", "item": "goodwill impairment", "stated": true}
-{"record_id": "0000018230-17-000041:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000018230-17-000041:mdna", "item": "cash conversion", "stated": false}
-{"record_id": "0000018230-17-000041:mdna", "item": "margin compression", "stated": false}
-{"record_id": "0000018230-18-000042:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000018230-18-000042:mdna", "item": "pricing power", "stated": true}
-{"record_id": "0000018230-23-000011:mdna", "item": "margin compression", "stated": false}
-{"record_id": "0000018230-23-000011:mdna", "item": "pricing power", "stated": true}
-{"record_id": "0000018230-24-000009:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000060667-19-000042:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000104169-18-000028:business", "item": "installed base", "stated": false}
-{"record_id": "0000200406-20-000010:mdna", "item": "lost market share", "stated": true}
-{"record_id": "0000320193-23-000106:business", "item": "price war", "stated": false}
-{"record_id": "0000320193-23-000106:mdna", "item": "disciplined buyback", "stated": false}
-{"record_id": "0000320193-23-000106:mdna", "item": "dividend growth", "stated": true}
-{"record_id": "0000354950-12-000003:business", "item": "disciplined buyback", "stated": true}
-{"record_id": "0000354950-12-000003:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000796343-11-000003:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000796343-14-000004:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000796343-15-000022:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000796343-17-000031:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000829224-18-000052:business", "item": "scale advantage", "stated": false}
-{"record_id": "0000829224-18-000052:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0000829224-19-000051:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0000930413-18-000292:mdna", "item": "roic-linked", "stated": false}
-{"record_id": "0001163165-24-000010:mdna", "item": "scale advantage", "stated": false}
-{"record_id": "0001193125-11-049356:business", "item": "installed base", "stated": false}
-{"record_id": "0001193125-11-194791:business", "item": "scale advantage", "stated": false}
-{"record_id": "0001193125-11-194791:mdna", "item": "margin compression", "stated": true}
-{"record_id": "0001193125-11-194791:mdna", "item": "roic-linked", "stated": false}
-{"record_id": "0001234452-14-000320:mdna", "item": "disciplined buyback", "stated": true}
-{"record_id": "0000764180-18-000028:mdna", "item": "disciplined buyback", "stated": false}
-{"record_id": "0001744489-24-000276:business", "item": "related-party", "stated": false}
-{"record_id": "0000018230-17-000041:mdna", "item": "price war", "stated": false}
-{"record_id": "0000018230-23-000011:mdna", "item": "cash conversion", "stated": true}
-{"record_id": "0000018230-24-000009:mdna", "item": "cash conversion", "stated": true}
-{"record_id": "0000060667-19-000042:mdna", "item": "cash conversion", "stated": true}
-{"record_id": "0000060667-19-000042:mdna", "item": "overpaid acquisition", "stated": true}
-{"record_id": "0000354950-12-000003:mdna", "item": "cash conversion", "stated": true}
-{"record_id": "0000829224-16-000083:mdna", "item": "margin compression", "stated": true}
-{"record_id": "0000930413-18-000292:mdna", "item": "pricing power", "stated": true}
-{"record_id": "0000028823-19-000069:controls", "item": "material weakness", "stated": true}
-{"record_id": "0000034067-15-000018:controls", "item": "restatement", "stated": true}
-{"record_id": "0000034067-15-000018:controls", "item": "material weakness", "stated": true}
-{"record_id": "0000034067-15-000018:mdna", "item": "restatement", "stated": true}
-{"record_id": "0000319815-14-000008:controls", "item": "material weakness", "stated": true}
-{"record_id": "0000802481-12-000008:business", "item": "restatement", "stated": false}
-{"record_id": "0000802481-12-000008:controls", "item": "material weakness", "stated": false}
-{"record_id": "0000802481-12-000008:mdna", "item": "restatement", "stated": false}
-{"record_id": "0000802481-15-000015:controls", "item": "material weakness", "stated": true}
-{"record_id": "0000808450-13-000084:controls", "item": "material weakness", "stated": true}
-{"record_id": "0000808450-16-000140:controls", "item": "material weakness", "stated": true}
-{"record_id": "0000924168-20-000013:controls", "item": "material weakness", "stated": true}
-{"record_id": "0000950170-23-009314:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001008654-23-000079:business", "item": "restatement", "stated": true}
-{"record_id": "0001008654-23-000079:business", "item": "material weakness", "stated": true}
-{"record_id": "0001008654-23-000079:controls", "item": "restatement", "stated": true}
-{"record_id": "0001008654-23-000079:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001008654-23-000079:mdna", "item": "restatement", "stated": true}
-{"record_id": "0001037016-16-000065:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001037016-19-000008:business", "item": "restatement", "stated": false}
-{"record_id": "0001037016-19-000008:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001052918-12-000194:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001052918-12-000194:mdna", "item": "going concern", "stated": true}
-{"record_id": "0001052918-15-000107:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001052918-15-000107:mdna", "item": "going concern", "stated": true}
-{"record_id": "0001062993-09-001051:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001062993-12-001009:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001104659-12-016908:controls", "item": "material weakness", "stated": false}
-{"record_id": "0001144204-12-019020:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001144204-15-020658:controls", "item": "restatement", "stated": true}
-{"record_id": "0001144204-15-020658:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001144204-15-020658:mdna", "item": "restatement", "stated": true}
-{"record_id": "0001157523-08-000236:controls", "item": "material weakness", "stated": false}
-{"record_id": "0001193125-11-062183:controls", "item": "material weakness", "stated": false}
-{"record_id": "0001193125-12-094639:controls", "item": "material weakness", "stated": false}
-{"record_id": "0001193125-13-147328:controls", "item": "restatement", "stated": true}
-{"record_id": "0001193125-13-147328:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001193125-13-147328:mdna", "item": "restatement", "stated": true}
-{"record_id": "0001193125-13-361433:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001193125-13-361433:mdna", "item": "restatement", "stated": false}
-{"record_id": "0001193125-14-072954:controls", "item": "material weakness", "stated": false}
-{"record_id": "0001193125-15-091493:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001199835-20-000026:mdna", "item": "going concern", "stated": false}
-{"record_id": "0001213900-13-001303:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001213900-16-012083:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001387131-17-001254:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001387131-20-007877:controls", "item": "restatement", "stated": true}
-{"record_id": "0001387131-20-007877:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001387131-20-007877:mdna", "item": "restatement", "stated": true}
-{"record_id": "0001387131-20-007877:mdna", "item": "material weakness", "stated": true}
-{"record_id": "0001388430-17-000002:controls", "item": "material weakness", "stated": false}
-{"record_id": "0001388430-20-000003:business", "item": "restatement", "stated": false}
-{"record_id": "0001388430-20-000003:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001388430-20-000003:mdna", "item": "restatement", "stated": false}
-{"record_id": "0001415301-18-000030:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001436126-16-000062:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001436126-20-000018:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001463208-11-000002:mdna", "item": "going concern", "stated": false}
-{"record_id": "0001493152-14-002051:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001493152-14-002051:mdna", "item": "going concern", "stated": false}
-{"record_id": "0001558370-17-000965:controls", "item": "material weakness", "stated": false}
-{"record_id": "0001558370-22-015154:controls", "item": "restatement", "stated": true}
-{"record_id": "0001558370-22-015154:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001564590-17-004444:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001628280-22-004253:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001628280-25-015305:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001690769-19-000059:business", "item": "going concern", "stated": false}
-{"record_id": "0001690769-19-000059:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001690769-19-000059:mdna", "item": "going concern", "stated": false}
-{"record_id": "0001801777-23-000017:business", "item": "going concern", "stated": true}
-{"record_id": "0001801777-23-000017:mdna", "item": "going concern", "stated": true}
-{"record_id": "0001880319-23-000026:controls", "item": "restatement", "stated": true}
-{"record_id": "0001880319-23-000026:controls", "item": "material weakness", "stated": true}
-{"record_id": "0000028823-16-000157:legal", "item": "sec investigation", "stated": false}
-{"record_id": "0000319815-14-000008:legal", "item": "restatement", "stated": true}
-{"record_id": "0000950170-23-009314:legal", "item": "sec investigation", "stated": true}
-{"record_id": "0001008654-23-000079:legal", "item": "sec investigation", "stated": true}
-{"record_id": "0001052918-12-000194:legal", "item": "sec investigation", "stated": false}
-{"record_id": "0001052918-15-000107:legal", "item": "sec investigation", "stated": false}
-{"record_id": "0001193125-13-147328:legal", "item": "restatement", "stated": true}
-{"record_id": "0001193125-13-147328:legal", "item": "sec investigation", "stated": true}
-{"record_id": "0001193125-15-091493:legal", "item": "sec investigation", "stated": true}
-{"record_id": "0001387131-20-007877:legal", "item": "restatement", "stated": true}
-{"record_id": "0001387131-20-007877:legal", "item": "sec investigation", "stated": true}
-{"record_id": "0001437749-15-013346:legal", "item": "sec investigation", "stated": true}
-{"record_id": "0001489137-13-000031:legal", "item": "sec investigation", "stated": true}
-{"record_id": "0001564590-17-004444:legal", "item": "sec investigation", "stated": true}
-{"record_id": "0001690769-19-000059:legal", "item": "material weakness", "stated": true}
-{"record_id": "0001690769-19-000059:legal", "item": "sec investigation", "stated": true}
-{"record_id": "0001388430-17-000002:mdna", "item": "restatement", "stated": true}
-{"record_id": "0000319815-14-000008:legal", "item": "sec investigation", "stated": true}
-{"record_id": "0001193125-11-062183:legal", "item": "sec investigation", "stated": true}
-{"record_id": "0000100493-14-000220:mdna", "item": "cash conversion", "stated": false}
-{"record_id": "0000802481-15-000015:mdna", "item": "cash conversion", "stated": true}
-{"record_id": "0000034067-15-000018:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0000319815-14-000008:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0000802481-12-000008:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0000802481-15-000015:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0001104659-12-016908:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0001157523-08-000236:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0001193125-11-062183:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0001193125-12-094639:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0001193125-13-147328:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0001193125-14-072954:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0001193125-15-091493:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0001387131-17-001254:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0001388430-17-000002:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0001388430-20-000003:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0001558370-17-000965:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0001168054-20-000004:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001168054-20-000004:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0001193125-09-207854:controls", "item": "unqualified audit", "stated": true}
-{"record_id": "0001193125-13-010752:controls", "item": "material weakness", "stated": true}
-{"record_id": "0001193125-13-010752:controls", "item": "restatement", "stated": true}
-{"record_id": "0001193125-13-010752:legal", "item": "restatement", "stated": true}
-{"record_id": "0001193125-13-010752:mdna", "item": "restatement", "stated": true}
-{"record_id": "0001193125-13-010752:mdna", "item": "sec investigation", "stated": true}
-{"record_id": "0001558370-22-015154:mdna", "item": "restatement", "stated": true}
-{"record_id": "0001168054-20-000004:controls", "item": "restatement", "stated": true}
+{"record_id": "0000018230-17-000041:mdna", "item": "goodwill impairment", "stated": true, "text_sha256": "e0065daeed4762962621ce77feca10e9c6524db868a41694f34545021551013c"}
+{"record_id": "0000018230-17-000041:mdna", "item": "roic-linked", "stated": false, "text_sha256": "e0065daeed4762962621ce77feca10e9c6524db868a41694f34545021551013c"}
+{"record_id": "0000018230-18-000042:controls", "item": "unqualified audit", "stated": false, "text_sha256": "ef06f40e9519186b9f29fcb80c7a195faf81103f2630d57eff4711b11d9d5789"}
+{"record_id": "0000018230-18-000042:mdna", "item": "goodwill impairment", "stated": false, "text_sha256": "3dd69e046ed01c90c7b2a6b0b1fa92e4b4e589877a1aa9efdeb239fcbc6f355e"}
+{"record_id": "0000018230-23-000011:business", "item": "scale advantage", "stated": false, "text_sha256": "3924899f665981bd496b6cf2bed35f8d6a9180b54433609e8c6a5a11b7c9c71f"}
+{"record_id": "0000018230-23-000011:mdna", "item": "goodwill impairment", "stated": true, "text_sha256": "f120fde8c01b36827d9f77a4e5b23fac12d1932fbc6f8a0ffaabf9bbee56863f"}
+{"record_id": "0000018230-24-000009:mdna", "item": "goodwill impairment", "stated": false, "text_sha256": "a92ef4d4128062d6c15366d72ca6b5aa8d60d035f9015dced3cccc25050e3f94"}
+{"record_id": "0000018230-24-000009:mdna", "item": "pricing power", "stated": true, "text_sha256": "a92ef4d4128062d6c15366d72ca6b5aa8d60d035f9015dced3cccc25050e3f94"}
+{"record_id": "0000032604-12-000012:mdna", "item": "goodwill impairment", "stated": true, "text_sha256": "b25fd909c486cde8e6b20bd1b5131383a46bdce212770b14adc5a812a1d4d79e"}
+{"record_id": "0000060667-19-000042:business", "item": "overpaid acquisition", "stated": false, "text_sha256": "02e0827050919137ebf00f2f417391ce0608f6872f24cd73d28b682c2be29366"}
+{"record_id": "0000060667-19-000042:mdna", "item": "disciplined buyback", "stated": false, "text_sha256": "d32abe660d899ee44f2ad40b4f45e5084f9f8d5ab3930b8807d4e671ecacca2f"}
+{"record_id": "0000060667-19-000042:mdna", "item": "dividend growth", "stated": false, "text_sha256": "d32abe660d899ee44f2ad40b4f45e5084f9f8d5ab3930b8807d4e671ecacca2f"}
+{"record_id": "0000060667-19-000042:mdna", "item": "goodwill impairment", "stated": true, "text_sha256": "d32abe660d899ee44f2ad40b4f45e5084f9f8d5ab3930b8807d4e671ecacca2f"}
+{"record_id": "0000060667-19-000042:mdna", "item": "lost market share", "stated": false, "text_sha256": "d32abe660d899ee44f2ad40b4f45e5084f9f8d5ab3930b8807d4e671ecacca2f"}
+{"record_id": "0000078003-16-000077:controls", "item": "material weakness", "stated": true, "text_sha256": "82d6ab8ab18df7e168d447f1ec1c1bd81d8594b4c2c63ea6c5a7ffd49dc1a4c5"}
+{"record_id": "0000092122-14-000012:controls", "item": "material weakness", "stated": true, "text_sha256": "18c83360ae1d7e5cfec127487f66dd290768c57de2d5482f7ce6636fe243d799"}
+{"record_id": "0000104169-16-000079:business", "item": "pricing power", "stated": false, "text_sha256": "9d1d112484366fa37751b6f8d340ded19ce0d4f758b8d2a725aeab4d660c2103"}
+{"record_id": "0000104169-16-000079:business", "item": "scale advantage", "stated": false, "text_sha256": "9d1d112484366fa37751b6f8d340ded19ce0d4f758b8d2a725aeab4d660c2103"}
+{"record_id": "0000104169-16-000079:controls", "item": "material weakness", "stated": true, "text_sha256": "c7d34cb4bd2c594fa143f1688d3894242b77397bdf8886cfc43b23f81aeea5b9"}
+{"record_id": "0000104169-18-000028:business", "item": "pricing power", "stated": false, "text_sha256": "52a4e453497a9828bd12deb4cdb7c53eca7b3c16110ee0ab14ceaae8540a0be0"}
+{"record_id": "0000104169-18-000028:business", "item": "scale advantage", "stated": false, "text_sha256": "52a4e453497a9828bd12deb4cdb7c53eca7b3c16110ee0ab14ceaae8540a0be0"}
+{"record_id": "0000104169-18-000028:controls", "item": "related-party", "stated": false, "text_sha256": "a0db0992bd53cde5e7f10a41b7dd7a517bc9bc2f0e5d3d42b77faa195b5dc61b"}
+{"record_id": "0000318154-23-000017:business", "item": "scale advantage", "stated": false, "text_sha256": "a8b61afb21d986c0d64e0b7f3c756e67eafe20fbb89b20a2d15574467714ef91"}
+{"record_id": "0000318154-23-000017:controls", "item": "unqualified audit", "stated": true, "text_sha256": "55296b2ec768647cdc4343ca33cb6441d1d0cdce377f21e10c58bd7d38d4801d"}
+{"record_id": "0000318154-23-000017:mdna", "item": "debt reduction", "stated": true, "text_sha256": "2385343bec357892bdd6f400ee7eac79e645fd6d16443a40ef211b8c0063d8ce"}
+{"record_id": "0000318154-23-000017:mdna", "item": "disciplined buyback", "stated": false, "text_sha256": "2385343bec357892bdd6f400ee7eac79e645fd6d16443a40ef211b8c0063d8ce"}
+{"record_id": "0000318154-23-000017:mdna", "item": "dividend growth", "stated": true, "text_sha256": "2385343bec357892bdd6f400ee7eac79e645fd6d16443a40ef211b8c0063d8ce"}
+{"record_id": "0000320193-23-000106:business", "item": "margin compression", "stated": false, "text_sha256": "329984a52c621b77bfd8b8c14359090ef64e9ed37f961340281b8990909f222f"}
+{"record_id": "0000354950-12-000003:mdna", "item": "disciplined buyback", "stated": false, "text_sha256": "ea150185ac78c437d7784e9ea472f04e31e0c0a67ddf569def3d25665e190d61"}
+{"record_id": "0000354950-12-000003:mdna", "item": "dividend growth", "stated": true, "text_sha256": "ea150185ac78c437d7784e9ea472f04e31e0c0a67ddf569def3d25665e190d61"}
+{"record_id": "0000354950-12-000003:mdna", "item": "roic-linked", "stated": false, "text_sha256": "ea150185ac78c437d7784e9ea472f04e31e0c0a67ddf569def3d25665e190d61"}
+{"record_id": "0000354950-12-000003:mdna", "item": "scale advantage", "stated": false, "text_sha256": "ea150185ac78c437d7784e9ea472f04e31e0c0a67ddf569def3d25665e190d61"}
+{"record_id": "0000732717-12-000025:business", "item": "scale advantage", "stated": false, "text_sha256": "b7f77d2a722ab8ce0b2bbefcc463a8869b6b99cb8ebd1d9722d742dd2953f48b"}
+{"record_id": "0000732717-26-000120:mdna", "item": "goodwill impairment", "stated": false, "text_sha256": "7a33690644d7f270b941082f48483c50f0dfe8138cec4d21efed2eda85254808"}
+{"record_id": "0000764180-18-000028:mdna", "item": "debt reduction", "stated": false, "text_sha256": "736a075992a198138a3f5ef222d9df337fdbbf231227946697e741beb3b897fe"}
+{"record_id": "0000796343-11-000003:mdna", "item": "goodwill impairment", "stated": false, "text_sha256": "ccaad8c087358686cacb6b4ec01b761da2a2ded513f20e19dcd31e721a66a1ce"}
+{"record_id": "0000796343-13-000008:business", "item": "high retention", "stated": false, "text_sha256": "2a9628fbd7b78f615a5185ba602ed280bfe01cb442df8085c6c1471938683700"}
+{"record_id": "0000796343-13-000008:business", "item": "network effect", "stated": false, "text_sha256": "2a9628fbd7b78f615a5185ba602ed280bfe01cb442df8085c6c1471938683700"}
+{"record_id": "0000796343-13-000008:business", "item": "pricing power", "stated": false, "text_sha256": "2a9628fbd7b78f615a5185ba602ed280bfe01cb442df8085c6c1471938683700"}
+{"record_id": "0000796343-13-000008:business", "item": "scale advantage", "stated": false, "text_sha256": "2a9628fbd7b78f615a5185ba602ed280bfe01cb442df8085c6c1471938683700"}
+{"record_id": "0000796343-13-000008:business", "item": "switching cost", "stated": false, "text_sha256": "2a9628fbd7b78f615a5185ba602ed280bfe01cb442df8085c6c1471938683700"}
+{"record_id": "0000796343-13-000008:mdna", "item": "goodwill impairment", "stated": false, "text_sha256": "465b590f95f6076766e3b87c21af8ad9a41aff437f13289fad556c52832147e9"}
+{"record_id": "0000796343-14-000004:mdna", "item": "goodwill impairment", "stated": false, "text_sha256": "59ee58ea1b3900ccc9999625e92f2a3a55544941f4864e7f0564b7f9599730bd"}
+{"record_id": "0000796343-15-000022:business", "item": "network effect", "stated": false, "text_sha256": "8d5f3cfbc662d4223c05f6a594ea21770102d70f08561aeedfc661a001b65217"}
+{"record_id": "0000796343-15-000022:mdna", "item": "goodwill impairment", "stated": false, "text_sha256": "0b4e45e8814aff4b23f744d88978a94b6020f54978d547eae8ab40ce0cf28b1c"}
+{"record_id": "0000796343-16-000224:mdna", "item": "goodwill impairment", "stated": false, "text_sha256": "0edd1b5c4b7c8ac9ce2bbba7d697418faa23e70545c77a6838c76527501abd9b"}
+{"record_id": "0000796343-17-000031:mdna", "item": "goodwill impairment", "stated": false, "text_sha256": "2a12c4302be15720322afcebfc9eef2f184b7d983b261943c928e0066ca4bc3c"}
+{"record_id": "0000829224-16-000083:business", "item": "high retention", "stated": false, "text_sha256": "c94da9eaa688854743587feecf23abe8309e04dd37785e2a783e97005d747528"}
+{"record_id": "0000829224-16-000083:business", "item": "scale advantage", "stated": false, "text_sha256": "c94da9eaa688854743587feecf23abe8309e04dd37785e2a783e97005d747528"}
+{"record_id": "0000829224-17-000049:business", "item": "high retention", "stated": false, "text_sha256": "8f23d77daacd7145b4012e40905ad8bbc2d872b8cc6e6d73186b475a9f0bb876"}
+{"record_id": "0000829224-17-000049:business", "item": "scale advantage", "stated": false, "text_sha256": "8f23d77daacd7145b4012e40905ad8bbc2d872b8cc6e6d73186b475a9f0bb876"}
+{"record_id": "0000829224-17-000049:mdna", "item": "goodwill impairment", "stated": true, "text_sha256": "ab5092bcde44563d3b43238953ac8a091f14fef7cae7b093a3d95494343b0e5b"}
+{"record_id": "0000829224-17-000049:mdna", "item": "margin compression", "stated": true, "text_sha256": "ab5092bcde44563d3b43238953ac8a091f14fef7cae7b093a3d95494343b0e5b"}
+{"record_id": "0000829224-18-000052:business", "item": "restatement", "stated": false, "text_sha256": "4dee8c861634a3ae3b9c8b7c45415fda0a62e1d21b41282c8700243b9779fed2"}
+{"record_id": "0000829224-18-000052:mdna", "item": "disciplined buyback", "stated": false, "text_sha256": "8c1aa5754ee1f56e8762bad4fb31b5f4dc517ca57da7137029b8ba30a5e95e98"}
+{"record_id": "0000829224-18-000052:mdna", "item": "goodwill impairment", "stated": true, "text_sha256": "8c1aa5754ee1f56e8762bad4fb31b5f4dc517ca57da7137029b8ba30a5e95e98"}
+{"record_id": "0000829224-18-000052:mdna", "item": "margin compression", "stated": true, "text_sha256": "8c1aa5754ee1f56e8762bad4fb31b5f4dc517ca57da7137029b8ba30a5e95e98"}
+{"record_id": "0000829224-19-000051:business", "item": "scale advantage", "stated": false, "text_sha256": "1e789d93994873345f58ef8ad6a7e707c2bd29b1315cce5a006121e595049ca8"}
+{"record_id": "0000829224-19-000051:mdna", "item": "disciplined buyback", "stated": false, "text_sha256": "0aef777fea525be52dd6f3aab809c5a8881a75432aef6da5784ca33ea5390067"}
+{"record_id": "0000829224-19-000051:mdna", "item": "margin compression", "stated": true, "text_sha256": "0aef777fea525be52dd6f3aab809c5a8881a75432aef6da5784ca33ea5390067"}
+{"record_id": "0000930413-18-000292:mdna", "item": "disciplined buyback", "stated": true, "text_sha256": "b519553a72e96fb9e790077f516b1ffa47622582a5485d5bf7c07c27be00a91a"}
+{"record_id": "0000930413-18-000292:mdna", "item": "dividend growth", "stated": true, "text_sha256": "b519553a72e96fb9e790077f516b1ffa47622582a5485d5bf7c07c27be00a91a"}
+{"record_id": "0000950123-11-016957:mdna", "item": "debt reduction", "stated": true, "text_sha256": "3e0e60de33b60c88f25a69b922a94e8b1582b0df9f17444fd7c9e3e5e672a96d"}
+{"record_id": "0000950123-11-016957:mdna", "item": "disciplined buyback", "stated": false, "text_sha256": "3e0e60de33b60c88f25a69b922a94e8b1582b0df9f17444fd7c9e3e5e672a96d"}
+{"record_id": "0000950123-11-016957:mdna", "item": "dividend growth", "stated": true, "text_sha256": "3e0e60de33b60c88f25a69b922a94e8b1582b0df9f17444fd7c9e3e5e672a96d"}
+{"record_id": "0001047469-11-001117:business", "item": "commoditized", "stated": false, "text_sha256": "b7a8587aa077a27f56e23875fe08aff6ba35d8dfd5307b5ec862b6e2b65b8f24"}
+{"record_id": "0001047469-11-001117:business", "item": "scale advantage", "stated": false, "text_sha256": "b7a8587aa077a27f56e23875fe08aff6ba35d8dfd5307b5ec862b6e2b65b8f24"}
+{"record_id": "0001163165-24-000010:mdna", "item": "disciplined buyback", "stated": false, "text_sha256": "b81cfb506b92d55b49f7cb38850b55cc7aee860648d7d28b28efaf30d4e618ab"}
+{"record_id": "0001163165-24-000010:mdna", "item": "dividend growth", "stated": true, "text_sha256": "b81cfb506b92d55b49f7cb38850b55cc7aee860648d7d28b28efaf30d4e618ab"}
+{"record_id": "0001193125-11-049356:business", "item": "network effect", "stated": false, "text_sha256": "7dfcaccbea1bf7507d7d7a33ca67d37082f59fbcc903d25eb3a3c1ccd0e611c7"}
+{"record_id": "0001193125-11-049356:business", "item": "scale advantage", "stated": false, "text_sha256": "7dfcaccbea1bf7507d7d7a33ca67d37082f59fbcc903d25eb3a3c1ccd0e611c7"}
+{"record_id": "0001193125-11-049356:mdna", "item": "goodwill impairment", "stated": false, "text_sha256": "03cc128e2e691e3d7f314de3b9613ff27fd1ebbe9213b342c8c4ae49844e357b"}
+{"record_id": "0001193125-11-194791:mdna", "item": "disciplined buyback", "stated": false, "text_sha256": "3fdda78b247b3b08e709096d2795b75f051844a0abf69d43bc1aec80398b376d"}
+{"record_id": "0001193125-11-194791:mdna", "item": "dividend growth", "stated": true, "text_sha256": "3fdda78b247b3b08e709096d2795b75f051844a0abf69d43bc1aec80398b376d"}
+{"record_id": "0001193125-11-194791:mdna", "item": "goodwill impairment", "stated": false, "text_sha256": "3fdda78b247b3b08e709096d2795b75f051844a0abf69d43bc1aec80398b376d"}
+{"record_id": "0001193125-11-194791:mdna", "item": "scale advantage", "stated": false, "text_sha256": "3fdda78b247b3b08e709096d2795b75f051844a0abf69d43bc1aec80398b376d"}
+{"record_id": "0001193125-16-472901:mdna", "item": "scale advantage", "stated": false, "text_sha256": "7653c8411cf19886a843c1e860c50dbaca2c0de5b2fee9c7021209f599e79a6c"}
+{"record_id": "0001234452-14-000320:business", "item": "switching cost", "stated": false, "text_sha256": "deb527b863031cf24e869b37171a03d97a3d316a0b2ef63ea9a332f4fdf7189d"}
+{"record_id": "0001234452-14-000320:controls", "item": "unqualified audit", "stated": false, "text_sha256": "fc8d39411d27f259d7f167600fd3146bbf2ddd0788c90fd0617c7cb143e4f0cf"}
+{"record_id": "0001234452-14-000320:mdna", "item": "sec investigation", "stated": false, "text_sha256": "606321b7706df6e97d70123ad6a4387f163b657496040f5c3299b42fc64e6bb7"}
+{"record_id": "0001562762-21-000027:mdna", "item": "price war", "stated": true, "text_sha256": "bbdbfbcc76b9e46a79c1559885aae756269f435128ec23f5c13d9a64ea3387a7"}
+{"record_id": "0001562762-21-000027:mdna", "item": "scale advantage", "stated": false, "text_sha256": "bbdbfbcc76b9e46a79c1559885aae756269f435128ec23f5c13d9a64ea3387a7"}
+{"record_id": "0001744489-24-000276:mdna", "item": "debt reduction", "stated": true, "text_sha256": "e3e8e5d46304ee3b2802492423efd3816e061d2bba1d8be99f22ec9b7542931b"}
+{"record_id": "0001744489-24-000276:mdna", "item": "goodwill impairment", "stated": true, "text_sha256": "e3e8e5d46304ee3b2802492423efd3816e061d2bba1d8be99f22ec9b7542931b"}
+{"record_id": "0000018230-17-000041:business", "item": "scale advantage", "stated": false, "text_sha256": "55c85bc6e7e389f920b0074be8f5dcd47854418cc282eb7428b8f7b0dd1541cb"}
+{"record_id": "0000018230-17-000041:mdna", "item": "cash conversion", "stated": false, "text_sha256": "e0065daeed4762962621ce77feca10e9c6524db868a41694f34545021551013c"}
+{"record_id": "0000018230-17-000041:mdna", "item": "margin compression", "stated": false, "text_sha256": "e0065daeed4762962621ce77feca10e9c6524db868a41694f34545021551013c"}
+{"record_id": "0000018230-18-000042:business", "item": "scale advantage", "stated": false, "text_sha256": "31cf0ee3c3c532527d32eef8bfc3e03d77ea91febd08c43c478d320180e3e258"}
+{"record_id": "0000018230-18-000042:mdna", "item": "pricing power", "stated": true, "text_sha256": "3dd69e046ed01c90c7b2a6b0b1fa92e4b4e589877a1aa9efdeb239fcbc6f355e"}
+{"record_id": "0000018230-23-000011:mdna", "item": "margin compression", "stated": false, "text_sha256": "f120fde8c01b36827d9f77a4e5b23fac12d1932fbc6f8a0ffaabf9bbee56863f"}
+{"record_id": "0000018230-23-000011:mdna", "item": "pricing power", "stated": true, "text_sha256": "f120fde8c01b36827d9f77a4e5b23fac12d1932fbc6f8a0ffaabf9bbee56863f"}
+{"record_id": "0000018230-24-000009:business", "item": "scale advantage", "stated": false, "text_sha256": "a1190d1470a55fddf20525b5756a3b12da756bd0827d634d76bb35f8d7f94c5a"}
+{"record_id": "0000060667-19-000042:business", "item": "scale advantage", "stated": false, "text_sha256": "02e0827050919137ebf00f2f417391ce0608f6872f24cd73d28b682c2be29366"}
+{"record_id": "0000104169-18-000028:business", "item": "installed base", "stated": false, "text_sha256": "52a4e453497a9828bd12deb4cdb7c53eca7b3c16110ee0ab14ceaae8540a0be0"}
+{"record_id": "0000200406-20-000010:mdna", "item": "lost market share", "stated": true, "text_sha256": "ee6df9c2f81bc998a4951f3b922d4a6f4cb55d743ee926b9c7059e6a35a2f5db"}
+{"record_id": "0000320193-23-000106:business", "item": "price war", "stated": false, "text_sha256": "329984a52c621b77bfd8b8c14359090ef64e9ed37f961340281b8990909f222f"}
+{"record_id": "0000320193-23-000106:mdna", "item": "disciplined buyback", "stated": false, "text_sha256": "b20294b6e58dbf95923109463342f6d42bb1c49e99d93342d4e7b677f361b9ec"}
+{"record_id": "0000320193-23-000106:mdna", "item": "dividend growth", "stated": true, "text_sha256": "b20294b6e58dbf95923109463342f6d42bb1c49e99d93342d4e7b677f361b9ec"}
+{"record_id": "0000354950-12-000003:business", "item": "disciplined buyback", "stated": true, "text_sha256": "d653b5c529ca592b6181a6731ac4a20a7b18d15ac3ba2962af3797a4f5456551"}
+{"record_id": "0000354950-12-000003:business", "item": "scale advantage", "stated": false, "text_sha256": "d653b5c529ca592b6181a6731ac4a20a7b18d15ac3ba2962af3797a4f5456551"}
+{"record_id": "0000796343-11-000003:business", "item": "scale advantage", "stated": false, "text_sha256": "2c0f098849b2769944d3dad48a095ad54155f49644a85c22b4beb1cfe1dab372"}
+{"record_id": "0000796343-14-000004:business", "item": "scale advantage", "stated": false, "text_sha256": "6c25901cc23fc379733f65143ae0d1a6bec4ea03192aa49bdb9f5181fdbf4c37"}
+{"record_id": "0000796343-15-000022:business", "item": "scale advantage", "stated": false, "text_sha256": "8d5f3cfbc662d4223c05f6a594ea21770102d70f08561aeedfc661a001b65217"}
+{"record_id": "0000796343-17-000031:business", "item": "scale advantage", "stated": false, "text_sha256": "fe15f979d29b0711293cae4d3b463979839ea9434eaf747a3e63d2b60f1b91ab"}
+{"record_id": "0000829224-18-000052:business", "item": "scale advantage", "stated": false, "text_sha256": "4dee8c861634a3ae3b9c8b7c45415fda0a62e1d21b41282c8700243b9779fed2"}
+{"record_id": "0000829224-18-000052:controls", "item": "unqualified audit", "stated": true, "text_sha256": "8127319c2e87a0f4225d927b3f5953e93daf4bcf526266a47469f09561d4bcae"}
+{"record_id": "0000829224-19-000051:controls", "item": "unqualified audit", "stated": true, "text_sha256": "d47ad0a23fe6d54b56eba2541fc73646a05ff43426e2b65ef4924996585ef277"}
+{"record_id": "0000930413-18-000292:mdna", "item": "roic-linked", "stated": false, "text_sha256": "b519553a72e96fb9e790077f516b1ffa47622582a5485d5bf7c07c27be00a91a"}
+{"record_id": "0001163165-24-000010:mdna", "item": "scale advantage", "stated": false, "text_sha256": "b81cfb506b92d55b49f7cb38850b55cc7aee860648d7d28b28efaf30d4e618ab"}
+{"record_id": "0001193125-11-049356:business", "item": "installed base", "stated": false, "text_sha256": "7dfcaccbea1bf7507d7d7a33ca67d37082f59fbcc903d25eb3a3c1ccd0e611c7"}
+{"record_id": "0001193125-11-194791:business", "item": "scale advantage", "stated": false, "text_sha256": "04591e78c3122733658d47d67395b822e5df3a36d1eae1732e86f9c42186b920"}
+{"record_id": "0001193125-11-194791:mdna", "item": "margin compression", "stated": true, "text_sha256": "3fdda78b247b3b08e709096d2795b75f051844a0abf69d43bc1aec80398b376d"}
+{"record_id": "0001193125-11-194791:mdna", "item": "roic-linked", "stated": false, "text_sha256": "3fdda78b247b3b08e709096d2795b75f051844a0abf69d43bc1aec80398b376d"}
+{"record_id": "0001234452-14-000320:mdna", "item": "disciplined buyback", "stated": true, "text_sha256": "606321b7706df6e97d70123ad6a4387f163b657496040f5c3299b42fc64e6bb7"}
+{"record_id": "0000764180-18-000028:mdna", "item": "disciplined buyback", "stated": false, "text_sha256": "736a075992a198138a3f5ef222d9df337fdbbf231227946697e741beb3b897fe"}
+{"record_id": "0001744489-24-000276:business", "item": "related-party", "stated": false, "text_sha256": "9de38114ff6745b173053867e5669130e0db013d73201f8c39769d23db5ab494"}
+{"record_id": "0000018230-17-000041:mdna", "item": "price war", "stated": false, "text_sha256": "e0065daeed4762962621ce77feca10e9c6524db868a41694f34545021551013c"}
+{"record_id": "0000018230-23-000011:mdna", "item": "cash conversion", "stated": true, "text_sha256": "f120fde8c01b36827d9f77a4e5b23fac12d1932fbc6f8a0ffaabf9bbee56863f"}
+{"record_id": "0000018230-24-000009:mdna", "item": "cash conversion", "stated": true, "text_sha256": "a92ef4d4128062d6c15366d72ca6b5aa8d60d035f9015dced3cccc25050e3f94"}
+{"record_id": "0000060667-19-000042:mdna", "item": "cash conversion", "stated": true, "text_sha256": "d32abe660d899ee44f2ad40b4f45e5084f9f8d5ab3930b8807d4e671ecacca2f"}
+{"record_id": "0000060667-19-000042:mdna", "item": "overpaid acquisition", "stated": true, "text_sha256": "d32abe660d899ee44f2ad40b4f45e5084f9f8d5ab3930b8807d4e671ecacca2f"}
+{"record_id": "0000354950-12-000003:mdna", "item": "cash conversion", "stated": true, "text_sha256": "ea150185ac78c437d7784e9ea472f04e31e0c0a67ddf569def3d25665e190d61"}
+{"record_id": "0000829224-16-000083:mdna", "item": "margin compression", "stated": true, "text_sha256": "a3e025a91d30dfbfd98687677ef5c2fb16e521d2653d1c7418862ed60bdf5771"}
+{"record_id": "0000930413-18-000292:mdna", "item": "pricing power", "stated": true, "text_sha256": "b519553a72e96fb9e790077f516b1ffa47622582a5485d5bf7c07c27be00a91a"}
+{"record_id": "0000028823-19-000069:controls", "item": "material weakness", "stated": true, "text_sha256": "b10a5c20fef27d044ccc69d3b4fcd2d9136bd4b7713c90c70eacb8a64288f377"}
+{"record_id": "0000034067-15-000018:controls", "item": "restatement", "stated": true, "text_sha256": "064abaccfc6c538a6f5697629813057ea3108bc7b0cf277c9431efa95f294259"}
+{"record_id": "0000034067-15-000018:controls", "item": "material weakness", "stated": true, "text_sha256": "064abaccfc6c538a6f5697629813057ea3108bc7b0cf277c9431efa95f294259"}
+{"record_id": "0000034067-15-000018:mdna", "item": "restatement", "stated": true, "text_sha256": "66f305aa95b3c588ab52aba567649ecb077dddefce32adbedfb6b9bed0df2f95"}
+{"record_id": "0000319815-14-000008:controls", "item": "material weakness", "stated": true, "text_sha256": "8308c0c8cff1146d6616e8da01e356070d4d3445faa4dfb30fcd2cf89581907f"}
+{"record_id": "0000802481-12-000008:business", "item": "restatement", "stated": false, "text_sha256": "330701db9e6677206f13203f9d64f1315cf6706b705eb5991db40ae08fc9aa81"}
+{"record_id": "0000802481-12-000008:controls", "item": "material weakness", "stated": false, "text_sha256": "c1f0490587d4db8350ee4060d26afbf56e66e74bea1d005c133f6eba709adb36"}
+{"record_id": "0000802481-12-000008:mdna", "item": "restatement", "stated": false, "text_sha256": "6f4f006874e51e9a532b4bd524299b15804cb125ff68c41cea99b23fdb860363"}
+{"record_id": "0000802481-15-000015:controls", "item": "material weakness", "stated": true, "text_sha256": "99c18429c6f40aa3400b06d3b9474b16831d01fdb7b7ea63c9b4b8b756fde9b3"}
+{"record_id": "0000808450-13-000084:controls", "item": "material weakness", "stated": true, "text_sha256": "df0f7d5631f5ad973d4826c75a34f57c0023acf389ff83f4e3ca282c2d588403"}
+{"record_id": "0000808450-16-000140:controls", "item": "material weakness", "stated": true, "text_sha256": "a74084b6446e24d30380fbd99e8165cc80a90837644c2fc55166a15aaa08f039"}
+{"record_id": "0000924168-20-000013:controls", "item": "material weakness", "stated": true, "text_sha256": "0460559b2484af392155c559d615368f9e173befddc2c70b78bf13b9898d27d7"}
+{"record_id": "0000950170-23-009314:controls", "item": "material weakness", "stated": true, "text_sha256": "4a84120655d06f35a12e4fc8b53cab9f4986e87e3bda49a18354c7ca57e00ca8"}
+{"record_id": "0001008654-23-000079:business", "item": "restatement", "stated": true, "text_sha256": "8c66fcfe71413253318b98ae74cce22c6f562de87050e3c99c624b13c754b7ea"}
+{"record_id": "0001008654-23-000079:business", "item": "material weakness", "stated": true, "text_sha256": "8c66fcfe71413253318b98ae74cce22c6f562de87050e3c99c624b13c754b7ea"}
+{"record_id": "0001008654-23-000079:controls", "item": "restatement", "stated": true, "text_sha256": "1a6687f0328ced929d1e720eceacde6dfa35237ce9357a58c5ba1b0e9ff140b0"}
+{"record_id": "0001008654-23-000079:controls", "item": "material weakness", "stated": true, "text_sha256": "1a6687f0328ced929d1e720eceacde6dfa35237ce9357a58c5ba1b0e9ff140b0"}
+{"record_id": "0001008654-23-000079:mdna", "item": "restatement", "stated": true, "text_sha256": "23fdcbaf4cef730e592d62f69768eda9a053ff10bce4c6a71faa4e6e481af1d7"}
+{"record_id": "0001037016-16-000065:controls", "item": "material weakness", "stated": true, "text_sha256": "831675006cc861df555da7f6f9b630ca6701134b7b49b2e257d4759b820e8947"}
+{"record_id": "0001037016-19-000008:business", "item": "restatement", "stated": false, "text_sha256": "ab817de86a8cd98af775d4f199641516921498dadfae1533f9c390a726e853c4"}
+{"record_id": "0001037016-19-000008:controls", "item": "material weakness", "stated": true, "text_sha256": "d54431cf6b47944f71a4886acee22f224bb6303692398f0451a8454fa02997fe"}
+{"record_id": "0001052918-12-000194:controls", "item": "material weakness", "stated": true, "text_sha256": "c0003c758ca01d732f43fec5ce2252f1d0a2da43e9049b7dedd21f8ac536dabc"}
+{"record_id": "0001052918-12-000194:mdna", "item": "going concern", "stated": true, "text_sha256": "2c1d951f1dc3361a5c5a01aa6d20bda2a17c8713138ada8079268fd6c7530a87"}
+{"record_id": "0001052918-15-000107:controls", "item": "material weakness", "stated": true, "text_sha256": "9dfa60ba4d6f76d9ed472c0cf8163f5dd8ca9ce56976c2ccd750245c6ef2a72e"}
+{"record_id": "0001052918-15-000107:mdna", "item": "going concern", "stated": true, "text_sha256": "e4e060e507c984c46287184b7f53ce89ffd4de3a15946bfafa510a08e2fa859e"}
+{"record_id": "0001062993-09-001051:controls", "item": "material weakness", "stated": true, "text_sha256": "69961f53e3c0d1c3f1897d23ed258f8b43c3f98a3072b9b44b8fcca4ea531450"}
+{"record_id": "0001062993-12-001009:controls", "item": "material weakness", "stated": true, "text_sha256": "db60d47587da08791bd74dc79c0ec34fd3cec3728c5da2396ff8073b665abead"}
+{"record_id": "0001104659-12-016908:controls", "item": "material weakness", "stated": false, "text_sha256": "9cf11959b78e74a2a96a5fc891f584b4687fe73df364e53919198b3181438e7b"}
+{"record_id": "0001144204-12-019020:controls", "item": "material weakness", "stated": true, "text_sha256": "bffc5c122beedf094a7d01a46bfecbafa0a35b56da592d79d4fb90f8e8086bb0"}
+{"record_id": "0001144204-15-020658:controls", "item": "restatement", "stated": true, "text_sha256": "1c1ab00829505a0c081179dd529c1053d87d168c7f830643a108accf98449d55"}
+{"record_id": "0001144204-15-020658:controls", "item": "material weakness", "stated": true, "text_sha256": "1c1ab00829505a0c081179dd529c1053d87d168c7f830643a108accf98449d55"}
+{"record_id": "0001144204-15-020658:mdna", "item": "restatement", "stated": true, "text_sha256": "bec24047be78624b5b77d28f6bfa336b4124cff53929a5b303aa70030137656b"}
+{"record_id": "0001157523-08-000236:controls", "item": "material weakness", "stated": false, "text_sha256": "a66aecd7be5a7f5f1dc2c8ae75c6a4ecff396db2a40fd6ecc3e8eb2fe4e2e0f6"}
+{"record_id": "0001193125-11-062183:controls", "item": "material weakness", "stated": false, "text_sha256": "369c81fea6a63db1e5f0f35070e12359829257ed2164d1b115ff40fc35d9f0c5"}
+{"record_id": "0001193125-12-094639:controls", "item": "material weakness", "stated": false, "text_sha256": "9410927a0dc399eb34755ed1708b0aa49c6ef6d7275adea2fc8f81a91b82afad"}
+{"record_id": "0001193125-13-147328:controls", "item": "restatement", "stated": true, "text_sha256": "e5f0a8fbb34d63fde66078b2d4871c3322e4dca13364eb6ffbfc05c32466af74"}
+{"record_id": "0001193125-13-147328:controls", "item": "material weakness", "stated": true, "text_sha256": "e5f0a8fbb34d63fde66078b2d4871c3322e4dca13364eb6ffbfc05c32466af74"}
+{"record_id": "0001193125-13-147328:mdna", "item": "restatement", "stated": true, "text_sha256": "08cd74fa592c9391a7bdf2bef2a1ea47d568db8e7f7021059bad335acf0d9714"}
+{"record_id": "0001193125-13-361433:controls", "item": "material weakness", "stated": true, "text_sha256": "9f42b2b4572f8c7084fce19e66c3746563ead164b1584bfac15baca58f8a3b6f"}
+{"record_id": "0001193125-13-361433:mdna", "item": "restatement", "stated": false, "text_sha256": "ca3e09e4949e2879b6404bf05c2a0d37e37742e2567bb1af62502b0d2ae668eb"}
+{"record_id": "0001193125-14-072954:controls", "item": "material weakness", "stated": false, "text_sha256": "46cc5252bdbe96e250fcf14a30c4c2270862b44667e8771d2b04a48a432f74a0"}
+{"record_id": "0001193125-15-091493:controls", "item": "material weakness", "stated": true, "text_sha256": "76aeeb8a28132f5ef38735804d68e90eb39fd89791d8c3583de38597a9d9b6d3"}
+{"record_id": "0001199835-20-000026:mdna", "item": "going concern", "stated": false, "text_sha256": "ba196a0e60abfeef9261e7318483ea9e3449a8699a0014b4a8a7f607816f680e"}
+{"record_id": "0001213900-13-001303:controls", "item": "material weakness", "stated": true, "text_sha256": "3d5d34eb2782496197b76e69e2a061281093b492ae50413e423d92ba6ddc7aa6"}
+{"record_id": "0001213900-16-012083:controls", "item": "material weakness", "stated": true, "text_sha256": "2fb510529f471ad8a4bc088027022c06ef80aa9a8746a2a134d98efa7cdbbf19"}
+{"record_id": "0001387131-17-001254:controls", "item": "material weakness", "stated": true, "text_sha256": "e92b60b29014bdcc5411846a953ba0961f27d790154049aaedab79f030eb4840"}
+{"record_id": "0001387131-20-007877:controls", "item": "restatement", "stated": true, "text_sha256": "bedfcb9edec008aef7f8d79f2642d88102d2e51cc74579aca0730c0e96155929"}
+{"record_id": "0001387131-20-007877:controls", "item": "material weakness", "stated": true, "text_sha256": "bedfcb9edec008aef7f8d79f2642d88102d2e51cc74579aca0730c0e96155929"}
+{"record_id": "0001387131-20-007877:mdna", "item": "restatement", "stated": true, "text_sha256": "25c62fc5e74ac2e77f484d398b7882fdc9f416a7fba7b541e5733d46d8b3bfb9"}
+{"record_id": "0001387131-20-007877:mdna", "item": "material weakness", "stated": true, "text_sha256": "25c62fc5e74ac2e77f484d398b7882fdc9f416a7fba7b541e5733d46d8b3bfb9"}
+{"record_id": "0001388430-17-000002:controls", "item": "material weakness", "stated": false, "text_sha256": "310704e79f08b10665383697c2946b7c8b5a314384a5eafa8fc853eac73ac9c0"}
+{"record_id": "0001388430-20-000003:business", "item": "restatement", "stated": false, "text_sha256": "a19b942815c825cc5da4fb457ad3249fe1a1d22b204c77c1a02c44d239248709"}
+{"record_id": "0001388430-20-000003:controls", "item": "material weakness", "stated": true, "text_sha256": "cee6d2e13ce50603aa442bdb4b16858e7b7028f8ec21deeb6fc8f458ee3d8afa"}
+{"record_id": "0001388430-20-000003:mdna", "item": "restatement", "stated": false, "text_sha256": "8c3c8c2fc4279092caea48f83942f3ca0a0864de7058b2f838e96b5bdf5df778"}
+{"record_id": "0001415301-18-000030:controls", "item": "material weakness", "stated": true, "text_sha256": "f478fc8b7b97203bdb3767b2647059408542f9389d99a3ebdf3bf51114e26941"}
+{"record_id": "0001436126-16-000062:controls", "item": "material weakness", "stated": true, "text_sha256": "b3e7a5e21c5734c51827fde8083db05dfe54a3a3ced3779ca3c1b429c1075703"}
+{"record_id": "0001436126-20-000018:controls", "item": "material weakness", "stated": true, "text_sha256": "bbeaf3fb0dc4a839ac8572c418a3adae4d24763ded49c037a5317df8f663e055"}
+{"record_id": "0001463208-11-000002:mdna", "item": "going concern", "stated": false, "text_sha256": "908d29009f5f4b7aff816e2959b2b955c337e44074c9ed4b339b8047b15c003b"}
+{"record_id": "0001493152-14-002051:controls", "item": "material weakness", "stated": true, "text_sha256": "2f8f1f87fa1f6d97b4b24bfd3dc117f2059a9dac7d5e4ac0e2d6931dcf04efca"}
+{"record_id": "0001493152-14-002051:mdna", "item": "going concern", "stated": false, "text_sha256": "bb5d335b15bcd876e63a0be5d21a0236967f8d82053ee77092ea9dbc691c4954"}
+{"record_id": "0001558370-17-000965:controls", "item": "material weakness", "stated": false, "text_sha256": "809edcf2d03bef0fb5965daf86b34018f5f9aa973eac688777e0213b2e21c585"}
+{"record_id": "0001558370-22-015154:controls", "item": "restatement", "stated": true, "text_sha256": "d7ccc53db2aa875eb9ba4b89cfa0586c4e26c2fab7bba37fd68cab99bb5ff609"}
+{"record_id": "0001558370-22-015154:controls", "item": "material weakness", "stated": true, "text_sha256": "d7ccc53db2aa875eb9ba4b89cfa0586c4e26c2fab7bba37fd68cab99bb5ff609"}
+{"record_id": "0001564590-17-004444:controls", "item": "material weakness", "stated": true, "text_sha256": "3e93dbafb01e3c4163d46b0b7664b3e310432c5d3d95aa8cd4c04a64e12c97c6"}
+{"record_id": "0001628280-22-004253:controls", "item": "material weakness", "stated": true, "text_sha256": "69f4249565f6ff4fa208bc710fe3a53327db128cbf8405079856d4ba19612858"}
+{"record_id": "0001628280-25-015305:controls", "item": "material weakness", "stated": true, "text_sha256": "01c91599a9b5c3c281731d164ef0cea15e7be4670fb52e31aaad78ba9f36f0a7"}
+{"record_id": "0001690769-19-000059:business", "item": "going concern", "stated": false, "text_sha256": "2418bfa4862bbdb7dbeff46b296bdb7bf43f3751a339b9c9ffce7b5fcdf70467"}
+{"record_id": "0001690769-19-000059:controls", "item": "material weakness", "stated": true, "text_sha256": "1b2df4ff25260b6dcf800586a5f135d0127e32c9ccb9b00248b5a1fbf2612033"}
+{"record_id": "0001690769-19-000059:mdna", "item": "going concern", "stated": false, "text_sha256": "1c259aee42d26a3ee698578294a91c0d8a2f09d5da8ab2cb5d9b45a6ae7821c4"}
+{"record_id": "0001801777-23-000017:business", "item": "going concern", "stated": true, "text_sha256": "f07ba3f18f57ba0c3e029fbfd05ca22e697c973481fc54c8a4d6661087a97928"}
+{"record_id": "0001801777-23-000017:mdna", "item": "going concern", "stated": true, "text_sha256": "f86293e119fcb589e4ca4e2e8d1183bda84e2dd49121d0d11aa8ebf28edb43b4"}
+{"record_id": "0001880319-23-000026:controls", "item": "restatement", "stated": true, "text_sha256": "1e17421aa58aa81c4aa77bd69daca75bad6ec230d39abfacb643bb4425c7dce4"}
+{"record_id": "0001880319-23-000026:controls", "item": "material weakness", "stated": true, "text_sha256": "1e17421aa58aa81c4aa77bd69daca75bad6ec230d39abfacb643bb4425c7dce4"}
+{"record_id": "0000028823-16-000157:legal", "item": "sec investigation", "stated": false, "text_sha256": "8be83f9e6ead86330596284ca9519bce8ce455af0cd0977fb5cebe67b49b1e4b"}
+{"record_id": "0000319815-14-000008:legal", "item": "restatement", "stated": true, "text_sha256": "5d44a0f6cbfedf77cd230454354aa50584a7c7e7ab7923924da0b9a6655affd4"}
+{"record_id": "0000950170-23-009314:legal", "item": "sec investigation", "stated": true, "text_sha256": "7e34b8d1ac72157e2d54ded69717630ec211af7e60398f1ae3a4e86bdaef5bf0"}
+{"record_id": "0001008654-23-000079:legal", "item": "sec investigation", "stated": true, "text_sha256": "9b2869bf92b625778bbc3b5e0430bb2021c7e4b8764c082632ab7f40213c0a16"}
+{"record_id": "0001052918-12-000194:legal", "item": "sec investigation", "stated": false, "text_sha256": "c76e0f1428b7762870244e39952681d114107eea04769ff2c75c4a70d4ca5c72"}
+{"record_id": "0001052918-15-000107:legal", "item": "sec investigation", "stated": false, "text_sha256": "c76e0f1428b7762870244e39952681d114107eea04769ff2c75c4a70d4ca5c72"}
+{"record_id": "0001193125-13-147328:legal", "item": "restatement", "stated": true, "text_sha256": "8a34eb82789665d87450d7f4ef8223120b1ad4c148cb5635b7ec45be5aebc75a"}
+{"record_id": "0001193125-13-147328:legal", "item": "sec investigation", "stated": true, "text_sha256": "8a34eb82789665d87450d7f4ef8223120b1ad4c148cb5635b7ec45be5aebc75a"}
+{"record_id": "0001193125-15-091493:legal", "item": "sec investigation", "stated": true, "text_sha256": "b1f1cd017a9d3e8d02b2b743956e35f0686841d1f18c8d6d8a2f0e403e200a2e"}
+{"record_id": "0001387131-20-007877:legal", "item": "restatement", "stated": true, "text_sha256": "8d98250aa848088363432aa3576227eaa5c79e63d88ce38cb00f04e4b9095d4d"}
+{"record_id": "0001387131-20-007877:legal", "item": "sec investigation", "stated": true, "text_sha256": "8d98250aa848088363432aa3576227eaa5c79e63d88ce38cb00f04e4b9095d4d"}
+{"record_id": "0001437749-15-013346:legal", "item": "sec investigation", "stated": true, "text_sha256": "dcab49c223b8e4fe637ddc46cfad5d6239ada1aa85a9586170c19f0237c9ed83"}
+{"record_id": "0001489137-13-000031:legal", "item": "sec investigation", "stated": true, "text_sha256": "b85ad715994b87847a3f935d027d0c5cac0250003cc2e07343127382c27268c6"}
+{"record_id": "0001564590-17-004444:legal", "item": "sec investigation", "stated": true, "text_sha256": "d94f09a097d21b9f94e2485342bf919ce5075539a144e95fed68f33956b775e3"}
+{"record_id": "0001690769-19-000059:legal", "item": "material weakness", "stated": true, "text_sha256": "1d97bdc8198b489fc146030789eba07b58c9f1b44aab59d5313e608516a3d1e4"}
+{"record_id": "0001690769-19-000059:legal", "item": "sec investigation", "stated": true, "text_sha256": "1d97bdc8198b489fc146030789eba07b58c9f1b44aab59d5313e608516a3d1e4"}
+{"record_id": "0001388430-17-000002:mdna", "item": "restatement", "stated": true, "text_sha256": "6d08174262848253b0752566ce08de712d7c570c004146363ef302fb20e27d08"}
+{"record_id": "0000319815-14-000008:legal", "item": "sec investigation", "stated": true, "text_sha256": "5d44a0f6cbfedf77cd230454354aa50584a7c7e7ab7923924da0b9a6655affd4"}
+{"record_id": "0001193125-11-062183:legal", "item": "sec investigation", "stated": true, "text_sha256": "8d404f719102c784165d6d919041198138d8de27419f5759e08bb8b498b2f1b6"}
+{"record_id": "0000100493-14-000220:mdna", "item": "cash conversion", "stated": false, "text_sha256": "4cb6168a16d31c0dfe8c588c839ad8244659ad9d0e728ef87fdfd05179f941e5"}
+{"record_id": "0000802481-15-000015:mdna", "item": "cash conversion", "stated": true, "text_sha256": "ec8b254ba146cf0ff5672376c183ee87f76cc03a67bf158ff0c1602cf8c2cb4d"}
+{"record_id": "0000034067-15-000018:controls", "item": "unqualified audit", "stated": true, "text_sha256": "064abaccfc6c538a6f5697629813057ea3108bc7b0cf277c9431efa95f294259"}
+{"record_id": "0000319815-14-000008:controls", "item": "unqualified audit", "stated": true, "text_sha256": "8308c0c8cff1146d6616e8da01e356070d4d3445faa4dfb30fcd2cf89581907f"}
+{"record_id": "0000802481-12-000008:controls", "item": "unqualified audit", "stated": true, "text_sha256": "c1f0490587d4db8350ee4060d26afbf56e66e74bea1d005c133f6eba709adb36"}
+{"record_id": "0000802481-15-000015:controls", "item": "unqualified audit", "stated": true, "text_sha256": "99c18429c6f40aa3400b06d3b9474b16831d01fdb7b7ea63c9b4b8b756fde9b3"}
+{"record_id": "0001104659-12-016908:controls", "item": "unqualified audit", "stated": true, "text_sha256": "9cf11959b78e74a2a96a5fc891f584b4687fe73df364e53919198b3181438e7b"}
+{"record_id": "0001157523-08-000236:controls", "item": "unqualified audit", "stated": true, "text_sha256": "a66aecd7be5a7f5f1dc2c8ae75c6a4ecff396db2a40fd6ecc3e8eb2fe4e2e0f6"}
+{"record_id": "0001193125-11-062183:controls", "item": "unqualified audit", "stated": true, "text_sha256": "369c81fea6a63db1e5f0f35070e12359829257ed2164d1b115ff40fc35d9f0c5"}
+{"record_id": "0001193125-12-094639:controls", "item": "unqualified audit", "stated": true, "text_sha256": "9410927a0dc399eb34755ed1708b0aa49c6ef6d7275adea2fc8f81a91b82afad"}
+{"record_id": "0001193125-13-147328:controls", "item": "unqualified audit", "stated": true, "text_sha256": "e5f0a8fbb34d63fde66078b2d4871c3322e4dca13364eb6ffbfc05c32466af74"}
+{"record_id": "0001193125-14-072954:controls", "item": "unqualified audit", "stated": true, "text_sha256": "46cc5252bdbe96e250fcf14a30c4c2270862b44667e8771d2b04a48a432f74a0"}
+{"record_id": "0001193125-15-091493:controls", "item": "unqualified audit", "stated": true, "text_sha256": "76aeeb8a28132f5ef38735804d68e90eb39fd89791d8c3583de38597a9d9b6d3"}
+{"record_id": "0001387131-17-001254:controls", "item": "unqualified audit", "stated": true, "text_sha256": "e92b60b29014bdcc5411846a953ba0961f27d790154049aaedab79f030eb4840"}
+{"record_id": "0001388430-17-000002:controls", "item": "unqualified audit", "stated": true, "text_sha256": "310704e79f08b10665383697c2946b7c8b5a314384a5eafa8fc853eac73ac9c0"}
+{"record_id": "0001388430-20-000003:controls", "item": "unqualified audit", "stated": true, "text_sha256": "cee6d2e13ce50603aa442bdb4b16858e7b7028f8ec21deeb6fc8f458ee3d8afa"}
+{"record_id": "0001558370-17-000965:controls", "item": "unqualified audit", "stated": true, "text_sha256": "809edcf2d03bef0fb5965daf86b34018f5f9aa973eac688777e0213b2e21c585"}
+{"record_id": "0001168054-20-000004:controls", "item": "material weakness", "stated": true, "text_sha256": "9c490a30de82344282fcaec9521e3ecb1f98173e268bc105a9ddaaea3414d00a"}
+{"record_id": "0001168054-20-000004:controls", "item": "unqualified audit", "stated": true, "text_sha256": "9c490a30de82344282fcaec9521e3ecb1f98173e268bc105a9ddaaea3414d00a"}
+{"record_id": "0001193125-09-207854:controls", "item": "unqualified audit", "stated": true, "text_sha256": "9f5df9f1f066f00aaeb94ac9edbb0a5804d02e2c12ce36dcbae15a6603f81fcb"}
+{"record_id": "0001193125-13-010752:controls", "item": "material weakness", "stated": true, "text_sha256": "3657c2e6285500ac86446bbcd6d7f56b5c4f114df146165b3697cea9ade7bf5c"}
+{"record_id": "0001193125-13-010752:controls", "item": "restatement", "stated": true, "text_sha256": "3657c2e6285500ac86446bbcd6d7f56b5c4f114df146165b3697cea9ade7bf5c"}
+{"record_id": "0001193125-13-010752:legal", "item": "restatement", "stated": true, "text_sha256": "6610338e7cf67a4055fb9fac7faed3331a664d9655c8d410ced544b6b135277f"}
+{"record_id": "0001193125-13-010752:mdna", "item": "restatement", "stated": true, "text_sha256": "43194340452ccd9e25fdcd9f308066005dd736cbdb5e0db97fca80c6348ff329"}
+{"record_id": "0001193125-13-010752:mdna", "item": "sec investigation", "stated": true, "text_sha256": "43194340452ccd9e25fdcd9f308066005dd736cbdb5e0db97fca80c6348ff329"}
+{"record_id": "0001558370-22-015154:mdna", "item": "restatement", "stated": true, "text_sha256": "f99ff50bff6c15670300856c0e6f41906c7cc469720d3c1b8161a832a53d3b5d"}
+{"record_id": "0001168054-20-000004:controls", "item": "restatement", "stated": true, "text_sha256": "9c490a30de82344282fcaec9521e3ecb1f98173e268bc105a9ddaaea3414d00a"}
