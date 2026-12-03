@@ -17,7 +17,7 @@ use std::time::Instant;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use trade_adapters::FixtureMarket;
-use trade_core::{UntrustedFiling, sha256_hex};
+use trade_core::{PASSAGES, UntrustedFiling, sha256_hex};
 use trade_research::{FootnoteForensicsWorker, Reading, Specialists};
 
 use crate::reader::{Ask, ReadStats, ReaderModel};
@@ -57,6 +57,10 @@ pub struct Scope<'a> {
     pub reports: usize,
     /// Read for this specialist alone, and score its items alone; all three when none.
     pub specialist: Option<&'a str>,
+    /// Read the passages searched out of the rest of each report, not its sections, and
+    /// only for what went wrong. The two are measured apart: a label on a passage is no
+    /// part of the sections' score, nor one on a section of the passages'.
+    pub passages: bool,
 }
 
 impl Default for Scope<'_> {
@@ -64,6 +68,7 @@ impl Default for Scope<'_> {
         Self {
             reports: REPORTS,
             specialist: None,
+            passages: false,
         }
     }
 }
@@ -200,9 +205,19 @@ pub async fn read_check(
     reader: Option<&ReaderModel>,
     scope: Scope<'_>,
 ) -> Result<Value, String> {
-    let wanted = |name: &str| scope.specialist.is_none_or(|only| only == name);
+    // The passages are searched for what a report is vetoed for, which only the footnote
+    // specialist reads for.
+    let searched_for = |name: &str| !scope.passages || name == FootnoteForensicsWorker::NAME;
+    let wanted =
+        |name: &str| scope.specialist.is_none_or(|only| only == name) && searched_for(name);
     if !specialists.readers().iter().any(|(name, _)| wanted(name)) {
-        return Err(format!("no specialist is called {:?}", scope.specialist));
+        return Err(match scope.specialist {
+            Some(only) if scope.passages && !searched_for(only) => format!(
+                "the passages are read for {} alone, not for {only:?}",
+                FootnoteForensicsWorker::NAME
+            ),
+            _ => format!("no specialist is called {:?}", scope.specialist),
+        });
     }
     let reports = market.reports(official)?;
     let (chosen, flagged) = choose(&reports, specialists, scope.reports);
@@ -212,12 +227,15 @@ pub async fn read_check(
     let mut asked = Vec::new();
     for report in &chosen {
         for (name, rules) in specialists.readers() {
-            let read = rules.counted(report);
+            let (read, good) = match scope.passages {
+                true => (rules.searched(report), &[][..]),
+                false => (rules.counted(report), &rules.positive[..]),
+            };
             if read.is_empty() || !wanted(name) {
                 continue;
             }
             for f in &read {
-                for term in rules.positive.iter().chain(&rules.negative) {
+                for term in good.iter().chain(&rules.negative) {
                     if let Some(sentence) = f.sentence_stating(term) {
                         let key = (f.record_id.clone(), term.clone());
                         keywords.insert(key, sentence.to_string());
@@ -228,7 +246,7 @@ pub async fn read_check(
                 specialist: name,
                 rules,
                 meanings: &specialists.meanings,
-                negatives_only: false,
+                negatives_only: scope.passages,
             };
             asked.push((ask, read));
         }
@@ -259,7 +277,9 @@ pub async fn read_check(
     // Which report each record read belongs to; the labelled true pairs among them; and,
     // by class, the reports' items those make true: the pool recall is over.
     let report_of: BTreeMap<&str, usize> = (chosen.iter().enumerate())
-        .flat_map(|(k, report)| report.iter().map(move |f| (f.record_id.as_str(), k)))
+        .flat_map(|(k, report)| report.iter().map(move |f| (f, k)))
+        .filter(|(f, _)| (f.section == PASSAGES) == scope.passages)
+        .map(|(f, k)| (f.record_id.as_str(), k))
         .collect();
     let known: Vec<&(String, String)> = (labelled.iter())
         .filter(|((record, item), stated)| {
@@ -312,6 +332,7 @@ pub async fn read_check(
         "flagged_reports": flagged,
         "labels": labelled.len(),
         "recall_counted_by": "report",
+        "read": if scope.passages { "passages" } else { "sections" },
         "pairs": pairs,
         "unlabelled": unlabelled.into_values().collect::<Vec<_>>(),
     });

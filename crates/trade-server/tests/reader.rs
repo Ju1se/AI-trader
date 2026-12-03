@@ -29,6 +29,13 @@ use trade_store::Store;
 const CAT_SENTENCE: &str =
     "Dealer network scale advantage supported resilient aftermarket revenue and debt reduction.";
 
+/// Two passages as a search of the rest of CAT_IND's report would leave them. The keywords
+/// find the second; only a reader of meaning finds the first.
+const SUBPOENA: &str = "In May the Company received a subpoena from the SEC for documents \
+                        about its dealer incentives.";
+const DOUBT: &str =
+    "These conditions raise substantial doubt about its ability to continue as a going concern.";
+
 /// Every prompt the model was sent, and the reply format each asked for; how long it takes
 /// to answer, and the most replies it was working on at once.
 #[derive(Clone, Default)]
@@ -77,7 +84,9 @@ async fn reply(State(script): State<Script>, Json(body): Json<Value>) -> Json<Va
         .push(body["response_format"].clone());
     let cat = messages.contains("footnote_forensics") && messages.contains("Company CAT_IND");
     let brk = messages.contains("the moat specialist") && messages.contains("Company BRK_VAL");
-    let findings = if cat {
+    let findings = if cat && messages.contains("divided by [...]") {
+        json!([{"kind": "negative", "item": "sec investigation", "quote": SUBPOENA}])
+    } else if cat {
         json!([{"kind": "negative", "item": "material weakness", "quote": CAT_SENTENCE}])
     } else {
         json!([])
@@ -558,6 +567,7 @@ async fn read_check_reads_for_one_specialist_and_a_given_number_of_reports() {
     let footnotes = Scope {
         reports: 0,
         specialist: Some("footnote_forensics"),
+        passages: false,
     };
     let one = run(footnotes).await.unwrap();
     assert!(!classes(&one).contains(&"other_negative".to_string()));
@@ -568,6 +578,105 @@ async fn read_check_reads_for_one_specialist_and_a_given_number_of_reports() {
     let nobody = Scope {
         reports: 40,
         specialist: Some("astrologer"),
+        passages: false,
     };
     assert!(run(nobody).await.unwrap_err().contains("astrologer"));
+}
+
+/// The passages searched out of the rest of a report are read in a call of their own, for
+/// what went wrong alone and by the footnote specialist alone, and scored apart: the
+/// sections are asked about in the same words as before, and a label on one is no part of
+/// the other's score.
+#[tokio::test]
+async fn read_check_reads_the_passages_apart_from_the_sections() {
+    let h = common::harness().await;
+    let raw = std::fs::read_to_string(common::root().join("fixtures/market.json")).unwrap();
+    let mut market: Value = serde_json::from_str(&raw).unwrap();
+    let filings = market["filings"].as_array_mut().unwrap();
+    let mut passages = (filings.iter())
+        .find(|f| f["record_id"] == "FIL-CAT-10K-2026")
+        .unwrap()
+        .clone();
+    passages["record_id"] = json!("FIL-CAT-10K-2026:passages");
+    passages["section"] = json!("passages");
+    passages["content"] = json!(format!("{SUBPOENA} [...] {DOUBT}"));
+    filings.push(passages);
+    let market = FixtureMarket::parse(&market.to_string()).unwrap();
+    let labels = std::env::temp_dir().join(format!("labels-p-{}.jsonl", std::process::id()));
+    let rows = [
+        r#"{"record_id": "FIL-TRAP-10K-2024", "item": "bill-and-hold", "stated": true}"#,
+        r#"{"record_id": "FIL-CAT-10K-2026:passages", "item": "sec investigation", "stated": true}"#,
+        r#"{"record_id": "FIL-CAT-10K-2026:passages", "item": "going concern", "stated": true}"#,
+    ];
+    std::fs::write(&labels, rows.join("\n")).unwrap();
+    let (s, official) = (&h.strategy, &h.strategy.research.official_sources);
+    let run = |reader, passages| {
+        let scope = Scope {
+            passages,
+            ..Scope::default()
+        };
+        read_check(&market, &s.specialists, official, &labels, reader, scope)
+    };
+    let records = |out: &Value| -> Vec<String> {
+        let all = out["pairs"].as_array().unwrap().iter();
+        all.map(|p| p["record_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // The sections, with the passages in the data: read and scored as without them.
+    let (reader, script) = scripted_reader().await;
+    let sections = run(Some(&reader), false).await.unwrap();
+    assert_eq!(
+        (&sections["read"], &sections["model"]["readings"]),
+        (&json!("sections"), &json!(24))
+    );
+    assert!(records(&sections).iter().all(|r| !r.ends_with(":passages")));
+    assert_eq!(
+        sections["readers"]["keywords"]["vetoing_negative"]["true_in_pool"],
+        1
+    );
+    let sent = script.prompts.lock().unwrap().join("\n");
+    assert!(!sent.contains("subpoena") && !sent.contains("divided by [...]"));
+
+    // The passages: one report has any, and one specialist reads them.
+    let (reader, script) = scripted_reader().await;
+    let searched = run(Some(&reader), true).await.unwrap();
+    assert_eq!(
+        (&searched["read"], &searched["model"]["readings"]),
+        (&json!("passages"), &json!(1))
+    );
+    let sent = script.prompts.lock().unwrap().join("\n");
+    assert!(sent.contains("footnote_forensics") && sent.contains("divided by [...]"));
+    assert!(sent.contains("report only what went wrong") && !sent.contains(CAT_SENTENCE));
+    assert!(records(&searched).iter().all(|r| r.ends_with(":passages")));
+    let vetoing = |by: &str| searched["readers"][by]["vetoing_negative"].clone();
+    // Two items are true of the report by its passages. The keywords find the going
+    // concern; the model, as scripted, the subpoena.
+    assert_eq!(vetoing("keywords")["true_in_pool"], 2);
+    assert_eq!(
+        (
+            &vetoing("keywords")["found"],
+            &vetoing("scripted-reader")["found"]
+        ),
+        (&json!(1), &json!(1))
+    );
+    assert_eq!(vetoing("scripted-reader")["precision"], 1.0);
+    let by = |item: &str| -> Value {
+        let pairs = searched["pairs"].as_array().unwrap();
+        pairs.iter().find(|p| p["item"] == item).unwrap()["by"].clone()
+    };
+    assert_eq!(
+        (by("sec investigation"), by("going concern")),
+        (json!(["model"]), json!(["keywords"]))
+    );
+
+    // Nobody else reads them.
+    let moat = Scope {
+        specialist: Some("moat"),
+        passages: true,
+        ..Scope::default()
+    };
+    let refused = read_check(&market, &s.specialists, official, &labels, None, moat).await;
+    assert!(refused.unwrap_err().contains("footnote_forensics alone"));
+    std::fs::remove_file(&labels).unwrap();
 }

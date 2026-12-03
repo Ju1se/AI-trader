@@ -195,6 +195,13 @@ impl FixtureMarket {
             .map(|s| s.market.as_str())
     }
 
+    /// The day the latest accounts of `ticker` public on `as_of` were filed.
+    fn accounts_filed(&self, ticker: &str, as_of: &AsOfDate) -> Option<&str> {
+        let filed = (self.0.financials.iter())
+            .filter(|f| f.ticker == ticker && f.filing_date.as_str() <= as_of.as_str());
+        filed.map(|f| f.filing_date.as_str()).max()
+    }
+
     fn filings(&self, ticker: &str, as_of: &AsOfDate) -> Result<Vec<UntrustedFiling>, String> {
         let mut visible: Vec<&Filing> = self
             .0
@@ -337,7 +344,9 @@ pub struct ScopedView {
 impl ScopedView {
     /// The same view, showing only the latest report from the official `sources`: what a
     /// specialist may rest a claim on. Older reports are left out, so a red flag in a report
-    /// filed years ago does not veto a company for good. An empty list shows everything.
+    /// filed years ago does not veto a company for good. A report filed before the latest
+    /// accounts is an older one too: when the report those accounts come from has no text,
+    /// nothing is shown, and the reader says it had no text. An empty list shows everything.
     pub fn official(mut self, sources: &[String]) -> Self {
         self.sources = sources.to_vec();
         self
@@ -361,6 +370,12 @@ impl ReadOnlyPitView for ScopedView {
                     filings.retain(|f| self.sources.contains(&f.source));
                     let latest = filings.first().map(|f| f.filing_date.clone());
                     filings.retain(|f| Some(&f.filing_date) == latest.as_ref());
+                    // The accounts are of a later report than this text: what the company
+                    // said then is not read as what it says now.
+                    let accounts = self.market.accounts_filed(ticker, as_of);
+                    if latest.as_ref().map(FilingDate::as_str) < accounts {
+                        filings.clear();
+                    }
                 }
                 Ok(filings)
             }
@@ -542,5 +557,48 @@ mod tests {
         };
         assert_eq!(ids("2013-06-30"), ["A12:mdna"]);
         assert_eq!(ids("2024-06-30"), ["A24:controls", "A24:mdna"]);
+    }
+
+    /// The text of an older report does not stand in for the latest one. When the report
+    /// the latest accounts come from has no text, a specialist is shown none: it then says
+    /// it had no filing text, where it would have read the words of years ago as today's.
+    #[test]
+    fn an_older_report_is_not_read_in_place_of_the_latest() {
+        let accounts = |id: &str, period: &str, filed: &str| {
+            format!(
+                r#"{{"record_id": "{id}", "ticker": "S", "market": "US", "industry": "Tech",
+                    "period_end": "{period}", "filing_date": "{filed}"}}"#
+            )
+        };
+        let data = format!(
+            r#"{{"securities": [{{"ticker": "S", "market": "US", "list_date": "2010-01-01"}}],
+            "financials": [{}, {}, {}], "prices": [], "filings": [
+              {{"record_id": "A16:mdna", "ticker": "S", "source": "SEC_EDGAR_10K",
+                "section": "mdna", "period_end": "2016-12-31", "filing_date": "2017-02-17",
+                "content": "A restatement."}},
+              {{"record_id": "N", "ticker": "S", "source": "Wire", "period_end": "2023-03-01",
+                "filing_date": "2023-03-01", "content": "Rumours."}},
+              {{"record_id": "A24:mdna", "ticker": "S", "source": "SEC_EDGAR_10K",
+                "section": "mdna", "period_end": "2024-12-31", "filing_date": "2025-01-31",
+                "content": "Sales rose."}}]}}"#,
+            accounts("A16", "2016-12-31", "2017-02-17"),
+            accounts("A22", "2022-12-31", "2023-01-27"),
+            accounts("A24", "2024-12-31", "2025-01-31"),
+        );
+        let market = FixtureMarket::parse(&data).unwrap();
+        let all = market.view(vec!["US".into()], BTreeMap::new());
+        let official = all.clone().official(&["SEC_EDGAR_10K".to_string()]);
+        let ids = |view: &ScopedView, date: &str| -> Vec<String> {
+            let as_of = AsOfDate::new(date).unwrap();
+            let shown = view.get_pit_filings("S", &as_of).unwrap();
+            shown.into_iter().map(|f| f.record_id).collect()
+        };
+        // Read while its accounts are the latest; not once newer accounts are filed whose
+        // report has no text; and the next report with a text is read again.
+        assert_eq!(ids(&official, "2022-06-30"), ["A16:mdna"]);
+        assert!(ids(&official, "2023-06-30").is_empty());
+        assert_eq!(ids(&official, "2025-06-30"), ["A24:mdna"]);
+        // Whoever reads everything is still shown everything.
+        assert_eq!(ids(&all, "2023-06-30"), ["N", "A16:mdna"]);
     }
 }

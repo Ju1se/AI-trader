@@ -244,6 +244,11 @@ pub fn detect_prompt_injection(text: &str) -> bool {
     INJECTION_MARKERS.iter().any(|m| lower.contains(m))
 }
 
+/// The section name of the passages searched out of the rest of a 10-K for what a report is
+/// vetoed for: the notes, the auditor's report, what lies in a section beyond its cut. They
+/// are not one of the report's sections, and the specialists read them apart.
+pub const PASSAGES: &str = "passages";
+
 /// Agent 7 (3.1) & Agent 3 (3.4): External retrieved text tagged as untrusted data.
 /// Intentionally does NOT implement `Display` or `Deref<Target = str>`.
 #[derive(Debug, Clone, PartialEq, Eq)]

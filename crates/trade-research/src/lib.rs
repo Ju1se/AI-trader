@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use trade_core::{
-    AgentEvidenceOutput, AsOfDate, CommitteeDecision, Conclusion, PitSecuritySnapshot,
+    AgentEvidenceOutput, AsOfDate, CommitteeDecision, Conclusion, PASSAGES, PitSecuritySnapshot,
     ReadOnlyPitView, ResearchReport, SchemaError, UntrustedFiling, day_number, letters_and_digits,
     round4,
 };
@@ -218,10 +218,20 @@ struct Scan {
 }
 
 impl FilingRules {
-    /// The filings whose words count: all but the skipped sections.
+    /// The filings whose words count: all but the skipped sections, and never the passages
+    /// searched out of the rest of a report (see [`Self::searched`]).
     pub fn counted<'a>(&self, filings: &'a [UntrustedFiling]) -> Vec<&'a UntrustedFiling> {
         let skipped = |f: &&UntrustedFiling| self.skip_sections.contains(&f.section);
-        filings.iter().filter(|f| !skipped(f)).collect()
+        let sections = filings.iter().filter(|f| f.section != PASSAGES);
+        sections.filter(|f| !skipped(f)).collect()
+    }
+
+    /// The passages searched out of the rest of each report for what it is vetoed for.
+    /// They are read apart from the sections, by a question of their own, so that what was
+    /// measured on the sections stays as it was; and they count for nothing in a
+    /// specialist's judgement until that reading has cleared the same bar.
+    pub fn searched<'a>(&self, filings: &'a [UntrustedFiling]) -> Vec<&'a UntrustedFiling> {
+        filings.iter().filter(|f| f.section == PASSAGES).collect()
     }
 
     fn scan(&self, filings: &[UntrustedFiling]) -> Scan {
@@ -232,7 +242,7 @@ impl FilingRules {
             injection_seen: false,
             notes: Vec::new(),
         };
-        for item in filings {
+        for item in filings.iter().filter(|f| f.section != PASSAGES) {
             let counted = !self.skip_sections.contains(&item.section);
             let hits = |words: &[String]| -> Vec<String> {
                 words
@@ -410,6 +420,7 @@ impl ModelReadings {
                     (scan.positive.iter().chain(&scan.negative)).any(|h| h.ends_with(&tail))
                 };
                 scan.cited = (filings.iter())
+                    .filter(|f| f.section != PASSAGES)
                     .filter(|f| f.injection_flagged || hit_in(&f.record_id))
                     .map(|f| f.record_id.clone())
                     .collect();
@@ -498,7 +509,7 @@ fn report(
         0.0
     };
     let calibrated = view.get_agent_calibration(name);
-    let first = filings.first().map(|f| f.record_id.as_str());
+    let first = (filings.iter().find(|f| f.section != PASSAGES)).map(|f| f.record_id.as_str());
     let out = AgentEvidenceOutput {
         ticker: snap.ticker.clone(),
         as_of_date: as_of.clone(),
@@ -1008,6 +1019,37 @@ mod tests {
                 .cited_record_ids
                 .contains(&"FIL-DISP".to_string())
         );
+    }
+
+    /// A passage searched out of the rest of a report says what would veto in a section
+    /// that counts. It neither vetoes nor scores, and is no part of what the specialist
+    /// read: it is handed out apart, for its reading to be measured first.
+    #[test]
+    fn searched_passages_count_for_nothing_in_a_judgement() {
+        let dt = AsOfDate::new("2026-02-10").unwrap();
+        let snap = disp_corp();
+        let quant =
+            &score_pit_universe(std::slice::from_ref(&snap), &dt, &FactorParams::default())[0];
+        let text = "These conditions raise substantial doubt about our ability to continue as \
+                    a going concern.";
+        let mut searched = filing(PASSAGES, text);
+        searched.record_id = "FIL-DISP:passages".into();
+        let filings = vec![searched, filing("business", "We make pumps.")];
+        let worker = FootnoteForensicsWorker::default();
+        let read: Vec<&str> = (worker.filings.counted(&filings).iter())
+            .map(|f| f.section.as_str())
+            .collect();
+        let apart: Vec<&str> = (worker.filings.searched(&filings).iter())
+            .map(|f| f.section.as_str())
+            .collect();
+        assert_eq!((read, apart), (vec!["business"], vec![PASSAGES]));
+        let view = MockView { filings };
+        let inputs = (&view as &dyn ReadOnlyPitView, &snap, quant, &dt);
+        let judged = worker.evaluate(inputs, None).unwrap();
+        assert!(!judged.hard_veto && judged.score > -1.0);
+        let cited = &judged.cited_record_ids;
+        assert!(cited.contains(&"FIL-DISP".to_string()));
+        assert!(!cited.contains(&"FIL-DISP:passages".to_string()));
     }
 
     /// A model's finding counts only with an item from the list and a quote that is in a

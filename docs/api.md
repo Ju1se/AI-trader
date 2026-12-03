@@ -295,7 +295,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | `selection` | 委员会会持有的股票和权重(基点)。只是结论,不下单 |
 | `conclusions` | 每只审过的股票:`ticker`、`quant_score`、`consensus_score`、`dispersion`、`veto_reasons`(空表示能持有)。按共识分从高到低 |
 | `citations` | 专家引用的全部记录 |
-| `data_gaps` | 看不到的:`screened_not_examined:A,B`(只筛没审)、`X:no_filing_text`(没有申报原文)、`X:stale_financials`(财报过期)、`model_reading_fell_back_to_keywords:N`(模型没读成、改用关键词的次数)、`no_model_reading`(任务类型要模型读,但服务没配阅读模型) |
+| `data_gaps` | 看不到的:`screened_not_examined:A,B`(只筛没审)、`X:no_filing_text`(没有申报原文,或最新年报的原文缺失:这时不读更早的年报)、`X:stale_financials`(财报过期)、`model_reading_fell_back_to_keywords:N`(模型没读成、改用关键词的次数)、`no_model_reading`(任务类型要模型读,但服务没配阅读模型) |
 | `open_hypotheses` | 没定论的:专家意见分歧大的,专家的每一次否决(规则命中的原句有人核对之前都算未决),以及模型读的时候关键词报了、模型没报的负面事项 |
 | `baseline` | 模型读年报时才有:同一天关键词读的完整报告,格式相同,供并排比较 |
 
