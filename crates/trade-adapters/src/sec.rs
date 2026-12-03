@@ -458,15 +458,15 @@ pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
     out
 }
 
-/// The parts of a 10-K the specialists read: our name, the item number, how its title starts.
-/// Controls and procedures (Item 9A) is where a material weakness is disclosed, and legal
-/// proceedings (Item 3) where an investigation by the SEC is.
+/// The parts of a 10-K the specialists read: our name, the item number, the words its title
+/// starts with. Controls and procedures (Item 9A) is where a material weakness is disclosed,
+/// and legal proceedings (Item 3) where an investigation by the SEC is.
 const SECTIONS: [(&str, &str, &str); 5] = [
-    ("business", "1", r"(?i)^\s*business"),
-    ("risk_factors", "1a", r"(?i)^\s*risk\s+factors"),
-    ("legal", "3", r"(?i)^\s*legal\s+proceedings"),
-    ("mdna", "7", r"(?i)^\s*management"),
-    ("controls", "9a", r"(?i)^\s*controls\s+and\s+procedures"),
+    ("business", "1", "business"),
+    ("risk_factors", "1a", "risk factors"),
+    ("legal", "3", "legal proceedings"),
+    ("mdna", "7", "management"),
+    ("controls", "9a", "controls and procedures"),
 ];
 /// Sections cut to twice the length of the others. Item 9A ends with the auditor's opinion
 /// on internal control: at the others' length it stopped inside that opinion ("expressed an
@@ -499,6 +499,20 @@ static HEADING: LazyLock<Regex> =
 /// letter only when the letter stands alone: "Item 1 Business" is item 1, not 1B.
 static LOOSE_HEADING: LazyLock<Regex> = LazyLock::new(|| {
     pattern(r"(?i)\bi\s?t\s?e\s?m\s*(\d{1,2}(?:\s*[abc]\b)?)(?:\s*[.:\u{2014}\u{2013}-])*")
+});
+/// An item heading with the word broken by a stray space and the usual mark after the
+/// number: "I tem 1A." in a report whose other headings are whole (Honeywell 2011, Verizon
+/// 2015). Only a second reading takes it, for the sections the first did not find.
+static SPLIT_HEADING: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(r"(?i)i\s?t\s?e\s?m\s*(\d{1,2}\s*[abc]?)(?:\s*[.:\u{2014}\u{2013}-])+")
+});
+/// One heading over several items: "Items 1 and 2. Business and Properties" (ConocoPhillips).
+/// It is the heading of the first of them, and only a second reading takes it.
+static JOINT_HEADING: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)\bitems?\s*(\d{1,2}\s*[abc]?)",
+        r"(?:\s*(?:,|and|&)\s*\d{1,2}\s*[abc]?)+(?:\s*[.:\u{2014}\u{2013}-])+",
+    ))
 });
 /// What leads to an item's number when the text only mentions the item: a word ("see Item
 /// 1A", "See also \u{201c}Item 1A", "under: \u{201c}Item 7", "required for Item 1A"), an opening
@@ -640,15 +654,61 @@ pub fn sections(document: &str, limit: usize) -> BTreeMap<String, String> {
 /// Where each section of a report's text lies, by its name. Three ways are tried, the next
 /// only when the one before finds no section at all: the usual headings, headings written
 /// loosely, and the report's own index of items with the numbers at the feet of its pages.
+///
+/// A report cut by its headings may still lack a section. Those sections alone are looked
+/// for in a second reading (see [`read_again`]); a section the first reading found stays
+/// as it was cut, so what was read and labelled of it stands.
 fn spans(text: &str) -> Vec<(&'static str, usize, usize)> {
-    let mut spans = under_headings(text, &headings(text, &HEADING));
+    let mut read = headings(text, &HEADING);
+    let mut spans = under_headings(text, &read, false);
     if spans.is_empty() {
-        spans = under_headings(text, &headings(text, &LOOSE_HEADING));
+        read = headings(text, &LOOSE_HEADING);
+        spans = under_headings(text, &read, false);
     }
     if spans.is_empty() {
-        spans = under_index(text);
+        return under_index(text);
+    }
+    if spans.len() < SECTIONS.len() {
+        let again = under_headings(text, &read_again(text, read), true);
+        let missing = |again: &(&str, usize, usize)| spans.iter().all(|span| span.0 != again.0);
+        let missing: Vec<_> = again.into_iter().filter(missing).collect();
+        spans.extend(missing);
     }
     spans
+}
+
+/// The headings of a second reading, for the sections the first one, which found `read`,
+/// did not find. It keeps those headings and differs in three things, each seen in reports
+/// whose other sections are cut well:
+///
+/// - It takes two more kinds of heading: the word broken by a space ([`SPLIT_HEADING`]),
+///   and one heading over several items ([`JOINT_HEADING`]).
+/// - A number followed by a word in lower case or by a figure is no heading, whatever led
+///   to it. "Discussed immediately following Item 7A. of this Form 10-K" (Schlumberger)
+///   ended the risk factors after their first sentence, and "Item 5.02" is an item of
+///   another form. A title opens with a capital or a bracket.
+/// - The title after a heading may have a stray space in a word (see [`titled`]).
+fn read_again(text: &str, mut read: Vec<(usize, usize, String)>) -> Vec<(usize, usize, String)> {
+    read.extend(headings(text, &SPLIT_HEADING));
+    read.extend(headings(text, &JOINT_HEADING));
+    read.sort();
+    read.dedup_by_key(|heading| heading.0);
+    let no_title = |first: char| first.is_lowercase() || first.is_ascii_digit();
+    read.retain(|(_, end, _)| !text[*end..].trim_start().starts_with(no_title));
+    read
+}
+
+/// What tells that the text after a heading opens with a section's title, by the `words`
+/// the title starts with. Read `loosely`, a stray space may stand between two letters of a
+/// word: "ITEM 1. B USINESS" and "ITEM 1A. RIS K FACTORS" (Microsoft), "Item 1. Busines s."
+/// (3M), "Item 1A. R isk Factors" (Oracle).
+fn titled(words: &str, loosely: bool) -> Regex {
+    let spell = |word: &str| match loosely {
+        true => (word.chars().map(String::from).collect::<Vec<_>>()).join(r"\s?"),
+        false => word.to_string(),
+    };
+    let words: Vec<String> = words.split(' ').map(spell).collect();
+    pattern(&format!(r"(?i)^\s*{}", words.join(r"\s+")))
 }
 
 /// The sections of a 10-K kept as text, each whole: what one year's report is compared
@@ -670,7 +730,8 @@ pub fn kept_text(cache: &Path, accession: &str) -> Option<String> {
 /// `sections` on a 10-K already turned into plain text. The headings are looked for as
 /// they are usually written; only a report where that finds no section at all is searched
 /// for headings written loosely, and only one where those find none either is cut by the
-/// index of its items (see [`under_index`]).
+/// index of its items (see [`under_index`]). A report cut by its headings is read a second
+/// time for the sections it still lacks (see [`read_again`]).
 fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
     let mut found = BTreeMap::new();
     // What the passages are not taken from: the text before the first section, the risk
@@ -723,14 +784,16 @@ fn headings(text: &str, pattern: &Regex) -> Vec<(usize, usize, String)> {
 
 /// Where each section stands under `headings`: its name, and where its body starts and
 /// ends. A section runs to the next heading, the longest of several candidates is the
-/// section, and one of 500 characters or fewer is left out.
+/// section, and one of 500 characters or fewer is left out. Titles are read `loosely` or
+/// not (see [`titled`]).
 fn under_headings(
     text: &str,
     headings: &[(usize, usize, String)],
+    loosely: bool,
 ) -> Vec<(&'static str, usize, usize)> {
     let mut spans = Vec::new();
     for (name, item, title) in SECTIONS {
-        let title = pattern(title);
+        let title = titled(title, loosely);
         let (from, to) = headings
             .iter()
             .enumerate()
@@ -2079,6 +2142,171 @@ pub(crate) mod tests {
         let found = sections(&page, 6_000);
         assert_eq!(found.keys().collect::<Vec<_>>(), ["business"]);
         assert!(found["business"].ends_with("Sales rose."));
+    }
+
+    /// Titles as the kept texts of Microsoft, 3M and Oracle have them: the heading is whole
+    /// and a stray space breaks a word of the title ("B USINESS", "RIS K FACTORS", "Control
+    /// s and Procedures"). The first reading finds the discussion alone; the second finds
+    /// the others by their titles read loosely. The running head of a page ("PART I Item
+    /// 1A") has no mark after its number and is no heading in either reading.
+    #[test]
+    fn a_title_may_have_a_word_broken_by_a_space() {
+        let page = format!(
+            "<p>Item 1. Business 3 Item 1A. Risk Factors 9 Item 7. Management's Discussion 20 \
+             Item 9A. Controls and Procedures 60</p>\
+             <p>PART I ITEM 1. B USINESS GENERAL</p><p>{}</p>\
+             <p>ITEM 1A. RIS K FACTORS</p><p>{}13 PART I Item 1A {}</p>\
+             <p>ITEM 1B. UNRESOLVE D STAFF COMMENTS None.</p>\
+             <h2>ITEM 7. MANAGEMENT'S DISCUSSION AND ANALYSIS</h2><p>{}</p>\
+             <h2>ITEM 7A. MARKET RISK</h2><p>Little.</p>\
+             <p>Item 9A. Control s and Procedures</p><p>{}</p>\
+             <p>Item 9B. Othe r Information None.</p>",
+            "We make software. ".repeat(40),
+            "Demand may fall. ".repeat(20),
+            "Costs may rise. ".repeat(20),
+            "Sales rose. ".repeat(60),
+            "No material weakness was identified. ".repeat(20),
+        );
+        let text = plain_text(&page);
+        let first = under_headings(&text, &headings(&text, &HEADING), false);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, "mdna");
+
+        let found = sections(&page, 6_000);
+        assert_eq!(
+            found.keys().collect::<Vec<_>>(),
+            ["business", "controls", "mdna", "risk_factors"]
+        );
+        assert!(found["business"].starts_with("B USINESS GENERAL We make software."));
+        assert!(found["business"].ends_with("We make software."));
+        assert!(found["risk_factors"].starts_with("RIS K FACTORS Demand may fall."));
+        assert!(found["risk_factors"].contains("13 PART I Item 1A Costs may rise."));
+        assert!(found["risk_factors"].ends_with("Costs may rise."));
+        assert!(found["controls"].starts_with("Control s and Procedures No material"));
+        assert!(found["controls"].ends_with("No material weakness was identified."));
+        // What the first reading found is cut as it was.
+        assert_eq!(found["mdna"], text[first[0].1..first[0].2].trim());
+        assert!(found["mdna"].ends_with("Sales rose."));
+    }
+
+    /// Schlumberger's risk factors open by naming another item: "discussed immediately
+    /// following Item 7A. of this Form 10-K". No word of `LEAD` leads to it, and it ended
+    /// the section after its first sentence. In the second reading a number followed by a
+    /// word in lower case is no heading, and neither is one followed by a figure ("Item
+    /// 5.02", an item of Form 8-K).
+    #[test]
+    fn a_number_before_a_word_in_lower_case_or_a_figure_is_no_heading() {
+        let page = format!(
+            "<p>Item 1. Business.</p><p>{}</p>\
+             <p>Item 1A. Risk Factors.</p><p>The following discussion contains statements \
+             which are discussed immediately following Item 7A. of this Form 10-K and \
+             elsewhere. Our chief retired, as reported on Form 8-K: Item 5.02. Departure of \
+             Directors. {}</p>\
+             <p>Item 1B. Unresolved Staff Comments. None.</p>\
+             <p>Item 7. Management's Discussion and Analysis.</p><p>{}</p>\
+             <p>Item 7A. Market Risk. Little.</p>",
+            "We drill wells. ".repeat(40),
+            "Demand may fall. ".repeat(40),
+            "Sales rose. ".repeat(60),
+        );
+        let found = sections(&page, 6_000);
+        assert_eq!(
+            found.keys().collect::<Vec<_>>(),
+            ["business", "mdna", "risk_factors"]
+        );
+        assert!(found["risk_factors"].starts_with("Risk Factors. The following discussion"));
+        assert!(found["risk_factors"].contains("of this Form 10-K and elsewhere."));
+        assert!(found["risk_factors"].contains("Departure of Directors."));
+        assert!(found["risk_factors"].ends_with("Demand may fall."));
+        assert!(found["business"].ends_with("We drill wells."));
+        assert!(found["mdna"].ends_with("Sales rose."));
+    }
+
+    /// ConocoPhillips puts the business and the properties under one heading, "Items 1 and
+    /// 2. Business and Properties", and names that heading in the note before it. The
+    /// second reading takes it as the heading of Item 1, and of the two candidates the
+    /// longer is the section. An item that only points elsewhere, as Johnson & Johnson's
+    /// risk factors did until 2013, is left out in the second reading as in the first.
+    #[test]
+    fn one_heading_may_stand_over_two_items() {
+        let page = format!(
+            "<p>Items 1 and 2. Business and Properties 1 Item 1A. Risk Factors 20 Item 3. \
+             Legal Proceedings 30 Item 4. Mine Safety Disclosures 31</p>\
+             <p>Items 1 and 2\u{2014}Business and Properties, contain forward-looking \
+             statements. {}</p>\
+             <p>Items 1 and 2. BUSINESS AND PROPERTIES</p><p>{}{}</p>\
+             <p>Item 1A. RISK FACTORS</p><p>Some important factors are set forth in Exhibit 99 \
+             to this report.</p><p>Item 1B. UNRESOLVED STAFF COMMENTS None.</p>\
+             <p>Item 3. LEGAL PROCEEDINGS</p><p>{}</p>\
+             <p>Item 4. MINE SAFETY DISCLOSURES None.</p>",
+            "Such statements are no guarantee. ".repeat(20),
+            "We explore for oil. ".repeat(40),
+            "We hold leases in Alaska. ".repeat(30),
+            "We are a party to claims. ".repeat(30),
+        );
+        let found = sections(&page, 6_000);
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["business", "legal"]);
+        assert!(found["business"].starts_with("BUSINESS AND PROPERTIES We explore for oil."));
+        assert!(found["business"].ends_with("We hold leases in Alaska."));
+        assert!(found["legal"].ends_with("We are a party to claims."));
+    }
+
+    /// Verizon's report for 2015 and Honeywell's for 2011: some headings are whole and in
+    /// others a stray space breaks the word ("I tem 1A."). The first reading cuts by the
+    /// whole ones, and what it found stays as it was cut: the business still runs on to the
+    /// next whole heading. The second reading finds the sections under the broken headings,
+    /// and each ends at the next heading of either kind.
+    #[test]
+    fn a_broken_item_word_is_read_where_other_headings_are_whole() {
+        let page = format!(
+            "<p>PART I Item 1. Business</p><p>{}</p>\
+             <p>I tem 1A. Risk Factors</p><p>{}</p>\
+             <p>I tem 1B. Unresolved Staff Comments None.</p>\
+             <p>It em 3. Legal Proceedings</p><p>{}</p>\
+             <p>Ite m 4. Mine Safety Disclosures None.</p>\
+             <p>PART II Item 5. Market for Common Equity</p><p>Our stock is listed.</p>\
+             <p>I tem 7. Management's Discussion and Analysis</p><p>{}</p>\
+             <p>I tem 7A. Market Risk Little.</p>",
+            "We run a network. ".repeat(40),
+            "Demand may fall. ".repeat(40),
+            "We are a party to claims. ".repeat(30),
+            "Sales rose. ".repeat(60),
+        );
+        let found = sections(&page, 6_000);
+        assert_eq!(
+            found.keys().collect::<Vec<_>>(),
+            ["business", "legal", "mdna", "risk_factors"]
+        );
+        assert!(found["risk_factors"].starts_with("Risk Factors Demand may fall."));
+        assert!(found["risk_factors"].ends_with("Demand may fall."));
+        assert!(found["legal"].starts_with("Legal Proceedings We are a party to claims."));
+        assert!(found["legal"].ends_with("We are a party to claims."));
+        assert!(found["mdna"].ends_with("Sales rose."));
+        assert!(found["business"].starts_with("Business We run a network."));
+        assert!(found["business"].ends_with("Mine Safety Disclosures None. PART II"));
+    }
+
+    /// Honeywell's report for 2010 is read by its loose headings, and its business was left
+    /// out for its title, "B usiness". Such a report is read again too, with the headings
+    /// the loose reading found.
+    #[test]
+    fn a_report_read_by_loose_headings_is_read_again_too() {
+        let page = format!(
+            "<p>P ART I. Item 1. B usiness</p><p>{}</p><p>I tem 1A. Risk Factors</p><p>{}</p>\
+             <p>I tem 1B. Unresolved Staff Comments</p><p>None.</p>",
+            "We make thermostats. ".repeat(40),
+            "Demand may fall. ".repeat(40),
+        );
+        let text = plain_text(&page);
+        assert!(under_headings(&text, &headings(&text, &HEADING), false).is_empty());
+        let found = sections(&page, 6_000);
+        assert_eq!(
+            found.keys().collect::<Vec<_>>(),
+            ["business", "risk_factors"]
+        );
+        assert!(found["business"].starts_with("B usiness We make thermostats."));
+        assert!(found["business"].ends_with("We make thermostats."));
+        assert!(found["risk_factors"].ends_with("Demand may fall."));
     }
 
     /// A report with a number at the foot of each page and an index of its items on the
