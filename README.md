@@ -121,6 +121,7 @@ cargo run -p trade-server --bin trade -- research --root /tmp/edgar --model-url 
 - 专家只读最新一份年报。最新财报对应的年报没有原文时,不拿更早的年报顶替,`data_gaps` 里记 `X:no_filing_text`。
 - 年报的各节按「Item N.」标题切。一节都切不出来时,再按松写的标题找(编号后没有标点、「Item」被空格拆开);还没有,就按年报末尾的条目索引和页脚页码切(Intel、McDonald's、Honeywell 近年的年报没有 Item 标题)。按索引切时,标题不在索引所指的那一页上,这一节就不切。
 - `read-check` 还能读别的公司的年报:`trade texts --root /tmp/validation --filings fixtures/validation_filings.jsonl` 只取清单上的 10-K(每份配同一家公司几年前后的一份作对照),不取价格和财务数字;然后 `trade read-check --root /tmp/validation --reports 200 --specialist footnote_forensics`。和 `trade data` 一样要先设 `SEC_CONTACT`。
+- 标注有三条命令:`trade label-sheet --root DIR --sheet PATH` 把还没人判过的(记录,事项)写成一张表(不写是谁报出的),`trade label-enter --root DIR --sheet PATH --answers FILE --by 谁` 把答案写进 `fixtures/reading_labels.jsonl`(记下谁、什么时候、判的是哪段文本),`trade label-check --root DIR` 核对标注判过的文本有没有变。文本变了的标注在 `read-check` 里不再计分,并列在 `stale_labels` 里
 
 ## 失败场景
 

@@ -1026,11 +1026,29 @@ const TRIGGERS: [&str; 5] = [
     r"(?i)\brestat(?:e|ed|ing|ement)s?\b|correction\s+of\s+(?:an?\s+|the\s+)?(?:immaterial\s+)?(?:errors?|misstatements?)",
     r"(?i)bill[\s-]+and[\s-]+hold",
 ];
+/// What each of [`TRIGGERS`] is searched for, by the name the footnote specialist's rules
+/// give the item.
+pub const SEARCHED_FOR: [&str; 5] = [
+    "going concern",
+    "sec investigation",
+    "material weakness",
+    "restatement",
+    "bill-and-hold",
+];
 const SEC: usize = 1;
 const WEAKNESS: usize = 2;
 const RESTATED: usize = 3;
 static TRIGGER: LazyLock<Vec<Regex>> =
     LazyLock::new(|| TRIGGERS.iter().map(|words| pattern(words)).collect());
+
+/// Where the words `item` is searched by stand in `text`, for showing a person what to
+/// look at. None for an item that is not searched for.
+pub fn trigger_words(item: &str, text: &str) -> Vec<Range<usize>> {
+    let kind = SEARCHED_FOR.iter().position(|name| *name == item);
+    kind.map_or(Vec::new(), |kind| {
+        (TRIGGER[kind].find_iter(text).map(|found| found.range())).collect()
+    })
+}
 /// What the SEC is named for when it acts on a company. Every 10-K names the SEC as the
 /// place it is filed with.
 static SEC_ACTS: LazyLock<Regex> = LazyLock::new(|| {
@@ -2233,5 +2251,20 @@ pub(crate) mod tests {
         assert_eq!(entry("9b").pages, [(69, 69)]);
         assert_eq!(entry("16").pages, [(122, 122)]);
         assert!(index("Item 1. Business. Item 1A. Risk Factors. Item 7. Discussion.").is_none());
+    }
+
+    /// A sheet for a person marks the words an item is searched by, where they stand.
+    #[test]
+    fn the_words_an_item_is_searched_by_are_found_where_they_stand() {
+        let text = "The SEC issued a formal order. Our sec filings are current. \
+                    Prior periods were restated.";
+        let found = |item: &str| -> Vec<&str> {
+            let words = trigger_words(item, text);
+            words.into_iter().map(|at| &text[at]).collect()
+        };
+        assert_eq!(found("sec investigation"), ["SEC"]);
+        assert_eq!(found("restatement"), ["restated"]);
+        assert!(found("going concern").is_empty() && found("pricing power").is_empty());
+        assert_eq!(SEARCHED_FOR.len(), TRIGGERS.len());
     }
 }

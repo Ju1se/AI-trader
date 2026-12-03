@@ -358,6 +358,21 @@ fn count(
     seen.quant_industry_cap_breaches += usize::from(by_industry.values().any(|w| *w > cap + 1e-9));
 }
 
+/// The time now, in UTC to the second, as the ledger and the labels write it.
+pub fn now_utc() -> Result<String, String> {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs() as i64;
+    Ok(format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        date_of_day(seconds.div_euclid(86_400)),
+        seconds.rem_euclid(86_400) / 3_600,
+        seconds.rem_euclid(3_600) / 60,
+        seconds.rem_euclid(60)
+    ))
+}
+
 /// Append one run to `<root>/experiments.jsonl` and say which trial it is: how many runs of
 /// this kind there have been on exactly this data, this one included. The data and the
 /// strategy are identified by their SHA-256, the code by its commit.
@@ -385,19 +400,8 @@ pub fn record(root: &Path, repo: &Path, kind: &str, headline: Value) -> Result<u
         .map_or("unknown".into(), |out| {
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         });
-    let seconds = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_secs() as i64;
-    let at = format!(
-        "{}T{:02}:{:02}:{:02}Z",
-        date_of_day(seconds.div_euclid(86_400)),
-        seconds.rem_euclid(86_400) / 3_600,
-        seconds.rem_euclid(3_600) / 60,
-        seconds.rem_euclid(60)
-    );
     let line = json!({
-        "at": at, "kind": kind, "trial": trial, "commit": commit,
+        "at": now_utc()?, "kind": kind, "trial": trial, "commit": commit,
         "data_sha256": data, "strategy_sha256": strategy, "headline": headline,
     });
     let mut text = earlier;

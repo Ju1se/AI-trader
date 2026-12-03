@@ -3,7 +3,8 @@
 //!
 //! A label is for one record and one item: does this section state that about the company?
 //! Labels are pooled: whatever any reader reports is labelled once, by a person, in
-//! `fixtures/reading_labels.jsonl` (record, item, true or false; no text from the filing).
+//! `fixtures/reading_labels.jsonl` (see [`crate::labels`]). A label made on another text
+//! than its record has now counts for nothing and is listed.
 //! Precision is over the labelled pairs a reader reports. Recall is counted by report: a
 //! report has an item when a section of it is labelled as stating it, whichever reader
 //! found it, and a reader found it by reporting the item in such a section. A reader is
@@ -14,12 +15,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
 
-use serde::Deserialize;
 use serde_json::{Value, json};
 use trade_adapters::FixtureMarket;
 use trade_core::{PASSAGES, UntrustedFiling, sha256_hex};
 use trade_research::{FootnoteForensicsWorker, Reading, Specialists};
 
+use crate::labels::{Texts, held};
 use crate::reader::{Ask, ReadStats, ReaderModel};
 
 /// How many reports are read: every one a rule flags, then a fixed sample up to this.
@@ -28,27 +29,6 @@ const REPORTS: usize = 40;
 const ENOUGH: usize = 10;
 /// The bar a model must clear, fixed before any model was measured.
 const BAR: f64 = 0.8;
-
-#[derive(Debug, Deserialize)]
-struct Label {
-    record_id: String,
-    item: String,
-    stated: bool,
-}
-
-/// The labels so far, by (record, item). No file yet means none.
-fn labels(path: &Path) -> Result<BTreeMap<(String, String), bool>, String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Ok(BTreeMap::new());
-    };
-    let rows = text.lines().filter(|l| !l.trim().is_empty());
-    rows.map(|line| {
-        let label: Label =
-            serde_json::from_str(line).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(((label.record_id, label.item), label.stated))
-    })
-    .collect()
-}
 
 /// What to read. By default the sample every reader so far was measured on.
 #[derive(Debug, Clone, Copy)]
@@ -76,7 +56,7 @@ impl Default for Scope<'_> {
 /// The reports to read: those whose sections state anything that went wrong by the
 /// keywords, or say internal control was "not effective", then others in a fixed order
 /// until there are `limit`.
-fn choose<'a>(
+pub(crate) fn choose<'a>(
     reports: &'a [Vec<UntrustedFiling>],
     specialists: &Specialists,
     limit: usize,
@@ -221,7 +201,7 @@ pub async fn read_check(
     }
     let reports = market.reports(official)?;
     let (chosen, flagged) = choose(&reports, specialists, scope.reports);
-    let labelled = labels(labels_path)?;
+    let (labelled, stale) = held(labels_path, &Texts::of(&reports))?;
     let class_of = classes(specialists, wanted);
     let (mut keywords, mut model) = (Pairs::new(), Pairs::new());
     let mut asked = Vec::new();
@@ -331,6 +311,7 @@ pub async fn read_check(
         "reports": chosen.len(),
         "flagged_reports": flagged,
         "labels": labelled.len(),
+        "stale_labels": stale.iter().map(|(r, i)| json!({"record_id": r, "item": i})).collect::<Vec<_>>(),
         "recall_counted_by": "report",
         "read": if scope.passages { "passages" } else { "sections" },
         "pairs": pairs,
