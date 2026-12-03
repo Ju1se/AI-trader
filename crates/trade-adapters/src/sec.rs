@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -129,8 +129,8 @@ impl SecClient {
     /// and the document is fetched again.
     pub async fn report_text(&self, cik: u64, filing: &AnnualFiling) -> Result<String, String> {
         let kept = self.cache.join(format!("{}.txt", filing.accession));
-        if let Ok(text) = std::fs::read_to_string(&kept) {
-            return Ok(printable(&text));
+        if let Some(text) = kept_text(&self.cache, &filing.accession) {
+            return Ok(text);
         }
         let (folder, name) = (
             filing.accession.replace('-', ""),
@@ -637,11 +637,10 @@ pub fn sections(document: &str, limit: usize) -> BTreeMap<String, String> {
     sections_of_text(&plain_text(document), limit)
 }
 
-/// `sections` on a 10-K already turned into plain text. The headings are looked for as
-/// they are usually written; only a report where that finds no section at all is searched
-/// for headings written loosely, and only one where those find none either is cut by the
-/// index of its items (see [`under_index`]).
-fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
+/// Where each section of a report's text lies, by its name. Three ways are tried, the next
+/// only when the one before finds no section at all: the usual headings, headings written
+/// loosely, and the report's own index of items with the numbers at the feet of its pages.
+fn spans(text: &str) -> Vec<(&'static str, usize, usize)> {
     let mut spans = under_headings(text, &headings(text, &HEADING));
     if spans.is_empty() {
         spans = under_headings(text, &headings(text, &LOOSE_HEADING));
@@ -649,12 +648,36 @@ fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
     if spans.is_empty() {
         spans = under_index(text);
     }
+    spans
+}
+
+/// The sections of a 10-K kept as text, each whole: what one year's report is compared
+/// with the year before's by. A specialist is sent the opening of each (see [`sections`]).
+pub fn whole_sections(text: &str) -> BTreeMap<String, String> {
+    let whole = |(name, from, to): (&str, usize, usize)| {
+        (name.to_string(), text[from..to].trim().to_string())
+    };
+    spans(text).into_iter().map(whole).collect()
+}
+
+/// The text of a 10-K as a data folder keeps it under `raw/sec`, by its accession number;
+/// none when the folder has not kept it.
+pub fn kept_text(cache: &Path, accession: &str) -> Option<String> {
+    let kept = std::fs::read_to_string(cache.join(format!("{accession}.txt"))).ok();
+    kept.map(|text| printable(&text))
+}
+
+/// `sections` on a 10-K already turned into plain text. The headings are looked for as
+/// they are usually written; only a report where that finds no section at all is searched
+/// for headings written loosely, and only one where those find none either is cut by the
+/// index of its items (see [`under_index`]).
+fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
     let mut found = BTreeMap::new();
     // What the passages are not taken from: the text before the first section, the risk
     // factors, and the part of every other section that is sent as it is.
     let mut read_already = Vec::new();
     let mut risk = None;
-    for (name, from, to) in spans {
+    for (name, from, to) in spans(text) {
         let body = &text[from..to];
         let long = LONG_SECTIONS.contains(&name);
         let limit = if long { 2 * limit } else { limit };
