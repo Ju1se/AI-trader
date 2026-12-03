@@ -710,6 +710,50 @@ async fn a_research_task_delivers_a_report_and_writes_nothing() {
     );
 }
 
+/// A company whose latest report has no text is not judged by the report before it: the
+/// research cites no text for it and says the text is missing.
+#[tokio::test]
+async fn research_does_not_read_last_years_report_for_this_years() {
+    // The only text MSFT_QUAL has becomes the report of the year before its latest accounts.
+    let root = common::root();
+    let raw = std::fs::read_to_string(root.join("fixtures/market.json")).unwrap();
+    let mut data: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let texts = data["filings"].as_array_mut().unwrap();
+    let text = (texts.iter_mut())
+        .find(|f| f["record_id"] == "FIL-MSFT-10K-2026")
+        .unwrap();
+    text["period_end"] = "2024-12-31".into();
+    text["filing_date"] = "2025-02-15".into();
+    let market = trade_adapters::FixtureMarket::parse(&data.to_string()).unwrap();
+    let h = trade_server::Harness::new(
+        trade_store::Store::connect(":memory:").await.unwrap(),
+        market,
+        PaperBroker::new(PAPER_BROKER_KEY),
+        Some(PAPER_BROKER_KEY.to_string()),
+        trade_server::Strategy::load(root.join("config/strategy.toml")).unwrap(),
+        trade_server::load_task_types(root.join("config/task_types")).unwrap(),
+    )
+    .await
+    .unwrap();
+    let report = |manifest: Step| match manifest {
+        Step::Delivered(manifest) => manifest.report.unwrap(),
+        other => panic!("research was not delivered: {other:?}"),
+    };
+
+    // While last year's accounts are the latest, their report is read...
+    let before = common::start_research(&h, "2026-01-15").await;
+    let before = report(h.advance(&before).await.unwrap());
+    assert!(before.citations.iter().any(|r| r == "FIL-MSFT-10K-2026"));
+    let gap = "MSFT_QUAL:no_filing_text".to_string();
+    assert!(!before.data_gaps.contains(&gap), "{:?}", before.data_gaps);
+    // ...and once this year's are filed, it is not, and the report says what it lacks.
+    let after = common::start_research(&h, "2026-02-10").await;
+    let after = report(h.advance(&after).await.unwrap());
+    assert!(after.conclusions.iter().any(|c| c.ticker == "MSFT_QUAL"));
+    assert!(!after.citations.iter().any(|r| r == "FIL-MSFT-10K-2026"));
+    assert!(after.data_gaps.contains(&gap), "{:?}", after.data_gaps);
+}
+
 /// The verifier reads where each cited filing came from itself. A filing from a source the
 /// strategy does not name fails, and with no source named nothing counts as official.
 #[tokio::test]
