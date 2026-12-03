@@ -117,6 +117,7 @@ cargo run -p trade-server --bin trade -- research --root /tmp/edgar --model-url 
 - 阅读的一方不是能调用的服务时(一个人,或者一个 agent),用 `--reader-replies 目录` 代替 `--model-url`:每个提示写成 `<键>.prompt.txt` 留在目录里,这次读取先等着;有人把回答写成同名的 `<键>.reply.json` 之后,再跑一次就会读进来,照样核对原句、进缓存。
 - 模型服务能同时回答几个请求时(Ollama 设了 `OLLAMA_NUM_PARALLEL`,或者云端接口),加 `--reader-concurrency N` 一次发 N 个。读出的结果和一个一个读相同;N 不要超过服务能同时处理的路数,多出来的请求会在那边排队。
 - 换模型之前先量:`trade read-check --root /tmp/edgar [--model-url ... --reader-model M]` 用关键词和模型各读 40 份年报,和 `fixtures/reading_labels.jsonl` 的人工标注比准确率和召回,并列出没标过的。
+- 年报里没有发给专家的部分(审计报告、财务报表附注、各节截断之后的正文)按触发词搜过,搜到的段落存成这份年报的 `passages` 一节。它在研究里不计入、不引用;`trade read-check --passages` 单独量模型读这些段落读得准不准(只为 footnote_forensics,只读负面事项),过线之前不用。
 - `read-check` 还能读别的公司的年报:`trade texts --root /tmp/validation --filings fixtures/validation_filings.jsonl` 只取清单上的 10-K(每份配同一家公司几年前后的一份作对照),不取价格和财务数字;然后 `trade read-check --root /tmp/validation --reports 200 --specialist footnote_forensics`。和 `trade data` 一样要先设 `SEC_CONTACT`。
 
 ## 失败场景
