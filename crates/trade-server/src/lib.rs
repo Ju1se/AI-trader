@@ -7,6 +7,7 @@ pub mod api;
 pub mod config;
 pub mod data;
 pub mod evaluate;
+pub mod labels;
 pub mod readcheck;
 pub mod reader;
 pub mod tools;

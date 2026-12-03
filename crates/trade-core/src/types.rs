@@ -315,6 +315,12 @@ impl UntrustedFiling {
         )
     }
 
+    /// The text as it was filed, for a person to read on a label sheet and for telling one
+    /// text from another. Never for a prompt: a model is sent [`Self::to_xml_envelope`].
+    pub fn as_written(&self) -> &str {
+        &self.content
+    }
+
     /// Whether the text states `term`, case-insensitively: it occurs at least once with
     /// neither a negation nor a mere possibility among the five words before it in the same
     /// sentence. "No material weakness was identified" states none, and nor does the

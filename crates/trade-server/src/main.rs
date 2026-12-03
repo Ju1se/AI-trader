@@ -4,7 +4,9 @@
 //! [--model NAME] [--reader-model NAME] [--reader-replies DIR] [--reader-concurrency N]
 //! [--reports N] [--specialist NAME] [--passages] [--approve-as NAME]`, `trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N]
 //! [--text-years N] [--positions N] [--refresh]`, `trade forward --root DIR` with the options
-//! of `data` and of `research`, and `trade texts --root DIR --filings FILE`.
+//! of `data` and of `research`, `trade texts --root DIR --filings FILE`, and `trade
+//! <label-sheet|label-enter|label-check> --root DIR [--sheet PATH] [--first-row N]
+//! [--answers FILE] [--by NAME] [--revise] [--pin]`.
 //!
 //! `serve` and `agent` use a model behind an OpenAI-compatible API when `--model-url` and
 //! `--model` are given (or `AITRADER_MODEL_URL` and `AITRADER_MODEL`; `AITRADER_MODEL_API_KEY`
@@ -75,6 +77,18 @@
 //! `texts` builds a folder with only the text of the 10-Ks listed in FILE (one JSON object a
 //! line, with `cik` and `accession`), each with a report of the same company some years
 //! away. It is for `read-check` on reports of companies the strategy does not trade.
+//!
+//! `label-sheet --sheet PATH` takes the options of `read-check` and writes what nobody has
+//! judged yet as a sheet for a person, `PATH.md`, with its rows in `PATH.json`: the pairs a
+//! reader reports and, with `--passages`, every item whose words are in a report's
+//! passages, so that those are judged before a model reads them. The sheet shows the text
+//! and what each item means, not who reported a pair. Rows are numbered from `--first-row`.
+//! `label-enter --sheet PATH --answers FILE --by NAME` writes the answers (`144,是` a line,
+//! or the sheet itself filled in) to `fixtures/reading_labels.jsonl`, each with who gave
+//! it, when, and the text it judged; an answer against a label there is needs `--revise`.
+//! `label-check` says where the labels stand against the texts of `--root`: a label whose
+//! record has another text now counts for nothing in `read-check`. `--pin` gives the labels
+//! that name no text the text their record has in this folder.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -93,6 +107,7 @@ use trade_server::agent::{ModelPrice, OBSERVATION, REPLY};
 use trade_server::api::step_view;
 use trade_server::data::{BENCHMARK, DEFAULT_TICKERS, DataArgs, TextArgs, build_root, build_texts};
 use trade_server::evaluate::{evaluate, record};
+use trade_server::labels::{self, Row, Texts};
 use trade_server::readcheck::{Scope, read_check};
 use trade_server::reader::{ReaderModel, ReadingCache};
 use trade_server::track::{latest_line, track};
@@ -108,7 +123,10 @@ const USAGE: &str = "usage: trade <serve|agent|backtest|evaluate|research|track|
     trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N] [--text-years N] \
     [--positions N] [--refresh]\n       \
     trade forward --root DIR [the options of data and of research]\n       \
-    trade texts --root DIR --filings FILE";
+    trade texts --root DIR --filings FILE\n       \
+    trade label-sheet --root DIR --sheet PATH [--first-row N] [the options of read-check]\n       \
+    trade label-enter --root DIR --sheet PATH --answers FILE --by NAME [--revise]\n       \
+    trade label-check --root DIR [--pin]";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -145,6 +163,17 @@ struct Args {
     specialist: Option<String>,
     /// `read-check`: the passages found by search, instead of the sections.
     passages: bool,
+    /// `label-sheet`, `label-enter`: the sheet, as the path its two files share.
+    sheet: Option<PathBuf>,
+    /// `label-sheet`: the number of the sheet's first row.
+    first_row: usize,
+    /// `label-enter`: the file with the answers, who gave them, and whether an answer may
+    /// go against a label there is.
+    answers: Option<PathBuf>,
+    by: Option<String>,
+    revise: bool,
+    /// `label-check`: give the labels that name no text the text their record has now.
+    pin: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -174,6 +203,12 @@ fn parse_args() -> Result<Args> {
         reports: None,
         specialist: None,
         passages: false,
+        sheet: None,
+        first_row: 1,
+        answers: None,
+        by: None,
+        revise: false,
+        pin: false,
     };
     let mut root = None;
     while let Some(flag) = args.next() {
@@ -193,7 +228,15 @@ fn parse_args() -> Result<Args> {
             parsed.auto_advance = true;
             continue;
         }
-        const FLAGS: [&str; 17] = [
+        if flag == "--revise" {
+            parsed.revise = true;
+            continue;
+        }
+        if flag == "--pin" {
+            parsed.pin = true;
+            continue;
+        }
+        const FLAGS: [&str; 21] = [
             "--db",
             "--as-of",
             "--root",
@@ -211,6 +254,10 @@ fn parse_args() -> Result<Args> {
             "--filings",
             "--reports",
             "--specialist",
+            "--sheet",
+            "--first-row",
+            "--answers",
+            "--by",
         ];
         if !FLAGS.contains(&flag.as_str()) {
             return Err(format!("unknown flag {flag:?}; {USAGE}").into());
@@ -245,6 +292,12 @@ fn parse_args() -> Result<Args> {
                 parsed.reports = Some(value.parse().map_err(|_| "--reports needs a number")?)
             }
             "--specialist" => parsed.specialist = Some(value),
+            "--sheet" => parsed.sheet = Some(PathBuf::from(value)),
+            "--first-row" => {
+                parsed.first_row = value.parse().map_err(|_| "--first-row needs a number")?
+            }
+            "--answers" => parsed.answers = Some(PathBuf::from(value)),
+            "--by" => parsed.by = Some(value),
             _ => parsed.approve_as = Some(value),
         }
     }
@@ -433,9 +486,10 @@ async fn open(args: &Args) -> Result<Harness> {
         h = h.with_agent(agent);
     }
     if let Some(name) = &args.reader_model {
-        let reads = ["serve", "research", "read-check", "forward"];
+        let reads = ["serve", "research", "read-check", "forward", "label-sheet"];
         if !reads.contains(&args.command.as_str()) {
-            return Err("--reader-model is for serve, research, read-check and forward".into());
+            let reads = "serve, research, read-check, label-sheet and forward";
+            return Err(format!("--reader-model is for {reads}").into());
         }
         // A reader answered from a folder is never called: any address will do.
         let url = match (&args.model_url, &args.reader_replies) {
@@ -599,6 +653,79 @@ async fn research(
     Ok(out)
 }
 
+/// Where the labels are kept, in the repository.
+const LABELS: &str = "fixtures/reading_labels.jsonl";
+
+/// What `read-check` reads, and so what `label-sheet` lists, as the command line asks.
+fn scope(args: &Args) -> Scope<'_> {
+    Scope {
+        reports: args.reports.unwrap_or(Scope::default().reports),
+        specialist: args.specialist.as_deref(),
+        passages: args.passages,
+    }
+}
+
+/// `trade label-sheet`, `label-enter` and `label-check`: a sheet of what nobody has judged
+/// yet, the answers to one written to the label file, and where the labels stand against
+/// the texts of the folder.
+async fn label(h: &Harness, args: &Args) -> Result<serde_json::Value> {
+    let (labels, s) = (repository().join(LABELS), &h.strategy);
+    let official = &s.research.official_sources;
+    let reports = h.market.reports(official)?;
+    let texts = Texts::of(&reports);
+    if args.command == "label-check" {
+        return Ok(labels::check(&labels, &texts, args.pin)?);
+    }
+    let sheet = (args.sheet.as_ref()).ok_or("--sheet is needed: the path of the sheet")?;
+    let (page, index) = (sheet.with_extension("md"), sheet.with_extension("json"));
+    if args.command == "label-enter" {
+        let answers = (args.answers.as_ref()).ok_or("label-enter needs --answers: a file")?;
+        let by = (args.by.as_deref()).ok_or("label-enter needs --by: who gave the answers")?;
+        let rows: Vec<Row> = serde_json::from_str(&std::fs::read_to_string(&index)?)?;
+        let answers = std::fs::read_to_string(answers)?;
+        return Ok(labels::enter(
+            &labels,
+            &texts,
+            &rows,
+            &answers,
+            by,
+            args.revise,
+        )?);
+    }
+    // A sheet may hold a person's answers: it is never written over.
+    if let Some(there) = [&page, &index].into_iter().find(|path| path.exists()) {
+        return Err(format!("{} is there already", there.display()).into());
+    }
+    let (specialists, reader) = (&s.specialists, h.reader.as_ref());
+    let pairs = labels::to_judge(
+        &h.market,
+        specialists,
+        official,
+        &labels,
+        reader,
+        scope(args),
+    )
+    .await?;
+    let names = labels::company_names(&args.root);
+    let (text, rows) = labels::sheet(
+        &pairs,
+        &texts,
+        &specialists.meanings,
+        &names,
+        args.first_row,
+    );
+    let mut by_item: BTreeMap<&str, usize> = BTreeMap::new();
+    for row in &rows {
+        *by_item.entry(row.item.as_str()).or_default() += 1;
+    }
+    std::fs::write(&page, text)?;
+    std::fs::write(&index, serde_json::to_string_pretty(&rows)?)?;
+    Ok(json!({
+        "sheet": page, "index": index, "rows": rows.len(), "by_item": by_item,
+        "first_row": rows.first().map(|row| row.n), "last_row": rows.last().map(|row| row.n),
+    }))
+}
+
 /// `trade forward`: one period of the forward record, start to finish. The data is brought
 /// up to the last day that has closed; that day is researched and written to the ledger,
 /// once; and every record so far is settled against the prices kept since.
@@ -684,15 +811,12 @@ async fn run() -> Result<()> {
             let cost = s.backtest.one_way_cost.as_ratio();
             track(root, &s.track.horizons_days, cost, BENCHMARK)?
         }
+        "label-sheet" | "label-enter" | "label-check" => label(&h, &args).await?,
         "read-check" => {
-            let labels = repository().join("fixtures/reading_labels.jsonl");
+            let labels = repository().join(LABELS);
             let official = &s.research.official_sources;
             let (specialists, reader) = (&s.specialists, h.reader.as_ref());
-            let scope = Scope {
-                reports: args.reports.unwrap_or(Scope::default().reports),
-                specialist: args.specialist.as_deref(),
-                passages: args.passages,
-            };
+            let scope = scope(&args);
             let mut out =
                 read_check(&h.market, specialists, official, &labels, reader, scope).await?;
             let headline = json!({

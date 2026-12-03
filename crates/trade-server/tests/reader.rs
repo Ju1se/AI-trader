@@ -9,6 +9,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,9 +18,10 @@ use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
-use trade_adapters::{ChatModel, FixtureMarket, PaperBroker};
+use trade_adapters::{ChatModel, FixtureMarket, PaperBroker, SEARCHED_FOR};
 use trade_core::{DeliveryManifest, ReaderKind, TaskId, UsdCents};
 use trade_server::agent::ModelPrice;
+use trade_server::labels::{Texts, enter, sheet, to_judge};
 use trade_server::readcheck::{Scope, read_check};
 use trade_server::reader::{ReaderModel, ReadingCache};
 use trade_server::{Harness, PAPER_BROKER_KEY, REBALANCE, RESEARCH, Step, load_task_types};
@@ -679,4 +681,111 @@ async fn read_check_reads_the_passages_apart_from_the_sections() {
     let refused = read_check(&market, &s.specialists, official, &labels, None, moat).await;
     assert!(refused.unwrap_err().contains("footnote_forensics alone"));
     std::fs::remove_file(&labels).unwrap();
+}
+
+/// A sheet lists what nobody has judged. Of searched passages that is every item whose
+/// words are in them, before any model reads them; a pair that has a label is not asked
+/// again; and when the text under a label changes, the label is left out of the score,
+/// named, and the pair is back on the sheet.
+#[tokio::test]
+async fn a_sheet_lists_what_nobody_has_judged_and_what_was_judged_on_another_text() {
+    let h = common::harness().await;
+    let raw = std::fs::read_to_string(common::root().join("fixtures/market.json")).unwrap();
+    let with_passages = |content: String| {
+        let mut market: Value = serde_json::from_str(&raw).unwrap();
+        let filings = market["filings"].as_array_mut().unwrap();
+        let mut passages = (filings.iter())
+            .find(|f| f["record_id"] == "FIL-CAT-10K-2026")
+            .unwrap()
+            .clone();
+        passages["record_id"] = json!("FIL-CAT-10K-2026:passages");
+        passages["section"] = json!("passages");
+        passages["content"] = json!(content);
+        filings.push(passages);
+        FixtureMarket::parse(&market.to_string()).unwrap()
+    };
+    let market = with_passages(format!("{SUBPOENA} [...] {DOUBT}"));
+    let labels = std::env::temp_dir().join(format!("labels-s-{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&labels);
+    let (s, official) = (&h.strategy, &h.strategy.research.official_sources);
+    let searched = Scope {
+        passages: true,
+        ..Scope::default()
+    };
+    let passages = "FIL-CAT-10K-2026:passages".to_string();
+    let pair = |item: &str| (passages.clone(), item.to_string());
+
+    // The items a report is searched for are the footnote specialist's own.
+    let vetoes = &s.specialists.footnote_forensics.filings.negative;
+    assert!(
+        SEARCHED_FOR
+            .iter()
+            .all(|item| vetoes.iter().any(|v| v == item))
+    );
+
+    // Both items are to be judged, though the keywords report one and no model has read.
+    let pairs = unjudged(&market, s, &labels, searched).await;
+    assert_eq!(pairs, [pair("going concern"), pair("sec investigation")]);
+
+    // One answered: the other is left, and the label is in the score.
+    let reports = market.reports(official).unwrap();
+    let texts = Texts::of(&reports);
+    let (page, rows) = sheet(&pairs, &texts, &s.specialists.meanings, &BTreeMap::new(), 1);
+    assert!(page.contains("**going concern**") && !page.contains("keywords"));
+    enter(&labels, &texts, &rows, "1,是", "a person", false).unwrap();
+    let pairs = unjudged(&market, s, &labels, searched).await;
+    assert_eq!(pairs, [pair("sec investigation")]);
+    let out = read_check(&market, &s.specialists, official, &labels, None, searched)
+        .await
+        .unwrap();
+    assert_eq!(
+        (&out["labels"], &out["stale_labels"]),
+        (&json!(1), &json!([]))
+    );
+    assert_eq!(
+        out["readers"]["keywords"]["vetoing_negative"]["true_in_pool"],
+        1
+    );
+
+    // The passages are searched anew and come out otherwise: the label judged another text.
+    let market = with_passages(format!("{DOUBT} [...] {SUBPOENA}"));
+    let out = read_check(&market, &s.specialists, official, &labels, None, searched)
+        .await
+        .unwrap();
+    assert_eq!(out["labels"], 0);
+    assert_eq!(
+        out["stale_labels"],
+        json!([{"record_id": passages, "item": "going concern"}])
+    );
+    assert_eq!(
+        out["readers"]["keywords"]["vetoing_negative"]["true_in_pool"],
+        0
+    );
+    let pairs = unjudged(&market, s, &labels, searched).await;
+    assert_eq!(pairs, [pair("going concern"), pair("sec investigation")]);
+
+    // The sections: what the keywords report and nobody has judged, a row for each.
+    let sections = Scope::default();
+    let pairs = unjudged(&market, s, &labels, sections).await;
+    assert!(
+        !pairs.is_empty()
+            && pairs
+                .iter()
+                .all(|(record, _)| !record.ends_with(":passages"))
+    );
+    assert!(pairs.contains(&("FIL-TRAP-10K-2024".to_string(), "bill-and-hold".to_string())));
+    std::fs::remove_file(&labels).unwrap();
+}
+
+/// The pairs a sheet would list.
+async fn unjudged(
+    market: &FixtureMarket,
+    s: &trade_server::Strategy,
+    labels: &std::path::Path,
+    scope: Scope<'_>,
+) -> Vec<(String, String)> {
+    let official = &s.research.official_sources;
+    to_judge(market, &s.specialists, official, labels, None, scope)
+        .await
+        .unwrap()
 }
