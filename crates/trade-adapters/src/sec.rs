@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use regex::Regex;
 use serde_json::Value;
-use trade_core::day_number;
+use trade_core::{PASSAGES, day_number};
 
 /// The `source` of every text taken from a 10-K.
 pub const SOURCE_10K: &str = "SEC_EDGAR_10K";
@@ -619,7 +619,8 @@ fn printable(text: &str) -> String {
 /// The business, risk-factor, legal-proceedings, management-discussion and controls sections
 /// of a 10-K as plain text, each cut to `limit` characters (controls and legal proceedings
 /// to twice that). A section that cannot be found, or that only points elsewhere ("see
-/// Note 12"), is left out.
+/// Note 12"), is left out. With them, under the name `passages`, come the passages from the
+/// rest of the report that may state what a report is vetoed for (see [`passages`]).
 ///
 /// A section runs from its heading to the next item heading. The table of contents repeats
 /// every heading, so of several candidates the longest is the section itself.
@@ -641,25 +642,175 @@ fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
         })
         .collect();
     let mut found = BTreeMap::new();
+    // What the passages are not taken from: the text before the first section, the risk
+    // factors, and the part of every other section that is sent as it is.
+    let mut read_already = Vec::new();
     for (name, item, title) in SECTIONS {
         let title = pattern(title);
-        let best = headings
+        let (from, to) = headings
             .iter()
             .enumerate()
             .filter(|(_, (_, end, which))| which == item && title.is_match(&text[*end..]))
-            .map(|(k, (_, end, _))| {
-                let stop = headings.get(k + 1).map_or(text.len(), |next| next.0);
-                &text[*end..stop]
-            })
-            .max_by_key(|body| body.len())
+            .map(|(k, (_, end, _))| (*end, headings.get(k + 1).map_or(text.len(), |next| next.0)))
+            .max_by_key(|(from, to)| to - from)
             .unwrap_or_default();
-        if best.len() > 500 {
+        let body = &text[from..to];
+        if body.len() > 500 {
             let long = LONG_SECTIONS.contains(&name);
             let limit = if long { 2 * limit } else { limit };
-            found.insert(name.to_string(), cut_to(best.trim(), limit));
+            let cut = cut_to(body.trim(), limit);
+            let sent = from + (body.len() - body.trim_start().len()) + cut.len();
+            read_already.push((from, if name == "risk_factors" { to } else { sent }));
+            found.insert(name.to_string(), cut);
         }
     }
+    let first = read_already.iter().map(|(from, _)| *from).min();
+    read_already.push((0, first.unwrap_or(0)));
+    if let Some(passages) = passages(text, &read_already, limit / 2) {
+        found.insert(PASSAGES.to_string(), passages);
+    }
     found
+}
+
+/// The words a 10-K states these in, wherever it does: doubt about going on as a going
+/// concern, an investigation by the SEC, a material weakness, a restatement, revenue billed
+/// and held. The rules that require such a statement use these words, so the statement
+/// does too: of 78 labelled statements in the validation reports, 75 hold one of the first
+/// list, and the three that did not ("correction of errors", "correction of an immaterial
+/// misstatement", "settlements with the SEC") are why the list is as wide as it is.
+const TRIGGERS: [&str; 5] = [
+    r"(?i)substantial\s+doubt|going\s+concern",
+    r"\bSEC\b|(?i:securities\s+and\s+exchange\s+commission|division\s+of\s+enforcement)",
+    r"(?i)material\s+weakness",
+    r"(?i)\brestat(?:e|ed|ing|ement)s?\b|correction\s+of\s+(?:an?\s+|the\s+)?(?:immaterial\s+)?(?:errors?|misstatements?)",
+    r"(?i)bill[\s-]+and[\s-]+hold",
+];
+const SEC: usize = 1;
+const WEAKNESS: usize = 2;
+const RESTATED: usize = 3;
+static TRIGGER: LazyLock<Vec<Regex>> =
+    LazyLock::new(|| TRIGGERS.iter().map(|words| pattern(words)).collect());
+/// What the SEC is named for when it acts on a company. Every 10-K names the SEC as the
+/// place it is filed with.
+static SEC_ACTS: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)investigat|subpoena|inquir|wells\s+notice|formal\s+order|enforcement|settle",
+        r"|charges|violation|injunction|penalt|cease[\s-]+and[\s-]+desist",
+    ))
+});
+/// "Amended and Restated Credit Agreement", "Restated Certificate of Incorporation": a
+/// document written out again, not accounts corrected.
+static REWRITTEN: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"(?i)amend(?:ed|ment)?\s+(?:and|&)\s+$"));
+static CHARTER: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"(?i)^\s*(?:certificate|articles|by-?laws|charter|declaration)"));
+
+/// `at`, moved back to where a character starts.
+fn floor(text: &str, mut at: usize) -> usize {
+    at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// Whether the trigger words of `kind` found at `found` say nothing: they stand in a table
+/// of figures (a column headed "As Restated"), or in words that are in every report.
+fn idle(kind: usize, text: &str, found: std::ops::Range<usize>) -> bool {
+    let before = |reach: usize| &text[floor(text, found.start.saturating_sub(reach))..found.start];
+    let after = |reach: usize| &text[found.end..floor(text, found.end + reach)];
+    let around = (before(100).chars().chain(after(100).chars())).filter(|c| !c.is_whitespace());
+    let (figures, all) = around.fold((0, 0), |(figures, all), c| {
+        let figure = c.is_ascii_digit() || "$(),%".contains(c);
+        (figures + usize::from(figure), all + 1)
+    });
+    if figures * 10 > all * 3 {
+        return true;
+    }
+    match kind {
+        SEC => !SEC_ACTS.is_match(before(300)) && !SEC_ACTS.is_match(after(300)),
+        // The auditor's account of what an audit is: "assessing the risk that a material
+        // weakness exists".
+        WEAKNESS => before(20).to_ascii_lowercase().ends_with("risk that a "),
+        RESTATED
+            if text[found.clone()]
+                .to_ascii_lowercase()
+                .starts_with("restat") =>
+        {
+            // The head of a column of last year's figures: "2014 (Restated)".
+            let opened = before(4).to_ascii_lowercase();
+            let head =
+                (opened.ends_with('(') || opened.ends_with("(as ")) && after(1).starts_with(')');
+            head || REWRITTEN.is_match(before(20)) || CHARTER.is_match(after(20))
+        }
+        _ => false,
+    }
+}
+
+/// Passages of a 10-K that may state what a report is vetoed for, from the parts no
+/// specialist is sent: the notes to the accounts, the auditor's report, and what lies in a
+/// section beyond its cut. Evidence is searched for, as Diagram 5 has it, not hoped to be
+/// in the opening pages: an SEC subpoena disclosed 37,000 characters into the note on
+/// contingencies is found by its words.
+///
+/// A passage is the 500 characters either side of a trigger (see [`TRIGGERS`]), widened to
+/// whole sentences. Each kind of item gets `budget` characters: its passages are taken in
+/// the order of the report, and one too long for what is left of the share is cut to it,
+/// or passed over if the cut would lose the words it was found by. Passages that overlap
+/// are joined, and the whole is in the order of the report too, with `[...]` where text is
+/// left out. `None` when the rest of the report has none.
+fn passages(text: &str, read_already: &[(usize, usize)], budget: usize) -> Option<String> {
+    const HALF: usize = 500;
+    const SENTENCE: usize = 300;
+    let mut taken: Vec<(usize, usize)> = Vec::new();
+    for (kind, trigger) in TRIGGER.iter().enumerate() {
+        // Each with where its first trigger ends.
+        let mut windows: Vec<(usize, usize, usize)> = Vec::new();
+        for found in trigger.find_iter(text) {
+            let read = |(from, to): &(usize, usize)| (*from..*to).contains(&found.start());
+            if read_already.iter().any(read) || idle(kind, text, found.range()) {
+                continue;
+            }
+            let (from, to) = (
+                floor(text, found.start().saturating_sub(HALF)),
+                floor(text, found.end() + HALF),
+            );
+            let back = &text[floor(text, from.saturating_sub(SENTENCE))..from];
+            let from = back
+                .rfind(". ")
+                .map_or(from, |stop| from - back.len() + stop + 2);
+            let on = &text[to..floor(text, to + SENTENCE)];
+            let to = on.find(". ").map_or(to, |stop| to + stop + 1);
+            match windows.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => windows.push((from, to, found.end())),
+            }
+        }
+        let mut left = budget;
+        for (from, whole, found) in windows {
+            let mut to = whole.min(floor(text, from + left));
+            if to < whole {
+                // Cut at the end of a sentence, when one ends after the trigger.
+                let stop = text[from..to].rfind(". ").map(|stop| from + stop + 1);
+                to = stop.filter(|stop| *stop >= found).unwrap_or(to);
+            }
+            if to < found {
+                continue;
+            }
+            left -= to - from;
+            taken.push((from, to));
+        }
+    }
+    taken.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::new();
+    for (from, to) in taken {
+        match joined.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => joined.push((from, to)),
+        }
+    }
+    let parts: Vec<&str> = (joined.iter().map(|(from, to)| text[*from..*to].trim())).collect();
+    (!parts.is_empty()).then(|| parts.join(" [...] "))
 }
 
 /// `text` within `limit` characters. A longer text stops at the end of the last sentence
@@ -1023,6 +1174,141 @@ pub(crate) mod tests {
             sections(&report(pointer), 700).keys().collect::<Vec<_>>(),
             ["mdna"]
         );
+    }
+
+    /// A 10-K with a short business section, risk factors, a management discussion longer
+    /// than its cut, and `notes` as its financial statements.
+    fn report_with_notes(discussion_goes_on: &str, notes: &str) -> String {
+        format!(
+            "<h2>Item 1. Business</h2><p>{}</p>\
+             <h2>Item 1A. Risk Factors</h2><p>{}There may be substantial doubt about our \
+             ability to continue as a going concern if demand falls. {}</p>\
+             <h2>Item 7. Management's Discussion and Analysis</h2><p>{}{discussion_goes_on}</p>\
+             <h2>Item 7A. Market Risk</h2><p>Little.</p>\
+             <h2>Item 8. Financial Statements</h2><p>{notes}</p>\
+             <h2>Item 9. Changes in Accountants</h2><p>None.</p>",
+            "We make widgets and sell them. ".repeat(40),
+            "Demand may fall. ".repeat(40),
+            "Costs may rise. ".repeat(40),
+            "Sales rose in the year. ".repeat(150),
+        )
+    }
+
+    /// Diagram 5, evidence searches: what a report is vetoed for is looked for in the parts
+    /// no specialist is sent, by the words such a statement is made in.
+    #[test]
+    fn the_rest_of_a_report_is_searched_for_what_it_is_vetoed_for() {
+        let filler = |sentence: &str| sentence.repeat(60);
+        let doubt = "These conditions raise substantial doubt about our ability to continue \
+                     as a going concern. ";
+        let subpoena = "On January 20 the Company received a subpoena from the Securities and \
+                        Exchange Commission. ";
+        let notes = [
+            filler("Inventories are stated at cost. "),
+            // Words that are in every report, and words that are not about the accounts.
+            "The Company files its reports with the SEC. ".into(),
+            filler("Leases run for ten years. "),
+            "We entered into the Amended and Restated Credit Agreement in May. ".into(),
+            "Our audit included assessing the risk that a material weakness exists. ".into(),
+            filler("Goodwill is tested each year. "),
+            "2015 2014 (Restated) $ 5,481,292 $ 958,664 272,703 343,807 201,394 148,828 ".into(),
+            filler("Pensions are funded each year. "),
+            subpoena.into(),
+            filler("Taxes are paid where they are due. "),
+        ]
+        .concat();
+        let document = report_with_notes(&format!("{doubt}{}", filler("Margins held. ")), &notes);
+        let found = sections(&document, 3000);
+        assert_eq!(
+            found.keys().collect::<Vec<_>>(),
+            ["business", "mdna", "passages", "risk_factors"]
+        );
+        // The statement lies beyond the cut of its section, and the subpoena deep in a note.
+        assert!(!found["mdna"].contains("substantial doubt"));
+        let passages = &found["passages"];
+        assert!(passages.contains(doubt.trim()) && passages.contains(subpoena.trim()));
+        // Two passages, in the order of the report, whole sentences at both ends.
+        let parts: Vec<&str> = passages.split(" [...] ").collect();
+        assert_eq!(parts.len(), 2, "{passages}");
+        assert!(parts[0].contains("going concern") && parts[1].contains("subpoena"));
+        assert!(parts[0].starts_with("Sales rose in the year.") && parts[0].ends_with("held."));
+        assert!(parts[1].starts_with("Pensions are funded") && parts[1].ends_with("are due."));
+        // What might happen (risk factors) is not a passage, and nor are the words that say
+        // nothing: the SEC as the place of filing, a contract written out again, the
+        // auditor's account of an audit, the heading of a column of figures.
+        for idle in [
+            "if demand falls",
+            "files its reports",
+            "Credit Agreement",
+            "risk that",
+            "958,664",
+        ] {
+            assert!(!passages.contains(idle), "{idle}: {passages}");
+        }
+
+        // What a section is sent with is not sent twice.
+        let early = report_with_notes("", &filler("Inventories are stated at cost. "));
+        let early = early.replacen("Sales rose in the year. ", doubt, 1);
+        let found = sections(&early, 3000);
+        assert!(found["mdna"].contains("substantial doubt") && !found.contains_key("passages"));
+    }
+
+    /// A kind's share is spent on passages that hold the words they were found by. One too
+    /// long for what is left is cut to it, after its statement; and the head of a column of
+    /// restated figures takes nothing from the note that says what was restated.
+    #[test]
+    fn a_share_is_spent_on_passages_that_hold_their_words() {
+        let far = "Inventories are stated at cost. ".repeat(60);
+        let doubt = "Management has substantial doubt about the going concern assumption. ";
+        let notes = format!("{far}{doubt}{far}{doubt}{far}{doubt}{far}{doubt}{far}");
+        let found = sections(&report_with_notes("", &notes), 6000);
+        let passages = &found["passages"];
+        // 3,000 characters: two passages whole, the third cut, and no room for a fourth.
+        let parts: Vec<&str> = passages.split(" [...] ").collect();
+        assert_eq!(parts.len(), 3, "{passages}");
+        assert!(parts.iter().all(|part| part.contains(doubt.trim())));
+        assert!(parts[2].len() < parts[0].len() && parts[2].ends_with('.'));
+        assert!(passages.len() <= 3_000 + 2 * " [...] ".len());
+
+        let head = "CONSOLIDATED BALANCE SHEETS December 31, 2015 2014 (Restated) ASSETS \
+                    Current assets Cash and cash equivalents Accounts receivable. ";
+        let note = "3. RESTATEMENT OF PREVIOUSLY ISSUED FINANCIAL STATEMENTS. The Company \
+                    found errors in depreciation, and the statements for 2014 have been \
+                    restated. ";
+        let notes = format!("{far}{head}{far}{head}{far}{head}{far}{note}{far}");
+        let found = sections(&report_with_notes("", &notes), 3000);
+        let passages = &found["passages"];
+        assert!(passages.contains("have been restated"), "{passages}");
+        assert!(!passages.contains("Current assets"), "{passages}");
+    }
+
+    /// Each kind of item has its own share of the passages: a report that says "going
+    /// concern" forty times still shows its restatement.
+    #[test]
+    fn each_kind_of_item_has_its_share_of_the_passages() {
+        let far = "Inventories are stated at cost. ".repeat(60);
+        let doubt = "Management has substantial doubt about the going concern assumption. ";
+        let restated = "The Company has restated its previously issued financial statements \
+                        to correct an error in revenue. ";
+        let notes = format!("{}{far}{restated}{far}", format!("{doubt}{far}").repeat(40));
+        let found = sections(&report_with_notes("", &notes), 3000);
+        let passages = &found["passages"];
+        // Half a section's length for each kind. One passage of the doubt fits whole and a
+        // second would not; the restatement, forty passages later, is there all the same.
+        assert_eq!(
+            passages.matches("substantial doubt").count(),
+            1,
+            "{passages}"
+        );
+        assert!(passages.contains(restated.trim()));
+        assert!(passages.len() < 2_400, "{}", passages.len());
+        // "Correction of an error" is a restatement in other words.
+        let corrected = restated.replace("has restated", "made a correction of an error in");
+        let found = sections(
+            &report_with_notes("", &format!("{far}{corrected}{far}")),
+            3000,
+        );
+        assert!(found["passages"].contains("made a correction of an error in"));
     }
 
     /// The text reads as the page does: a tag inside a line leaves no gap, a block does,
