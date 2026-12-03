@@ -620,7 +620,8 @@ fn printable(text: &str) -> String {
 /// of a 10-K as plain text, each cut to `limit` characters (controls and legal proceedings
 /// to twice that). A section that cannot be found, or that only points elsewhere ("see
 /// Note 12"), is left out. With them, under the name `passages`, come the passages from the
-/// rest of the report that may state what a report is vetoed for (see [`passages`]).
+/// rest of the report that may state what a report is vetoed for (see [`passages`]); a
+/// report with none of the sections has none of those either.
 ///
 /// A section runs from its heading to the next item heading. The table of contents repeats
 /// every heading, so of several candidates the longest is the section itself.
@@ -645,6 +646,7 @@ fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
     // What the passages are not taken from: the text before the first section, the risk
     // factors, and the part of every other section that is sent as it is.
     let mut read_already = Vec::new();
+    let mut risk = None;
     for (name, item, title) in SECTIONS {
         let title = pattern(title);
         let (from, to) = headings
@@ -660,14 +662,20 @@ fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
             let limit = if long { 2 * limit } else { limit };
             let cut = cut_to(body.trim(), limit);
             let sent = from + (body.len() - body.trim_start().len()) + cut.len();
+            if name == "risk_factors" {
+                risk = Some((from, to));
+            }
             read_already.push((from, if name == "risk_factors" { to } else { sent }));
             found.insert(name.to_string(), cut);
         }
     }
-    let first = read_already.iter().map(|(from, _)| *from).min();
-    read_already.push((0, first.unwrap_or(0)));
-    if let Some(passages) = passages(text, &read_already, limit / 2) {
-        found.insert(PASSAGES.to_string(), passages);
+    // A report none of whose sections is found has no passages either: nothing tells its
+    // cover page from its body, and a report of passages alone would pass for the latest.
+    if let Some(first) = read_already.iter().map(|(from, _)| *from).min() {
+        read_already.push((0, first));
+        if let Some(passages) = passages(text, &read_already, risk, limit / 2) {
+            found.insert(PASSAGES.to_string(), passages);
+        }
     }
     found
 }
@@ -698,12 +706,47 @@ static SEC_ACTS: LazyLock<Regex> = LazyLock::new(|| {
         r"|charges|violation|injunction|penalt|cease[\s-]+and[\s-]+desist",
     ))
 });
-/// "Amended and Restated Credit Agreement", "Restated Certificate of Incorporation": a
-/// document written out again, not accounts corrected.
-static REWRITTEN: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"(?i)amend(?:ed|ment)?\s+(?:and|&)\s+$"));
-static CHARTER: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"(?i)^\s*(?:certificate|articles|by-?laws|charter|declaration)"));
+/// What the SEC has done to a company already, in the words its risk factors would use.
+/// Risk factors are otherwise about what might happen, and nobody reads them for a veto.
+static SEC_ACTED: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)formal\s+order\s+of\s+(?:private\s+)?investigation|wells\s+notice",
+        r"|received\s+an?\s+(?:\w+\s+){0,2}subpoena",
+    ))
+});
+/// "Amended and Restated Credit Agreement", "amends and restates the agreement", "Restated
+/// Certificate of Incorporation", a plan "restated effective January 1, 2010" or "restated
+/// November 6, 2020": a document written out again, not accounts corrected.
+static REWRITTEN: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(r"(?i)(?:amend(?:s|ed|ing|ment)?|revis(?:es|ed|ing))\s+(?:and|&)\s+$")
+});
+static CHARTER: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)^\s*(?:certificate|articles|by-?laws|charter|declaration|and\s+amended",
+        r"|(?:generally\s+)?effective|(?:january|february|march|april|may|june|july|august",
+        r"|september|october|november|december)\s+\d{1,2},\s+\d{4})\b",
+    ))
+});
+/// A document called by its name: the "Restated Receivables Purchase Agreement", the
+/// "Restated Lowe's Companies, Inc. 401(k) Plan", "the Restated Agreement".
+static BY_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"^(?:\s+(?:[A-Z0-9]\S*|and|of|the|to|for|&)){0,10}?",
+        r"\s+(?:Plan|Agreement|Program|Lease|Indenture|Trust)\b",
+    ))
+});
+/// An entry in the list of exhibits: the document it names is "incorporated by reference to
+/// Exhibit 10.4" or "to the 1996 Form 10-K", "filed as Exhibit (10)A", or designated "as
+/// Exhibit 10(gg)".
+static EXHIBIT: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)incorporate[sd]?\s+(?:herein\s+)?by\s+reference(?:\s+herein)?\s+(?:to|from)\b",
+        r"|filed\s+as\s+(?:an\s+)?exhibit|as\s+exhibit\s+\(?\d",
+    ))
+});
+/// The boxes on the cover page: "Indicate by check mark whether the financial statements
+/// ... reflect the correction of an error". The question is printed whatever the answer.
+static CHECK_BOX: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)indicate\s+by\s+check\s+mark"));
 
 /// `at`, moved back to where a character starts.
 fn floor(text: &str, mut at: usize) -> usize {
@@ -724,7 +767,7 @@ fn idle(kind: usize, text: &str, found: std::ops::Range<usize>) -> bool {
         let figure = c.is_ascii_digit() || "$(),%".contains(c);
         (figures + usize::from(figure), all + 1)
     });
-    if figures * 10 > all * 3 {
+    if figures * 10 > all * 3 || CHECK_BOX.is_match(before(250)) {
         return true;
     }
     match kind {
@@ -741,7 +784,10 @@ fn idle(kind: usize, text: &str, found: std::ops::Range<usize>) -> bool {
             let opened = before(4).to_ascii_lowercase();
             let head =
                 (opened.ends_with('(') || opened.ends_with("(as ")) && after(1).starts_with(')');
-            head || REWRITTEN.is_match(before(20)) || CHARTER.is_match(after(20))
+            head || REWRITTEN.is_match(before(20))
+                || CHARTER.is_match(after(30))
+                || EXHIBIT.is_match(after(250))
+                || (&text[found.clone()] == "Restated" && BY_NAME.is_match(after(140)))
         }
         _ => false,
     }
@@ -751,7 +797,8 @@ fn idle(kind: usize, text: &str, found: std::ops::Range<usize>) -> bool {
 /// specialist is sent: the notes to the accounts, the auditor's report, and what lies in a
 /// section beyond its cut. Evidence is searched for, as Diagram 5 has it, not hoped to be
 /// in the opening pages: an SEC subpoena disclosed 37,000 characters into the note on
-/// contingencies is found by its words.
+/// contingencies is found by its words. The risk factors are searched for one thing alone:
+/// what the SEC has done already (see [`SEC_ACTED`]).
 ///
 /// A passage is the 500 characters either side of a trigger (see [`TRIGGERS`]), widened to
 /// whole sentences. Each kind of item gets `budget` characters: its passages are taken in
@@ -759,21 +806,46 @@ fn idle(kind: usize, text: &str, found: std::ops::Range<usize>) -> bool {
 /// or passed over if the cut would lose the words it was found by. Passages that overlap
 /// are joined, and the whole is in the order of the report too, with `[...]` where text is
 /// left out. `None` when the rest of the report has none.
-fn passages(text: &str, read_already: &[(usize, usize)], budget: usize) -> Option<String> {
+fn passages(
+    text: &str,
+    read_already: &[(usize, usize)],
+    risk: Option<(usize, usize)>,
+    budget: usize,
+) -> Option<String> {
     const HALF: usize = 500;
     const SENTENCE: usize = 300;
     let mut taken: Vec<(usize, usize)> = Vec::new();
     for (kind, trigger) in TRIGGER.iter().enumerate() {
+        let read = |at: usize| {
+            read_already
+                .iter()
+                .any(|(from, to)| (*from..*to).contains(&at))
+        };
+        let mut triggers: Vec<std::ops::Range<usize>> = (trigger.find_iter(text))
+            .map(|found| found.range())
+            .filter(|found| !read(found.start) && !idle(kind, text, found.clone()))
+            .collect();
+        if let (SEC, Some((from, to))) = (kind, risk) {
+            // In the risk factors, only what the SEC has done, and only where it is named.
+            let named = |found: &std::ops::Range<usize>| {
+                let near =
+                    floor(text, found.start.saturating_sub(300))..floor(text, found.end + 300);
+                trigger.is_match(&text[near])
+            };
+            let acted = SEC_ACTED.find_iter(&text[from..to]);
+            triggers.extend(
+                acted
+                    .map(|found| from + found.start()..from + found.end())
+                    .filter(named),
+            );
+            triggers.sort_unstable_by_key(|found| found.start);
+        }
         // Each with where its first trigger ends.
         let mut windows: Vec<(usize, usize, usize)> = Vec::new();
-        for found in trigger.find_iter(text) {
-            let read = |(from, to): &(usize, usize)| (*from..*to).contains(&found.start());
-            if read_already.iter().any(read) || idle(kind, text, found.range()) {
-                continue;
-            }
+        for found in triggers {
             let (from, to) = (
-                floor(text, found.start().saturating_sub(HALF)),
-                floor(text, found.end() + HALF),
+                floor(text, found.start.saturating_sub(HALF)),
+                floor(text, found.end + HALF),
             );
             let back = &text[floor(text, from.saturating_sub(SENTENCE))..from];
             let from = back
@@ -783,7 +855,7 @@ fn passages(text: &str, read_already: &[(usize, usize)], budget: usize) -> Optio
             let to = on.find(". ").map_or(to, |stop| to + stop + 1);
             match windows.last_mut() {
                 Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                _ => windows.push((from, to, found.end())),
+                _ => windows.push((from, to, found.end)),
             }
         }
         let mut left = budget;
@@ -1309,6 +1381,108 @@ pub(crate) mod tests {
             3000,
         );
         assert!(found["passages"].contains("made a correction of an error in"));
+    }
+
+    /// A report none of whose sections is found has no passages: with nothing to tell its
+    /// cover from its body, what it would show is the boxes on the cover page.
+    #[test]
+    fn a_report_whose_sections_are_not_found_has_no_passages() {
+        let far = "Inventories are stated at cost. ".repeat(60);
+        let report = format!(
+            "<p>Indicate by check mark whether the financial statements of the registrant \
+             reflect the correction of an error to previously issued financial statements.</p>\
+             <p>Fundamentals of our business. {far}</p><p>These conditions raise substantial \
+             doubt about our ability to continue as a going concern. {far}</p>"
+        );
+        assert!(sections(&report, 3000).is_empty());
+    }
+
+    /// Words that say nothing of the accounts: the question printed on every cover page, an
+    /// entry in the list of exhibits, and an agreement or a plan written out again.
+    #[test]
+    fn a_question_on_the_cover_and_a_document_written_again_are_not_a_restatement() {
+        let idle = |sentence: &str| {
+            let found = TRIGGER[RESTATED].find(sentence).expect(sentence).range();
+            idle(RESTATED, sentence, found)
+        };
+        for says_nothing in [
+            "Indicate by check mark whether the financial statements of the registrant \
+             included in the filing reflect the correction of an error to previously issued \
+             financial statements.",
+            "Indicate by check mark whether any of those error corrections are restatements \
+             that required a recovery analysis of incentive-based compensation.",
+            "10.7 Restated Stock Option Plan of the Company, incorporated by reference to \
+             Exhibit 10.4 to the Form 10-K for 2009.",
+            "(c) 4 Restated Transmission System Agreement between Georgia Power and others. \
+             (Designated in Form 10-K for the year ended December 31, 2012 as Exhibit 10(gg).)",
+            "The Third Amendment amends and restates the Credit Agreement in its entirety.",
+            "Our Board approved amending and restating the 2013 Stock Incentive Plan.",
+            "Revised and Restated Integrated Transmission System Agreement dated 1990.",
+            "Restated and Amended Supplemental Executive Retirement Plan.",
+            "The Savings Plan, as restated effective January 1, 2010, covers all employees.",
+            "Deferred Compensation Plan for Directors (restated November 6, 2020).",
+            "Restated Certificate of Incorporation of the Company.",
+            "10(a) Third Amendment to the 1993 Incentive Shares Plan, as restated, \
+             incorporated by reference to Emerson Electric Co. 1996 Form 10-K, Exhibit 10(g).",
+            "10q. Amendment No. 5 to the Restated Development and Commercialization \
+             Collaboration Agreement between Otsuka and the Company effective as of April 4, \
+             2009 (incorporated by reference herein to Exhibit 10.14 to the Form 8-K).",
+            "Fees for the termination of the Restated Receivables Purchase Agreement dated \
+             September 26, 2008.",
+            "99.1 Restated Lowe's Companies, Inc. 401(k) Plan. 101.INS XBRL Instance Document.",
+            "The Restated Agreement provided for a revolving credit facility of $35 million.",
+        ] {
+            assert!(idle(says_nothing), "{says_nothing}");
+        }
+        for says_it in [
+            "The Company has restated its consolidated financial statements for 2014.",
+            "The restatement corrects errors in the accounting for leases, and was filed \
+             with our amended report.",
+            "We identified a correction of an immaterial error in the prior period.",
+            "Restated Consolidated Balance Sheet. The Company adopted its Stock Option Plan \
+             in 2012.",
+            "The accounts were restated, and the bonus plan was changed under the agreement.",
+        ] {
+            assert!(!idle(says_it), "{says_it}");
+        }
+    }
+
+    /// Risk factors are about what might happen, and no passage is taken from them, but for
+    /// one thing: what the SEC has done to the company already, where the SEC is named.
+    #[test]
+    fn the_risk_factors_are_searched_for_what_the_sec_has_done_already() {
+        let far = "Inventories are stated at cost. ".repeat(60);
+        let might = "We may become the subject of an investigation by the SEC, and we have \
+                     identified a material weakness that we may fail to remediate. ";
+        let done = "In May 2013 we received a subpoena from the SEC for documents about our \
+                    points program. ";
+        let other = "In June 2013 we received a subpoena from a grand jury in Ohio. ";
+        let risks = |said: &str| {
+            let filler = "Demand may fall. ".repeat(40);
+            report_with_notes("", &far).replacen(&filler, &format!("{filler}{said}{filler}"), 1)
+        };
+        let found = sections(&risks(&format!("{might}{done}")), 3000);
+        let passages = &found["passages"];
+        assert!(passages.contains(done.trim()), "{passages}");
+        assert!(passages.starts_with("Demand may fall.") && passages.ends_with("may fall."));
+        // What might happen is in the passage only as far as it stands next to what did.
+        assert!(!sections(&risks(might), 3000).contains_key("passages"));
+        // A subpoena from somebody else is not the SEC's.
+        let apart = format!("{might}{}{other}", "Demand may fall. ".repeat(40));
+        assert!(!sections(&risks(&apart), 3000).contains_key("passages"));
+        for (order, said) in [
+            (
+                "formal order",
+                "The SEC issued a formal order of private investigation. ",
+            ),
+            (
+                "Wells notice",
+                "We received a Wells Notice from the staff of the SEC. ",
+            ),
+        ] {
+            let found = sections(&risks(said), 3000);
+            assert!(found["passages"].contains(said.trim()), "{order}");
+        }
     }
 
     /// The text reads as the page does: a tag inside a line leaves no gap, a block does,
