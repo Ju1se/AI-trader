@@ -1504,6 +1504,63 @@ PR 2 合并之后(#12),按顺序做 PR 3a:读到审计报告和附注。计划�
 
 **代码量**:非测试代码加了 41 行(不计空行和注释),测试 162 行。
 
+### 8.27 风险因素里 SEC 了结的事项:别处没写时才从风险因素里取
+
+8.26 留下的第 2 件事。2026-12-03,分支 `sec-settled`(在 `cut-missing-items` 上面),218 个测试。没有抓 SEC,数据没有重建。
+
+**原来的情况。** 风险因素一节按 8.22 只搜 `SEC_ACTED`:正式调查令、Wells notice、收到传票,都是调查开始时的写法;调查了结时的写法(停止令、和解、罚款、同意判决)不认。微软 FY2019、FY2020、FY2021 的风险因素写着「we agreed to the terms of a cease and desist order with the Securities and Exchange Commission」,和司法部的不起诉协议一起付了 2,530 万美元(匈牙利子公司的反腐案)。这三份年报的全文里「cease and desist」只有这一处,别的地方没有再写,所以三份都没有段落。按 `config/strategy.toml` 对「sec investigation」的定义(SEC 的调查或执法行动),停止令算;已有的标注也把已经和解的 SEC 执法标成「陈述了」(Maxwell、Volt、Tupperware 的法律诉讼一节)。
+
+**先量风险因素里怎么写 SEC。** 用这个分支的切法,在两份数据的缓存全文上(`edgar-v5` 799 份里有风险因素的 795 份,`validation-v4` 69 份里的 67 份),把风险因素里点名 SEC 的句子都看了一遍:`edgar-v5` 470 句,验证集 213 句。大多数是套话:向 SEC 提交的报告、SEC 的会计规则、冲突矿产和气候披露的规定。写「可能会被罚」的,例如「If the SEC were to commence legal action, we could ... become subject to injunctions, an administrative cease and desist order」(Steel Connect)、「could be required to pay substantial damages or settlement costs」(Iconix)、「could also subject us to enforcement actions by the SEC」(Del Frisco's)。写 SEC 已经了结一件事的,两份数据一共 9 份年报:
+
+| 年报 | 风险因素里的写法 | 同一件事在别处 |
+|---|---|---|
+| 微软 FY2019–2021 | agreed to the terms of a cease and desist order;required us to pay $25.3 million in monetary penalties, disgorgement | 没有 |
+| UPS FY2024 | entered into a settlement with the SEC, without admitting or denying;agreed to pay a civil penalty | 附注,写明付了 4,500 万美元 |
+| 百时美施贵宝 FY2015 | the civil settlement reached by the Company with the SEC in October 2015 | 管理层讨论截断之后,写明约 1,470 万美元 |
+| Maxwell FY2010、FY2013(验证集) | reached settlements with the SEC;settled civil charges with the SEC | 业务一节截断之后,和法律诉讼一节 |
+| Tupperware FY2022(验证集) | neither admits nor denies the SEC's findings and paid an immaterial civil penalty | 附注,和法律诉讼一节 |
+| Volt FY2010(验证集) | filed a settled enforcement action;Without admitting or denying ... consented to the issuance of a final judgment | 附注,和法律诉讼一节 |
+
+**两种放宽,都按建数据的切法(每节 6,000 字符)重算了段落。**
+
+1. 新写法和原来三种一样,风险因素里搜到就取:
+   - `edgar-v5` 变 5 条。微软三份各多一条段落记录。百时美施贵宝和 UPS 的风险因素排在附注前面,那一段先占了 SEC 这一类的 3,000 字符:百时美施贵宝管理层讨论里带 1,470 万美元的那段被挤掉;UPS 附注里的一段截短(1,654 → 1,354 字符),写明 4,500 万美元的一段被挤掉。
+   - `validation-v4` 变 2 条。Tupperware 多出 1,257 字符,和附注里那段说的是同一件事;Volt 风险因素那一段 2,909 字符,挤掉了附注里讲同一件事的两段(1,372 和 1,452 字符)。Maxwell 两份不变:SEC 这一类的份额在风险因素之前就用完了。
+   - 第六张表的行数不变(这些记录里出现的事项没变),但第 168 到 171 行(Tupperware)、194 到 196 行(Volt)的段落文字会变,重建验证集之后要重出这张表。
+2. 新写法只在这份年报别处没有 SEC 的段落时才从风险因素里取:
+   - `edgar-v5` 只变微软那 3 条,验证集一条不变,第六张表不受影响。
+
+选第 2 种。量到的 9 份里,只有微软是风险因素以外没写;另外 6 份在附注、管理层讨论或业务一节里写得更细(金额、日期),风险因素那段只是重复,或者把带金额的那段挤掉。第 2 种拿到了第 1 种的全部所得(微软三份),没有它的代价。
+
+**怎么改的**(`crates/trade-adapters/src/sec.rs`):
+
+- `SEC_ACTED` 不变。新加 `SEC_SETTLED`,认六种已经发生的写法:停止令前面有 agreed、consented、entered、issued、instituted(ing);和 SEC 达成或做了和解(reached / entered into … settlement、settlement reached、settled … with the SEC),或者 settled 一项调查、执法行动、指控;paid、agreed to pay、required us to pay 民事或金钱罚款、退赔;without admitting or denying、neither admits nor denies、did not admit or deny;consented to 判决、禁令、命令。
+- 动词和名词之间最多隔几个词,隔着的词不能以句号结尾,所以不会跨句:「We entered the market in 2019. The SEC could issue a cease and desist order.」不算。
+- 和原来一样,前后 300 字符内要点名 SEC:和州监管机构的停止令不算。
+- 只在 SEC 这一类一处都没搜到时(风险因素以外的段落,加上风险因素里 `SEC_ACTED` 的写法),才用 `SEC_SETTLED` 搜风险因素。
+
+**量到的**(这个分支的代码在缓存全文上重算;`edgar-v5`、`validation-v4` 本身没动):
+
+- 不看补位条件、单用 `SEC_SETTLED`:两份数据的风险因素里命中 9 份年报、21 处,就是上表那 9 份,逐条看过都是真事;「可能会被罚」的写法一处没中。
+- 加上补位条件:验证集 51 条段落记录逐字不变。`edgar-v5` 的段落记录从 337 条变成 340 条,原有的 337 条逐字不变,新增的是微软 FY2019–2021,三年文字相同,1,433 字符:从反腐法的说明起,经过停止令和 2,530 万美元那两句,到竞争法的一句为止。
+- 和 `edgar-v5` 存着的记录比(存的是 main 的切法):微软 FY2019 原来有一条 1,080 字符的段落(当时它的风险因素没切出来,整段按一般的 SEC 触发词搜到),8.26 之后没有了,现在回来,前后各多一句。FY2020、FY2021 是新的。
+- 新加 1 个测试:7 种写法单独出现时搜得到,4 种不该搜到的(假设句、跨句、别的监管机构)搜不到,附注里已有 SEC 的段落时不取风险因素那段。去掉补位条件,这个测试会失败。218 个测试全过,`cargo fmt` 和 `clippy` 干净。
+
+**对研究的影响(要重建数据、段落过线之后才会有)。** 段落现在不计入研究(8.21),所以结果没有变。将来段落接进研究,按现有标注的口径,微软 FY2019–2021 会按 SEC 调查计入否决:最新一份年报是这三份之一的日子,是 2019-08-01 到 2022-07-27。罚款 2,530 万美元对微软很小,事情也已经了结;这种情况该不该否决,是否决规则的问题(要不要看时间、看金额),不是搜索的问题,留给用户定。往前走的记录不受影响:微软 FY2022 以后的年报没有这件事。
+
+**没有做的,和已知的限制:**
+
+- **调查进行中的写法在风险因素里同样不认,这次没有加**(这次只管了结的事项),但量了:
+  - 「the SEC is conducting a formal investigation」(Southern FY2016、Alta Mesa FY2018)、「the Federal Trade Commission and the SEC, are investigating」(Target FY2014–2015)、「cooperate with the SEC's investigation」(Meta Materials FY2022)这些年报,同一件事都已经在段落里。
+  - **沃尔玛 FY2013–FY2017 不一样。** 风险因素写着司法部和 SEC 在调查它的反腐问题:FY2013 到 FY2016 是「we have been informed by the DOJ and the SEC that we are the subject of their respective investigations」,FY2017 是「voluntarily disclosed ... to the DOJ and the SEC. We have been cooperating with those agencies」。这五份 10-K 的正文没有管理层讨论和附注(都在附件 13 的年报里,全文只有 12 万到 15 万字符),法律诉讼一节只写了相关的股东诉讼,没有写 SEC 的调查,所以这五份一条段落都没有;footnote 专家又不读风险因素。也就是说,沃尔玛这几年被 SEC 调查这件事,现在的阅读看不到。
+  - 按补位的规则加上「we are the subject of ... investigations」这类写法:验证集不变,`edgar-v5` 多出沃尔玛 FY2013–FY2016 四份(FY2017 的写法要另认)。段落接进研究之后,沃尔玛在 2013-03-26 到 2017-03-30 之间会按 SEC 调查计入否决,FY2017 也认的话到 2018-03-29(FY2018 起的年报正文里有附注,段落已经搜到了)。影响比微软大,留给用户定。
+- 原来的三种写法(`SEC_ACTED`)没有改成补位。改的话,验证集里 CPI Aero FY2019、Molycorp FY2012、Iconix FY2016 的风险因素那段会去掉(它们别处也有 SEC 的段落),这三条在第六张表上(第 205 到 207、218、223 到 225 行)。等段落过线之后可以一起考虑。
+- 补位看的是「别处有没有 SEC 的段落」,不看别处说的是不是同一件事。如果别处只有一段无关的 SEC 文字,风险因素里的和解就不取。两份数据里没有遇到。
+- 认的是这两份数据里见到的写法和它们的近亲(issued、instituting 一类的停止令,consented to 判决)。「offer of settlement」「agreement in principle」这类写法两份数据里没有,没加。
+- 没有重建数据。重建之后 `edgar-v5` 的段落多 3 条(另有 8.26 的变化),验证集不变。新增的 3 条模型没有读过。
+
+**代码量**:非测试代码加了 19 行(不计空行和注释),测试 64 行。
+
 ## 9. 里程碑
 
 | 阶段 | 内容 | 状态 |
@@ -1517,7 +1574,7 @@ PR 2 合并之后(#12),按顺序做 PR 3a:读到审计报告和附注。计划�
 | M6 | 接入模型:模型驱动执行循环,写操作照样过闸门;业务上限移到执行前检查;Colab 笔记本 | 完成,在 `agent-model` 分支。专家还是规则 |
 | M7 | 图 2 的步骤计划(C3)、专家规则进配置(D1 收尾)、图 4a 的加额度(E6);清理:删掉 `demo`、`bench` 命令,接口和命令行只输出稳定的 JSON,两条执行路径共用请求构造和发送;失败场景加到 13 个 | 完成,在 `agent-model` 分支。Colab 上 82 个测试、四次模型任务、13 个场景都通过,PostgreSQL 上三个迁移都跑过。对照检查后的修复见 8.7,修完后在 Colab 上重跑:91 个测试、四次模型任务、13 个场景都通过 |
 | M8 | 研究和回测,见 8.9 到 8.14 | 进行中:R1、R2、R4 完成;2026-11-29 第一次在真实 SEC 数据上跑通(50 只、60 期),词规则修过之后剩下的命中全是真的;R5 代码完成并在 L4 上量过(114 对人工标注):qwen3.8:27b 在其他负面上比关键词准,但两个模型在会否决的负面上都没过 0.8,按规则不换;用户复核了标注;数据泄露核查见 8.13;Gemini 第二次审查和数据核查之后修了引文核对、文本清洗、没标签的财务项目和研究的轮数(8.14),新口径下的数字待重算;第三段的频率已算出,等用户定;两个新场景还没让真模型跑 |
-| Phase 1 | 投研后端工程化,四个 PR,见 8.15 | PR 1(价格截止日、并发阅读、自动推进)和它的两处遗留(8.17)、PR 2(往前走的记录,8.19、8.20)、PR 3a(搜到再读,8.21、8.22)都已合进 main;段落的读法等第六张表的标注和一次 L4 才能过线;标注工具(8.24)已合进 main(#15);跨年对比第一版(8.25,PR 3b 的第一块)在 `yoy-diff` 分支;PR 3b 的其余部分和 PR 4 未开始 |
+| Phase 1 | 投研后端工程化,四个 PR,见 8.15 | PR 1(价格截止日、并发阅读、自动推进)和它的两处遗留(8.17)、PR 2(往前走的记录,8.19、8.20)、PR 3a(搜到再读,8.21、8.22)都已合进 main;段落的读法等第六张表的标注和一次 L4 才能过线;风险因素里 SEC 了结的事项在别处没写时补上(8.27),在 `sec-settled` 分支,不改验证集;标注工具(8.24)已合进 main(#15);跨年对比第一版(8.25,PR 3b 的第一块)在 `yoy-diff` 分支;PR 3b 的其余部分和 PR 4 未开始 |
 | 切节修复 | 正文里提到的条目不再当成标题,见 8.16 | 完成,合进 main;数据已重建到 `edgar-v5` 和 `validation-v3`,qwen3.8:27b 在新文本上仍过线,见 8.18;没有文本的 38 份年报也切出来了(8.23,#14),`edgar-v5` 已重建;缺业务或风险因素的 68 份年报里 55 份补齐,越过新认出标题的 5 节截到那里(8.26),在 `cut-missing-items` 分支,数据还没有重建 |
 
 ## 10. 代码量
