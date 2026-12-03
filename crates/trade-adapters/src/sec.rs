@@ -5,7 +5,8 @@
 //! printed, cached or written to any file. Without a contact no request is made. Every
 //! answer is cached, so a rerun asks the SEC nothing it already has.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -492,6 +493,13 @@ static ENTITY: LazyLock<Regex> = LazyLock::new(|| pattern(r"&(#x?[0-9a-fA-F]+|[a
 static SPACE: LazyLock<Regex> = LazyLock::new(|| pattern(r"\s+"));
 static HEADING: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"(?i)item\s*(\d{1,2}\s*[abc]?)(?:\s*[.:\u{2014}\u{2013}-])+"));
+/// Item headings as some reports write them: with no mark after the number ("ITEM 1A Risk
+/// Factors", General Mills 2011 to 2019) or with the word broken by a stray space ("I tem
+/// 1A.", "It em 3.", Union Pacific 2015 to 2020). A number with no mark after it takes its
+/// letter only when the letter stands alone: "Item 1 Business" is item 1, not 1B.
+static LOOSE_HEADING: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(r"(?i)\bi\s?t\s?e\s?m\s*(\d{1,2}(?:\s*[abc]\b)?)(?:\s*[.:\u{2014}\u{2013}-])*")
+});
 /// What leads to an item's number when the text only mentions the item: a word ("see Item
 /// 1A", "See also \u{201c}Item 1A", "under: \u{201c}Item 7", "required for Item 1A"), an opening
 /// quote, or the comma, semicolon or bracket of a list ("Financial Statements and
@@ -629,45 +637,34 @@ pub fn sections(document: &str, limit: usize) -> BTreeMap<String, String> {
     sections_of_text(&plain_text(document), limit)
 }
 
-/// `sections` on a 10-K already turned into plain text.
+/// `sections` on a 10-K already turned into plain text. The headings are looked for as
+/// they are usually written; only a report where that finds no section at all is searched
+/// for headings written loosely, and only one where those find none either is cut by the
+/// index of its items (see [`under_index`]).
 fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
-    let headings: Vec<(usize, usize, String)> = HEADING
-        .captures_iter(text)
-        .filter_map(|found| {
-            let (whole, item) = (found.get(0)?, found.get(1)?);
-            let named = mentioned(&text[..whole.start()]) || closes_a_quote(&text[whole.end()..]);
-            (!named).then(|| {
-                let item: String = item.as_str().split_whitespace().collect();
-                (whole.start(), whole.end(), item.to_ascii_lowercase())
-            })
-        })
-        .collect();
+    let mut spans = under_headings(text, &headings(text, &HEADING));
+    if spans.is_empty() {
+        spans = under_headings(text, &headings(text, &LOOSE_HEADING));
+    }
+    if spans.is_empty() {
+        spans = under_index(text);
+    }
     let mut found = BTreeMap::new();
     // What the passages are not taken from: the text before the first section, the risk
     // factors, and the part of every other section that is sent as it is.
     let mut read_already = Vec::new();
     let mut risk = None;
-    for (name, item, title) in SECTIONS {
-        let title = pattern(title);
-        let (from, to) = headings
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, end, which))| which == item && title.is_match(&text[*end..]))
-            .map(|(k, (_, end, _))| (*end, headings.get(k + 1).map_or(text.len(), |next| next.0)))
-            .max_by_key(|(from, to)| to - from)
-            .unwrap_or_default();
+    for (name, from, to) in spans {
         let body = &text[from..to];
-        if body.len() > 500 {
-            let long = LONG_SECTIONS.contains(&name);
-            let limit = if long { 2 * limit } else { limit };
-            let cut = cut_to(body.trim(), limit);
-            let sent = from + (body.len() - body.trim_start().len()) + cut.len();
-            if name == "risk_factors" {
-                risk = Some((from, to));
-            }
-            read_already.push((from, if name == "risk_factors" { to } else { sent }));
-            found.insert(name.to_string(), cut);
+        let long = LONG_SECTIONS.contains(&name);
+        let limit = if long { 2 * limit } else { limit };
+        let cut = cut_to(body.trim(), limit);
+        let sent = from + (body.len() - body.trim_start().len()) + cut.len();
+        if name == "risk_factors" {
+            risk = Some((from, to));
         }
+        read_already.push((from, if name == "risk_factors" { to } else { sent }));
+        found.insert(name.to_string(), cut);
     }
     // A report none of whose sections is found has no passages either: nothing tells its
     // cover page from its body, and a report of passages alone would pass for the latest.
@@ -678,6 +675,342 @@ fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
         }
     }
     found
+}
+
+/// The item headings in `text` that `pattern` finds, without the mentions in running text:
+/// where each starts and ends, and its item number. A number with no mark after it is a
+/// heading only before a title, which opens with a capital or a bracket ("Item 4
+/// [Reserved]"): "Item 8 of this report" is not one.
+fn headings(text: &str, pattern: &Regex) -> Vec<(usize, usize, String)> {
+    pattern
+        .captures_iter(text)
+        .filter_map(|found| {
+            let (whole, item) = (found.get(0)?, found.get(1)?);
+            let title = text[whole.end()..].trim_start().chars().next();
+            let bare = whole.end() == item.end()
+                && !title.is_some_and(|first| first.is_uppercase() || first == '[');
+            let named = mentioned(&text[..whole.start()]) || closes_a_quote(&text[whole.end()..]);
+            (!bare && !named).then(|| {
+                let item: String = item.as_str().split_whitespace().collect();
+                (whole.start(), whole.end(), item.to_ascii_lowercase())
+            })
+        })
+        .collect()
+}
+
+/// Where each section stands under `headings`: its name, and where its body starts and
+/// ends. A section runs to the next heading, the longest of several candidates is the
+/// section, and one of 500 characters or fewer is left out.
+fn under_headings(
+    text: &str,
+    headings: &[(usize, usize, String)],
+) -> Vec<(&'static str, usize, usize)> {
+    let mut spans = Vec::new();
+    for (name, item, title) in SECTIONS {
+        let title = pattern(title);
+        let (from, to) = headings
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, end, which))| which == item && title.is_match(&text[*end..]))
+            .map(|(k, (_, end, _))| (*end, headings.get(k + 1).map_or(text.len(), |next| next.0)))
+            .max_by_key(|(from, to)| to - from)
+            .unwrap_or_default();
+        if to - from > 500 {
+            spans.push((name, from, to));
+        }
+    }
+    spans
+}
+
+/// An item's number in an index of items: "Item 1A.", "ITEM 7". "Item 601(a)" is not one.
+static INDEX_ITEM: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"(?i)\bitem\s*(\d{1,2}(?:\s*[abc])?)\b(?:\s*[.:])?"));
+/// A page or a run of pages as an index lists them: "27", "27-32", "9 - 24".
+static PAGES: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"(\d{1,3})(?:\s*[\u{2013}\u{2014}-]\s*(\d{1,3}))?"));
+/// What ends an item's title in an index, when no page number does.
+static TITLE_END: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"(?i)\bpages?\b|\bnot\s+applicable\b|\bnone\b|\bpart\s+[iv]+\b|:"));
+/// What may stand between the pages listed before an item and the item: nothing, or the
+/// part that starts with it ("PART II. 51 ITEM 5").
+static BEFORE_ITEM: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"(?i)^[\s,]*(?:part\s+[iv]+\.?)?[\s,]*$"));
+static NUMBER: LazyLock<Regex> = LazyLock::new(|| pattern(r"\d+"));
+
+/// A number where it stands in the text: its start, its end and its value.
+type Mark = (usize, usize, u32);
+
+/// An item in a report's index of its items: its number, its title, the pages listed.
+struct Listed {
+    item: String,
+    title: String,
+    pages: Vec<(u32, u32)>,
+}
+
+impl Listed {
+    /// The pages the item itself is on: the longest run of pages listed (the first of
+    /// those as long), or the first page where no run is listed. The others point to
+    /// where the item is touched on ("Pages 4 - 5, 18 - 42, 45 - 47").
+    fn pages(&self) -> Option<(u32, u32)> {
+        let longest = (self.pages.iter().rev())
+            .filter(|(first, last)| last > first)
+            .max_by_key(|(first, last)| last - first);
+        longest.or(self.pages.first()).copied()
+    }
+}
+
+/// The pages listed in a stretch of an index, and where each stands in it. A number is a
+/// page when it stands alone: "13(r)", "10-K" and "601(a)" are not pages.
+fn listed_pages(part: &str) -> Vec<(Range<usize>, (u32, u32))> {
+    PAGES
+        .captures_iter(part)
+        .filter_map(|found| {
+            let whole = found.get(0)?;
+            let alone = (part[..whole.start()].chars().next_back()).is_none_or(char::is_whitespace)
+                && (part[whole.end()..].chars().next())
+                    .is_none_or(|next| next.is_whitespace() || next == ',');
+            let first: u32 = found[1].parse().ok()?;
+            let last = found.get(2).and_then(|last| last.as_str().parse().ok());
+            alone.then(|| (whole.range(), (first, last.unwrap_or(first).max(first))))
+        })
+        .collect()
+}
+
+/// A report's index of its items, where it has one: where the index stands, and the items
+/// it lists. An index is twelve item numbers or more with no more than 600 characters from
+/// one to the next; of several, the last. It lists each item's pages after the item
+/// ("Item 1A. Risk Factors Pages 53 - 67") or before it ("29 ITEM 1A. Risk Factors").
+fn index(text: &str) -> Option<(Range<usize>, Vec<Listed>)> {
+    let items: Vec<(Range<usize>, String)> = INDEX_ITEM
+        .captures_iter(text)
+        .filter_map(|found| {
+            let item: String = found.get(1)?.as_str().split_whitespace().collect();
+            Some((found.get(0)?.range(), item.to_ascii_lowercase()))
+        })
+        .collect();
+    let run = (items.chunk_by(|one, next| next.0.start - one.0.start <= 600))
+        .rfind(|run| run.len() >= 12)?;
+    // The last item's entry is read for a hundred characters: what follows the index is
+    // not told from it, and may hold numbers that are no pages ("December 31, 2023").
+    let last = run[run.len() - 1].0.end;
+    let end = (text[last..].char_indices().nth(100)).map_or(text.len(), |c| last + c.0);
+    let pages_first = (text[..run[0].0.start].trim_end()).ends_with(|c: char| c.is_ascii_digit());
+    let mut listed = Vec::new();
+    for (k, (at, item)) in run.iter().enumerate() {
+        let entry = &text[at.end..run.get(k + 1).map_or(end, |next| next.0.start)];
+        let found = listed_pages(entry);
+        let title_end = (found.first().map(|(page, _)| page.start).into_iter())
+            .chain(TITLE_END.find(entry).map(|end| end.start()))
+            .min()
+            .unwrap_or(entry.len());
+        let pages = if pages_first {
+            // Only the pages that stand right before the item are its own.
+            let before = match k.checked_sub(1) {
+                Some(last) => &text[run[last].0.end..at.start],
+                None => {
+                    let near = text[..at.start].char_indices().rev().nth(39);
+                    &text[near.map_or(0, |c| c.0)..at.start]
+                }
+            };
+            let mut edge = before.len();
+            let mut own = Vec::new();
+            for (page, pages) in listed_pages(before).into_iter().rev() {
+                if !BEFORE_ITEM.is_match(&before[page.end..edge]) {
+                    break;
+                }
+                own.insert(0, pages);
+                edge = page.start;
+            }
+            own
+        } else {
+            found.into_iter().map(|(_, pages)| pages).collect()
+        };
+        listed.push(Listed {
+            item: item.clone(),
+            title: entry[..title_end].trim().to_string(),
+            pages,
+        });
+    }
+    Some((run[0].0.start..end, listed))
+}
+
+/// The marks that rise through the text in the heaviest chain: each number greater than
+/// the one before by no more than `most`, and standing after it. `marks` are in the order
+/// of the text, each with its weight. Of two chains as heavy, the tighter one is kept.
+fn rising(marks: &[(Mark, usize)], most: u32) -> Vec<Mark> {
+    let mut by_number: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (k, ((_, _, number), _)) in marks.iter().enumerate() {
+        by_number.entry(*number).or_default().push(k);
+    }
+    // The weight of the heaviest chain that ends with each mark, and the mark before it.
+    let mut best: Vec<(usize, Option<usize>)> = marks.iter().map(|m| (m.1, None)).collect();
+    for (number, here) in &by_number {
+        for &k in here {
+            let ((start, _, _), weight) = marks[k];
+            let before = (by_number.range(number.saturating_sub(most)..*number))
+                .flat_map(|(_, earlier)| earlier)
+                .filter(|&&j| marks[j].0.1 <= start)
+                .max_by_key(|&&j| (best[j].0, j));
+            if let Some(&j) = before {
+                best[k] = (best[j].0 + weight, Some(j));
+            }
+        }
+    }
+    let mut at = (0..marks.len()).max_by_key(|&k| (best[k].0, k));
+    let mut chain = Vec::new();
+    while let Some(k) = at {
+        chain.push(marks[k].0);
+        at = best[k].1;
+    }
+    chain.reverse();
+    chain
+}
+
+/// The page numbers at the feet of a report's pages, outside its index. A page number
+/// stands alone, and next to it the same word page after page: "Annual Report 26", "26
+/// Honeywell International Inc.", "Risk Factors 37". So the numbers that stand alone are
+/// sorted by the word before and by the word after, and a word marks pages when its
+/// numbers count up through the text (by one, or by two where left and right pages
+/// differ), five or more of them and six in ten of all it has. "$" and "Note" stand
+/// before many numbers too, but those do not count up. The marks of all such words are
+/// then put in one chain, and a mark weighs as much as its word's chain is long, so a page
+/// number is not put aside for a stray number.
+fn page_marks(text: &str, index: &Range<usize>) -> Vec<Mark> {
+    let mut beside: HashMap<(bool, &str), Vec<(Mark, usize)>> = HashMap::new();
+    for number in NUMBER.find_iter(text).filter(|n| n.len() <= 3) {
+        let (before, after) = (&text[..number.start()], &text[number.end()..]);
+        let alone = before.chars().next_back().is_none_or(char::is_whitespace)
+            && after.chars().next().is_none_or(char::is_whitespace);
+        let Ok(value) = number.as_str().parse() else {
+            continue;
+        };
+        if !alone || index.contains(&number.start()) {
+            continue;
+        }
+        let mark = ((number.start(), number.end(), value), 1);
+        if let Some(word) = before.split_whitespace().next_back() {
+            beside.entry((false, word)).or_default().push(mark);
+        }
+        if let Some(word) = after.split_whitespace().next() {
+            beside.entry((true, word)).or_default().push(mark);
+        }
+    }
+    let mut weights: BTreeMap<Mark, usize> = BTreeMap::new();
+    for numbers in beside.values() {
+        let chain = rising(numbers, 2);
+        if chain.len() >= 5 && chain.len() * 10 >= numbers.len() * 6 {
+            for mark in &chain {
+                let weight = weights.entry(*mark).or_default();
+                *weight = (*weight).max(chain.len());
+            }
+        }
+    }
+    rising(&weights.into_iter().collect::<Vec<_>>(), u32::MAX)
+}
+
+/// Where an item's title heads its section on a page of the text. The title is the first
+/// two words the index gives it. It heads a section where it opens with a capital and is
+/// not a mention in running text, by the rules for item numbers; the last 80 characters of
+/// a page are its foot, which may name the section the page is in. A title in capitals is
+/// taken first. One not in capitals counts only on a page whose start is `known`: the
+/// first page with a number is not told from the cover and the table of contents before
+/// it, and the contents list every title.
+fn heading(text: &str, page: Range<usize>, title: &str, known: bool) -> Option<usize> {
+    let words: Vec<String> = title
+        .split_whitespace()
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|word| !word.is_empty())
+        .take(2)
+        .map(|word| regex::escape(word).replace(['\'', '\u{2019}'], "['\u{2019}]"))
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let title = Regex::new(&format!(r"(?i)\b{}\b", words.join(r"\s+"))).ok()?;
+    let hits: Vec<Range<usize>> = title
+        .find_iter(&text[page.clone()])
+        .map(|hit| page.start + hit.start()..page.start + hit.end())
+        .filter(|hit| hit.start + 80 <= page.end)
+        .filter(|hit| text[hit.start..].starts_with(char::is_uppercase))
+        .filter(|hit| !mentioned(&text[..hit.start]) && !closes_a_quote(&text[hit.end..]))
+        .collect();
+    let capitals = |hit: &&Range<usize>| !text[hit.start..hit.end].contains(char::is_lowercase);
+    let first = hits
+        .iter()
+        .find(capitals)
+        .or(hits.first().filter(|_| known));
+    first.map(|hit| hit.start)
+}
+
+/// Where the sections stand in a report that has an index of its items in place of
+/// headings over them ("Form 10-K Cross-Reference Index": Intel since 2017, McDonald's
+/// since 2019, Honeywell since 2020). The index names the pages of each item, the pages are
+/// found by the numbers at their feet, and a section starts where its title heads it on
+/// the item's first page. A section whose first page is not found, or whose title does not
+/// head it there, is left out: the pages of several items overlap, and a page holds the
+/// end of one item before the start of the next.
+///
+/// A section ends at the next heading found this way, of any item in the index, and no
+/// later than the end of its last page. An item with one page listed runs to the page
+/// before the next page the index lists for any item, or to the end of its own page when
+/// it lists none.
+fn under_index(text: &str) -> Vec<(&'static str, usize, usize)> {
+    let Some((index, listed)) = index(text) else {
+        return Vec::new();
+    };
+    let marks = page_marks(text, &index);
+    if marks.len() < 20 {
+        return Vec::new();
+    }
+    let foot = |page: u32| marks.iter().find(|mark| mark.2 == page);
+    // Where a page starts and ends, and whether its start is known: a page starts where
+    // the number of the page before ends, and the first number has none before it.
+    let page = |number: u32| -> Option<(Range<usize>, bool)> {
+        let end = foot(number)?.0;
+        match number == marks[0].2 {
+            true => Some((0..end, false)),
+            false => Some((foot(number.checked_sub(1)?)?.1..end, true)),
+        }
+    };
+    let headed: Vec<Option<(usize, u32, u32)>> = listed
+        .iter()
+        .map(|entry| {
+            let (first, last) = entry.pages()?;
+            let (on, known) = page(first)?;
+            Some((heading(text, on, &entry.title, known)?, first, last))
+        })
+        .collect();
+    let mut spans = Vec::new();
+    for (name, item, _) in SECTIONS {
+        let found = listed.iter().position(|entry| entry.item == item);
+        let Some((from, first, last)) = found.and_then(|k| headed[k]) else {
+            continue;
+        };
+        let last = if last > first {
+            last
+        } else {
+            let starts = listed
+                .iter()
+                .flat_map(|entry| &entry.pages)
+                .map(|pages| pages.0);
+            starts
+                .filter(|page| *page > first)
+                .min()
+                .map_or(first, |next| next - 1)
+        };
+        let page_end =
+            (marks.iter().find(|mark| mark.2 >= last)).map_or(index.start, |mark| mark.0);
+        let next = headed
+            .iter()
+            .flatten()
+            .map(|heading| heading.0)
+            .filter(|at| *at > from);
+        let to = next.min().map_or(page_end, |next| next.min(page_end));
+        if to > from + 500 {
+            spans.push((name, from, to));
+        }
+    }
+    spans
 }
 
 /// The words a 10-K states these in, wherever it does: doubt about going on as a going
@@ -1644,5 +1977,261 @@ pub(crate) mod tests {
         assert!(found["business"].ends_with("We call it \"the Plan.\""));
         // A heading may have two marks after its number.
         assert!(found["controls"].starts_with("CONTROLS AND PROCEDURES No material weakness"));
+    }
+
+    /// Headings as General Mills wrote them from 2011 to 2019: no mark after the number.
+    /// "Item 1 Business" is item 1 and not 1B, and "Item 8 of this report" is no heading.
+    #[test]
+    fn a_heading_may_have_no_mark_after_its_number() {
+        let contents = "<p>Item 1 Business 3 Item 1A Risk Factors 8 Item 1B Unresolved Staff \
+                        Comments 12 Item 7 Management's Discussion 16 Item 8 Financial \
+                        Statements 40</p>";
+        let page = format!(
+            "{contents}<p>ITEM 1 Business</p><p>{}Terms are defined in Item 8 of this report. \
+             {}</p><p>ITEM 1A Risk Factors</p><p>{}</p><p>ITEM 1B Unresolved Staff Comments</p>\
+             <p>None.</p><p>ITEM 7 Management's Discussion and Analysis</p><p>{}</p>\
+             <p>ITEM 8 Financial Statements and Supplementary Data</p><p>{}</p>",
+            "We make cereal. ".repeat(40),
+            "We also make yogurt. ".repeat(30),
+            "Demand may fall. ".repeat(40),
+            "Sales rose. ".repeat(60),
+            "Inventories are stated at cost. ".repeat(40),
+        );
+        let found = sections(&page, 6_000);
+        assert!(found["business"].starts_with("Business We make cereal."));
+        assert!(found["business"].ends_with("We also make yogurt."));
+        assert!(found["risk_factors"].starts_with("Risk Factors Demand may fall."));
+        assert!(found["risk_factors"].ends_with("Demand may fall."));
+        assert!(found["mdna"].ends_with("Sales rose."));
+    }
+
+    /// Headings as Union Pacific's reports of 2015 to 2020 have them: the table of contents
+    /// is whole, and in the body a stray space breaks the word ("I tem", "It em").
+    #[test]
+    fn a_heading_may_have_its_word_broken_by_a_space() {
+        let page = format!(
+            "<p>Item 1. Business 5 Item 1A. Risk Factors 10 Item 3. Legal Proceedings 16 \
+             Item 4. Mine Safety Disclosures 19</p><p>PA RT I It em 1. Business</p><p>{}</p><p>I tem 1A. Risk Factors</p><p>The \
+             information set forth in this It em 1A should be read with the rest. {}</p>\
+             <p>It em 3. Legal Proceedings</p><p>{}</p><p>It em 4. Mine Safety Disclosures</p>",
+            "We run a railroad. ".repeat(40),
+            "Demand may fall. ".repeat(40),
+            "We are involved in claims. ".repeat(30),
+        );
+        let found = sections(&page, 6_000);
+        assert!(found["business"].starts_with("Business We run a railroad."));
+        assert!(found["business"].ends_with("We run a railroad."));
+        assert!(found["risk_factors"].starts_with("Risk Factors The information set forth"));
+        assert!(found["risk_factors"].ends_with("Demand may fall."));
+        assert!(found["legal"].ends_with("We are involved in claims."));
+    }
+
+    /// The loose headings are looked for only when the usual ones give no section at all: a
+    /// report that was cut before is cut the same way, and what was read of it stands.
+    #[test]
+    fn loose_headings_are_not_looked_for_where_the_usual_ones_are_found() {
+        let page = format!(
+            "<h2>Item 1. Business</h2><p>{}</p><p>ITEM 7 Management's Discussion</p><p>{}</p>",
+            "We make widgets. ".repeat(40),
+            "Sales rose. ".repeat(60),
+        );
+        let found = sections(&page, 6_000);
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["business"]);
+        assert!(found["business"].ends_with("Sales rose."));
+    }
+
+    /// A report with a number at the foot of each page and an index of its items on the
+    /// last one: the pages as plain text, and the foot of each.
+    fn paged(pages: &[String], foot: impl Fn(usize) -> String) -> String {
+        let pages = pages.iter().enumerate();
+        let pages: Vec<String> = pages
+            .map(|(k, page)| format!("{page} {}", foot(k + 1)))
+            .collect();
+        pages.join(" ")
+    }
+
+    /// Twenty-four pages as McDonald's lays them out: no item heads a section, each title
+    /// does, and the index on the last page lists the pages after each item.
+    fn indexed_report(discussion: &str) -> String {
+        let fill = |words: &str, times: usize| format!("{words} ").repeat(times);
+        let mut pages: Vec<String> = (1..=24)
+            .map(|_| fill("Amounts are in millions.", 25))
+            .collect();
+        pages[0] = "ACME CORPORATION Annual Report on Form 10-K".to_string();
+        pages[1] =
+            "Contents Business 3 Risk Factors 5 Legal Proceedings 9 Management's Discussion \
+                    and Analysis 10 Controls and Procedures 22"
+                .to_string();
+        pages[2] = format!("BUSINESS SUMMARY {}", fill("We make widgets.", 40));
+        pages[3] = fill("We also repair them.", 40);
+        pages[4] = format!("RISK FACTORS {}", fill("Demand may fall.", 40));
+        for page in &mut pages[5..8] {
+            *page = fill("Costs may rise, as in Note 7 and in $ 7 of fees.", 20);
+        }
+        pages[8] = format!(
+            "PROPERTIES We own a plant. LEGAL PROCEEDINGS {} MINE SAFETY DISCLOSURES Not \
+             applicable. {}",
+            fill("We are a party to claims.", 30),
+            fill("Our officers are listed here.", 20)
+        );
+        pages[9] = format!("{discussion} {}", fill("Sales rose.", 60));
+        pages[21] = format!(
+            "Controls and Procedures {} OTHER MATTERS {}",
+            fill("An evaluation was conducted.", 30),
+            fill("Nothing else is reported.", 10)
+        );
+        pages[22] = fill("Exhibit: Amended and Restated Credit Agreement.", 20);
+        pages[23] = "Form 10-K Cross-Reference Index Page reference Part I Item 1 Business Pages \
+                     3-4 Item 1A Risk Factors Pages 5-8 Item 1B Unresolved Staff Comments Not \
+                     applicable Item 2 Properties Page 9 Item 3 Legal Proceedings Page 9 Item 4 \
+                     Mine Safety Disclosures Page 9 Part II Item 5 Market for Common Equity Page \
+                     15 Item 6 [Reserved] Not applicable Item 7 Management\u{2019}s Discussion and \
+                     Analysis Pages 3, 10-15 Item 7A Market Risk Page 14 Item 8 Financial \
+                     Statements Pages 16-21 Item 9 Changes in Accountants Not applicable Item 9A \
+                     Controls and Procedures Page 22 Item 9B Other Information Not applicable Item \
+                     15 Exhibits and Schedules Pages 16-21, 23 Item 16 Summary Not applicable \
+                     Signatures Page 25 (a) Filed no later than 120 days after December 31, 2025."
+            .to_string();
+        paged(&pages, |page| {
+            format!("Acme Corporation 2025 Annual Report {page}")
+        })
+    }
+
+    /// A report with a cross-reference index in place of item headings, as McDonald's has
+    /// filed since 2019 and Intel since 2017: the sections are those on the pages the index
+    /// names, from the title that heads each.
+    #[test]
+    fn a_report_with_an_index_of_its_items_is_cut_by_its_pages() {
+        let report = indexed_report("MANAGEMENT'S DISCUSSION AND ANALYSIS");
+        let found = sections(&report, 6_000);
+        assert_eq!(
+            found.keys().collect::<Vec<_>>(),
+            ["business", "controls", "legal", "mdna", "risk_factors"]
+        );
+        // The first numbered page comes after the cover and the contents, which name every
+        // title: the section starts at the title in capitals, and ends with its last page.
+        assert!(found["business"].starts_with("BUSINESS SUMMARY We make widgets."));
+        assert!(
+            found["business"].ends_with("We also repair them. Acme Corporation 2025 Annual Report")
+        );
+        // The numbers in the text ("Note 7", "$ 7") are not taken for page numbers.
+        assert!(found["risk_factors"].starts_with("RISK FACTORS Demand may fall."));
+        assert!(found["risk_factors"].ends_with("Acme Corporation 2025 Annual Report"));
+        assert!(!found["risk_factors"].contains("PROPERTIES"));
+        // A page shared by several items: the section runs from its title to the next.
+        assert!(found["legal"].starts_with("LEGAL PROCEEDINGS We are a party to claims."));
+        assert!(found["legal"].ends_with("We are a party to claims."));
+        // Of the pages listed for an item, the longest run is where it stands.
+        assert!(found["mdna"].starts_with("MANAGEMENT'S DISCUSSION AND ANALYSIS Sales rose."));
+        // An item with one page listed ends before the next page the index lists for any
+        // item: the exhibits on the page after are not part of it.
+        assert!(found["controls"].starts_with("Controls and Procedures An evaluation"));
+        assert!(found["controls"].contains("Nothing else is reported."));
+        assert!(!found["controls"].contains("Restated"));
+    }
+
+    /// The index names a page, not the place on it: where the item's title does not head a
+    /// section there, the section is left out. The others are found as before.
+    #[test]
+    fn an_item_whose_title_does_not_head_its_page_is_left_out() {
+        let named = "Results are discussed here; see \u{201c}Management's Discussion and \
+                     Analysis\u{201d} in our proxy statement and in Management's Discussion and \
+                     Analysis elsewhere.";
+        let found = sections(&indexed_report(named), 6_000);
+        assert_eq!(
+            found.keys().collect::<Vec<_>>(),
+            ["business", "controls", "legal", "risk_factors"]
+        );
+    }
+
+    /// The index as Honeywell has laid it out since 2021: each item's pages stand before
+    /// it, the number of a page is on the left of one foot and the right of the next, and
+    /// Item 1 is called by the company's name.
+    #[test]
+    fn an_index_may_list_the_pages_before_each_item() {
+        let fill = |words: &str, times: usize| format!("{words} ").repeat(times);
+        let mut pages: Vec<String> = (1..=24)
+            .map(|_| fill("Amounts are in millions.", 25))
+            .collect();
+        pages[1] = format!(
+            "TABLE OF CONTENTS ABOUT ACME {}",
+            fill("We make widgets.", 40)
+        );
+        pages[4] = format!(
+            "TABLE OF CONTENTS RISK FACTORS {}",
+            fill("Demand may fall.", 40)
+        );
+        pages[8] = format!(
+            "UNRESOLVED STAFF COMMENTS None. LEGAL PROCEEDINGS {} MINE SAFETY DISCLOSURES None. {}",
+            fill("We are a party to claims.", 30),
+            fill("Our officers are listed here.", 20)
+        );
+        pages[9] = format!(
+            "MANAGEMENT'S DISCUSSION AND ANALYSIS {}",
+            fill("Sales rose.", 60)
+        );
+        pages[21] = format!(
+            "CONTROLS AND PROCEDURES {}",
+            fill("We evaluated our controls.", 30)
+        );
+        pages[23] = "FORM 10-K CROSS-REFERENCE INDEX Page(s) PART I 2 ITEM 1 About Acme 9 \
+                     Information About our Executive Officers 5 ITEM 1A. Risk Factors 9 ITEM 1B. \
+                     Unresolved Staff Comments 9 ITEM 2 Properties 9 ITEM 3 Legal Proceedings 9 \
+                     ITEM 4 Mine Safety Disclosures PART II. 16 ITEM 5 Market for Common Equity \
+                     ITEM 6 [Reserved] 10 - 15 , 17 - 18 ITEM 7 Management\u{2019}s Discussion and \
+                     Analysis 16 ITEM 7A. Market Risks 19 ITEM 8 Financial Statements 22 ITEM 9 \
+                     Changes in Accountants 22 ITEM 9A. Controls and Procedures 23 ITEM 9B. Other \
+                     Information 23 ITEM 15 Exhibits ITEM 16 Summary"
+            .to_string();
+        let report = paged(&pages, |page| match page % 2 {
+            0 => format!("{page} Acme International Inc."),
+            _ => format!("Acme International Inc. {page}"),
+        });
+        let found = sections(&report, 6_000);
+        assert!(found["business"].starts_with("ABOUT ACME We make widgets."));
+        // One page is listed for the risk factors: they run to the page before the next
+        // page the index lists, which is where the legal proceedings are.
+        assert!(found["risk_factors"].starts_with("RISK FACTORS Demand may fall."));
+        assert!(found["risk_factors"].ends_with("Amounts are in millions."));
+        assert!(!found["risk_factors"].contains("UNRESOLVED"));
+        assert!(found["legal"].starts_with("LEGAL PROCEEDINGS We are a party to claims."));
+        assert!(found["legal"].ends_with("We are a party to claims."));
+        assert!(found["mdna"].starts_with("MANAGEMENT'S DISCUSSION AND ANALYSIS Sales rose."));
+        assert!(found["controls"].starts_with("CONTROLS AND PROCEDURES We evaluated"));
+    }
+
+    /// What an index lists, in both layouts, and what it does not: a rule of Regulation
+    /// S-K is no item, and a date after the last item is no page.
+    #[test]
+    fn an_index_lists_each_item_with_its_title_and_pages() {
+        let items = "Item 1. Business: General development of business Pages 3 - 9 , 20 \
+                     Description of business Pages 3 - 36 , 63 - 64 Item 1A. Risk Factors Pages \
+                     48 - 62 Item 1B. Unresolved Staff Comments None Item 2. Properties Pages 14 , \
+                     66 Item 3. Legal Proceedings Pages 108 - 111 Item 4. Mine Safety Disclosures \
+                     None Item 5. Market Pages 11 , 66 - 67 Item 6. [Reserved] Item 7. \
+                     Management's Discussion and Analysis: Liquidity Pages 5 - 6 , 42 - 44 Results \
+                     of operations Pages 5 - 6 , 21 - 42 Item 7A. Market Risk Pages 64 - 65 Item \
+                     8. Financial Statements Pages 70 - 114 Item 9A. Controls and Procedures Page \
+                     115 Item 9B. Other Information Disclosure pursuant to Section 13(r) Page 69 \
+                     Item 15. Exhibits Pages 70 - 114 , 116 - 120 Item 16. Form 10-K Summary None";
+        let text = format!(
+            "Portions are omitted pursuant to Item 601(a)(5) of Regulation S-K. Form 10-K \
+             Cross-Reference Index {items} Signatures Page 122 (a) Incorporated by reference to \
+             the proxy statement, to be filed within 120 days of December 30, 2023."
+        );
+        let (place, listed) = index(&text).unwrap();
+        assert!(text[place].starts_with("Item 1. Business"));
+        let entry = |item: &str| listed.iter().find(|entry| entry.item == item).unwrap();
+        assert_eq!(listed.len(), 15);
+        assert_eq!(
+            (entry("1").title.as_str(), entry("1").pages()),
+            ("Business", Some((3, 36)))
+        );
+        assert_eq!(entry("1a").pages, [(48, 62)]);
+        assert_eq!(entry("2").pages(), Some((14, 14)));
+        assert_eq!(entry("7").pages(), Some((21, 42)));
+        assert_eq!(entry("9b").pages, [(69, 69)]);
+        assert_eq!(entry("16").pages, [(122, 122)]);
+        assert!(index("Item 1. Business. Item 1A. Risk Factors. Item 7. Discussion.").is_none());
     }
 }
