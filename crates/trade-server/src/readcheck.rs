@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
 
+use serde::Serialize;
 use serde_json::{Value, json};
 use trade_adapters::FixtureMarket;
 use trade_core::{PASSAGES, UntrustedFiling, sha256_hex};
@@ -127,6 +128,56 @@ type Pairs = BTreeMap<(String, String), String>;
 /// One report read and one item: what recall is counted over.
 type Unit = (usize, String);
 
+/// How one reader read one class of items: its pairs and how many were labelled, how many
+/// of those were right, and how many of the reports' true items it found.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct ClassScore {
+    reported: usize,
+    labelled: usize,
+    precision: Option<f64>,
+    precision_interval_95: Option<[f64; 2]>,
+    true_in_pool: usize,
+    found: usize,
+    /// None with fewer than `ENOUGH` true items to count over.
+    recall: Option<f64>,
+    recall_interval_95: Option<[f64; 2]>,
+    recall_insufficient_sample: bool,
+}
+
+type Scores = BTreeMap<&'static str, ClassScore>;
+
+/// Whether a model's reading clears the bar, class by class.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct Bar {
+    /// Precision of at least `BAR`, and a recall no lower than the keywords' where there are
+    /// enough true items to compare the two; with too few, precision decides.
+    vetoing_negative: bool,
+    other_negative: bool,
+    positive: bool,
+    /// Whether the recalls were compared.
+    recall_compared: bool,
+}
+
+impl Bar {
+    fn of(model: &Scores, keywords: &Scores) -> Self {
+        let clears = |class: &str| model[class].precision.is_some_and(|p| p >= BAR);
+        let (theirs, ours) = (
+            model["vetoing_negative"].recall,
+            keywords["vetoing_negative"].recall,
+        );
+        let recall_ok = match (theirs, ours) {
+            (Some(theirs), Some(keywords)) => theirs >= keywords,
+            _ => true, // too few true cases to compare: precision decides, and says so
+        };
+        Self {
+            vetoing_negative: clears("vetoing_negative") && recall_ok,
+            other_negative: clears("other_negative"),
+            positive: clears("positive"),
+            recall_compared: theirs.is_some(),
+        }
+    }
+}
+
 /// Precision of one reader's pairs and its recall of the reports' items, class by class.
 /// `report_of` says which report a record belongs to.
 fn score(
@@ -135,7 +186,7 @@ fn score(
     truth: &BTreeMap<&'static str, BTreeSet<Unit>>,
     class_of: &BTreeMap<String, &'static str>,
     report_of: &BTreeMap<&str, usize>,
-) -> BTreeMap<&'static str, Value> {
+) -> Scores {
     let mut out = BTreeMap::new();
     for class in ["vetoing_negative", "other_negative", "positive"] {
         let mine: Vec<&(String, String)> = (reported.keys())
@@ -158,17 +209,17 @@ fn score(
         let recall = (pool.len() >= ENOUGH).then(|| found as f64 / pool.len() as f64);
         out.insert(
             class,
-            json!({
-                "reported": mine.len(),
-                "labelled": judged.len(),
-                "precision": precision,
-                "precision_interval_95": (!judged.is_empty()).then(|| wilson(right, judged.len())),
-                "true_in_pool": pool.len(),
-                "found": found,
-                "recall": recall,
-                "recall_interval_95": (pool.len() >= ENOUGH).then(|| wilson(found, pool.len())),
-                "recall_insufficient_sample": pool.len() < ENOUGH,
-            }),
+            ClassScore {
+                reported: mine.len(),
+                labelled: judged.len(),
+                precision,
+                precision_interval_95: (!judged.is_empty()).then(|| wilson(right, judged.len())),
+                true_in_pool: pool.len(),
+                found,
+                recall,
+                recall_interval_95: (pool.len() >= ENOUGH).then(|| wilson(found, pool.len())),
+                recall_insufficient_sample: pool.len() < ENOUGH,
+            },
         );
     }
     out
@@ -306,7 +357,8 @@ pub async fn read_check(
         .collect();
 
     let scored = |pairs: &Pairs| score(pairs, &labelled, &truth, &class_of, &report_of);
-    let mut readers = json!({"keywords": scored(&keywords)});
+    let keyword_scores = scored(&keywords);
+    let mut readers = json!({"keywords": keyword_scores});
     let mut out = json!({
         "reports": chosen.len(),
         "flagged_reports": flagged,
@@ -320,17 +372,6 @@ pub async fn read_check(
     if let Some(reader) = reader {
         let name = reader.model.name().to_string();
         let scores = scored(&model);
-        let ours = &readers["keywords"];
-        let precision = |class: &str| scores[class]["precision"].as_f64();
-        let clears = |class: &str| precision(class).is_some_and(|p| p >= BAR);
-        let vetoing = &scores["vetoing_negative"];
-        let recall_ok = match (
-            vetoing["recall"].as_f64(),
-            ours["vetoing_negative"]["recall"].as_f64(),
-        ) {
-            (Some(theirs), Some(keywords)) => theirs >= keywords,
-            _ => true, // too few true cases to compare: precision decides, and says so
-        };
         // The first reply is a warm-up: the model was being loaded.
         let mut seconds: Vec<f64> = stats.seconds.iter().skip(1).copied().collect();
         seconds.sort_by(f64::total_cmp);
@@ -346,12 +387,7 @@ pub async fn read_check(
             // With several replies asked for at once, each takes longer and all take less.
             "wall_seconds": wall_seconds,
             "usd": stats.usd,
-            "meets_the_bar": {
-                "vetoing_negative": clears("vetoing_negative") && recall_ok,
-                "other_negative": clears("other_negative"),
-                "positive": clears("positive"),
-                "recall_compared": vetoing["recall"].is_number(),
-            },
+            "meets_the_bar": Bar::of(&scores, &keyword_scores),
         });
         readers[name] = json!(scores);
     }
@@ -362,6 +398,49 @@ pub async fn read_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scores(precision: f64, recall: Option<f64>) -> Scores {
+        let class = ClassScore {
+            reported: 12,
+            labelled: 12,
+            precision: Some(precision),
+            precision_interval_95: None,
+            true_in_pool: if recall.is_some() { 12 } else { 4 },
+            found: 10,
+            recall,
+            recall_interval_95: None,
+            recall_insufficient_sample: recall.is_none(),
+        };
+        (["vetoing_negative", "other_negative", "positive"].into_iter())
+            .map(|name| (name, class.clone()))
+            .collect()
+    }
+
+    /// The bar a model is measured against: precision of at least 0.8 in each class, and in
+    /// the vetoing class a recall no lower than the keywords', compared only when there are
+    /// enough true items to.
+    #[test]
+    fn the_bar_takes_precision_and_in_the_vetoing_class_recall_against_the_keywords() {
+        let keywords = scores(0.6, Some(0.84));
+        let close = Bar::of(&scores(0.97, Some(0.83)), &keywords);
+        assert_eq!(
+            close,
+            Bar {
+                vetoing_negative: false,
+                other_negative: true,
+                positive: true,
+                recall_compared: true
+            },
+            "a recall one point below the keywords' does not clear it"
+        );
+        assert!(Bar::of(&scores(0.97, Some(0.84)), &keywords).vetoing_negative);
+        assert!(!Bar::of(&scores(0.79, Some(0.95)), &keywords).vetoing_negative);
+        let few = Bar::of(&scores(0.9, None), &scores(0.6, None));
+        assert!(
+            few.vetoing_negative && !few.recall_compared,
+            "too few: precision decides"
+        );
+    }
 
     #[test]
     fn wilson_intervals_by_hand() {
