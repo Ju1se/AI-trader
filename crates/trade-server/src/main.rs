@@ -4,9 +4,10 @@
 //! [--model NAME] [--reader-model NAME] [--reader-replies DIR] [--reader-concurrency N]
 //! [--reports N] [--specialist NAME] [--passages] [--approve-as NAME]`, `trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N]
 //! [--text-years N] [--positions N] [--refresh]`, `trade forward --root DIR` with the options
-//! of `data` and of `research`, `trade texts --root DIR --filings FILE`, and `trade
+//! of `data` and of `research`, `trade texts --root DIR --filings FILE`, `trade
 //! <label-sheet|label-enter|label-check> --root DIR [--sheet PATH] [--first-row N]
-//! [--answers FILE] [--by NAME] [--revise] [--pin]`.
+//! [--answers FILE] [--by NAME] [--revise] [--pin]`, and `trade changes --root DIR --ticker T
+//! [--as-of DATE]`.
 //!
 //! `serve` and `agent` use a model behind an OpenAI-compatible API when `--model-url` and
 //! `--model` are given (or `AITRADER_MODEL_URL` and `AITRADER_MODEL`; `AITRADER_MODEL_API_KEY`
@@ -89,6 +90,12 @@
 //! `label-check` says where the labels stand against the texts of `--root`: a label whose
 //! record has another text now counts for nothing in `read-check`. `--pin` gives the labels
 //! that name no text the text their record has in this folder.
+//!
+//! `changes --ticker T` sets a company's latest annual report against the one before it:
+//! the passages of the business and risk-factor sections that are new, those that are gone,
+//! and the sentences reworded. The sections are compared whole, cut from the text of each
+//! report as the folder keeps it; no model reads anything and nothing is fetched. With
+//! `--as-of` the latest report is the latest one filed by that day.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -105,6 +112,7 @@ use trade_core::{
 use trade_quant::{pitfalls, quant_schedule, settle};
 use trade_server::agent::{ModelPrice, OBSERVATION, REPLY};
 use trade_server::api::step_view;
+use trade_server::changes::report_changes;
 use trade_server::data::{BENCHMARK, DEFAULT_TICKERS, DataArgs, TextArgs, build_root, build_texts};
 use trade_server::evaluate::{evaluate, record};
 use trade_server::labels::{self, Row, Texts};
@@ -126,7 +134,8 @@ const USAGE: &str = "usage: trade <serve|agent|backtest|evaluate|research|track|
     trade texts --root DIR --filings FILE\n       \
     trade label-sheet --root DIR --sheet PATH [--first-row N] [the options of read-check]\n       \
     trade label-enter --root DIR --sheet PATH --answers FILE --by NAME [--revise]\n       \
-    trade label-check --root DIR [--pin]";
+    trade label-check --root DIR [--pin]\n       \
+    trade changes --root DIR --ticker T [--as-of DATE]";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -174,6 +183,8 @@ struct Args {
     revise: bool,
     /// `label-check`: give the labels that name no text the text their record has now.
     pin: bool,
+    /// `changes`: the company whose last two annual reports are compared.
+    ticker: Option<String>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -209,6 +220,7 @@ fn parse_args() -> Result<Args> {
         by: None,
         revise: false,
         pin: false,
+        ticker: None,
     };
     let mut root = None;
     while let Some(flag) = args.next() {
@@ -236,7 +248,7 @@ fn parse_args() -> Result<Args> {
             parsed.pin = true;
             continue;
         }
-        const FLAGS: [&str; 21] = [
+        const FLAGS: [&str; 22] = [
             "--db",
             "--as-of",
             "--root",
@@ -258,6 +270,7 @@ fn parse_args() -> Result<Args> {
             "--first-row",
             "--answers",
             "--by",
+            "--ticker",
         ];
         if !FLAGS.contains(&flag.as_str()) {
             return Err(format!("unknown flag {flag:?}; {USAGE}").into());
@@ -298,6 +311,7 @@ fn parse_args() -> Result<Args> {
             }
             "--answers" => parsed.answers = Some(PathBuf::from(value)),
             "--by" => parsed.by = Some(value),
+            "--ticker" => parsed.ticker = Some(value),
             _ => parsed.approve_as = Some(value),
         }
     }
@@ -812,6 +826,13 @@ async fn run() -> Result<()> {
             track(root, &s.track.horizons_days, cost, BENCHMARK)?
         }
         "label-sheet" | "label-enter" | "label-check" => label(&h, &args).await?,
+        "changes" => {
+            let root = (args.out.as_ref())
+                .ok_or("changes needs --root: a data folder that keeps its reports' text")?;
+            let ticker = (args.ticker.as_deref()).ok_or("changes needs --ticker: a company")?;
+            let official = &s.research.official_sources;
+            report_changes(&h.market, official, root, ticker, args.as_of.as_deref())?
+        }
         "read-check" => {
             let labels = repository().join(LABELS);
             let official = &s.research.official_sources;

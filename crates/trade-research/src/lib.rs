@@ -5,6 +5,7 @@
 //! sets (`[specialists.*]`), so it changes without recompiling; `Default` holds the values
 //! of the Python MVP.
 
+pub mod changes;
 pub mod committee;
 pub use committee::{InvestmentCommittee, TargetPortfolio};
 
