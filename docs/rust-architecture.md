@@ -1553,7 +1553,7 @@ PR 2 合并之后(#12),按顺序做 PR 3a:读到审计报告和附注。计划�
 - **调查进行中的写法在风险因素里同样不认,这次没有加**(这次只管了结的事项),但量了:
   - 「the SEC is conducting a formal investigation」(Southern FY2016、Alta Mesa FY2018)、「the Federal Trade Commission and the SEC, are investigating」(Target FY2014–2015)、「cooperate with the SEC's investigation」(Meta Materials FY2022)这些年报,同一件事都已经在段落里。
   - **沃尔玛 FY2013–FY2017 不一样。** 风险因素写着司法部和 SEC 在调查它的反腐问题:FY2013 到 FY2016 是「we have been informed by the DOJ and the SEC that we are the subject of their respective investigations」,FY2017 是「voluntarily disclosed ... to the DOJ and the SEC. We have been cooperating with those agencies」。这五份 10-K 的正文没有管理层讨论和附注(都在附件 13 的年报里,全文只有 12 万到 15 万字符),法律诉讼一节只写了相关的股东诉讼,没有写 SEC 的调查,所以这五份一条段落都没有;footnote 专家又不读风险因素。也就是说,沃尔玛这几年被 SEC 调查这件事,现在的阅读看不到。
-  - 按补位的规则加上「we are the subject of ... investigations」这类写法:验证集不变,`edgar-v5` 多出沃尔玛 FY2013–FY2016 四份(FY2017 的写法要另认)。段落接进研究之后,沃尔玛在 2013-03-26 到 2017-03-30 之间会按 SEC 调查计入否决,FY2017 也认的话到 2018-03-29(FY2018 起的年报正文里有附注,段落已经搜到了)。影响比微软大,留给用户定。
+  - 按补位的规则加上「we are the subject of ... investigations」这类写法:验证集不变,`edgar-v5` 多出沃尔玛 FY2013–FY2016 四份(FY2017 的写法要另认)。段落接进研究之后,沃尔玛在 2013-03-26 到 2017-03-30 之间会按 SEC 调查计入否决,FY2017 也认的话到 2018-03-29(FY2018 起的年报正文里有附注,段落已经搜到了)。影响比微软大。用户定了先不加(2026-12-03),所以沃尔玛这几年的 SEC 调查,阅读仍然看不到。
 - 原来的三种写法(`SEC_ACTED`)没有改成补位。改的话,验证集里 CPI Aero FY2019、Molycorp FY2012、Iconix FY2016 的风险因素那段会去掉(它们别处也有 SEC 的段落),这三条在第六张表上(第 205 到 207、218、223 到 225 行)。等段落过线之后可以一起考虑。
 - 补位看的是「别处有没有 SEC 的段落」,不看别处说的是不是同一件事。如果别处只有一段无关的 SEC 文字,风险因素里的和解就不取。两份数据里没有遇到。
 - 认的是这两份数据里见到的写法和它们的近亲(issued、instituting 一类的停止令,consented to 判决)。「offer of settlement」「agreement in principle」这类写法两份数据里没有,没加。
