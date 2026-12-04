@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use trade_adapters::kept_prices;
 use trade_core::{date_of_day, day_number};
 
-use crate::jsonl;
+use crate::forward::{Weights, research_lines};
 
 /// With fewer settled records than this, a mean says nothing yet: the backtest's own bar.
 const ENOUGH: usize = 24;
@@ -62,20 +62,10 @@ impl Kept<'_> {
     }
 }
 
-/// The weights a ledger line holds under `key`, if it holds any.
-fn weights(headline: &Value, key: &str) -> Option<BTreeMap<String, f64>> {
-    let held = headline.get(key)?.as_object()?;
-    Some(
-        held.iter()
-            .filter_map(|(ticker, weight)| Some((ticker.clone(), weight.as_f64()?)))
-            .collect(),
-    )
-}
-
 /// One selection settled from `from` to `to`. Every holding needs a price on both days.
 fn settle(
     kept: &mut Kept<'_>,
-    held: &BTreeMap<String, f64>,
+    held: &Weights,
     (from, to): (&str, &str),
     days: &[String],
     cost: f64,
@@ -128,9 +118,7 @@ pub fn track(root: &Path, horizons: &[u32], cost: f64, index: &str) -> Result<Va
     let ledger = root.join("experiments.jsonl");
     std::fs::metadata(&ledger).map_err(|e| format!("{}: {e}", ledger.display()))?;
     // A line this cannot read is said, not skipped: the ledger is the record.
-    let lines: Vec<Value> = (jsonl::values::<Value>(&ledger)?.into_iter())
-        .filter(|line| line["kind"] == "research")
-        .collect();
+    let lines = research_lines(&ledger)?;
     let raw = root.join("raw");
     let mut kept = Kept {
         folder: &raw,
@@ -150,42 +138,17 @@ pub fn track(root: &Path, horizons: &[u32], cost: f64, index: &str) -> Result<Va
     let mut waiting: BTreeMap<(u32, String), (usize, usize)> = BTreeMap::new();
     let mut apart: BTreeMap<(u32, String), (Vec<f64>, usize)> = BTreeMap::new();
     // The latest line first, so that it is the one a day's selection counts from.
-    for line in lines.iter().rev() {
-        let headline = &line["headline"];
-        let Some(as_of) = headline["as_of_date"].as_str() else {
-            return Err(format!("a research line of {} has no date", line["at"]));
-        };
-        let reader = headline["reader"].as_str().unwrap_or("keywords");
-        let gaps = headline["reading_gaps"].as_array().into_iter().flatten();
-        let unread = gaps.clone().any(|g| g == "no_model_reading");
-        // What the line holds, by who chose it. With no reading by the model, what is held
-        // is the keywords' choice, whatever model was named.
-        let mut held: Vec<(String, BTreeMap<String, f64>)> = Vec::new();
-        match (
-            weights(headline, "selection"),
-            weights(headline, "keyword_selection"),
-        ) {
-            (Some(model), Some(keywords)) => {
-                held.extend([(reader.to_string(), model), ("keywords".into(), keywords)])
-            }
-            (Some(only), None) if reader == "keywords" || unread => {
-                held.push(("keywords".into(), only))
-            }
-            (Some(only), None) => held.push((reader.to_string(), only)),
-            (None, _) => {
-                return Err(format!("the research line of {as_of} holds no selection"));
-            }
-        }
-        held.extend(weights(headline, "quant_selection").map(|quant| ("quant".into(), quant)));
+    for (line, research) in lines.iter().rev() {
+        let (as_of, reader) = (research.as_of_date.as_str(), research.reader.as_str());
+        // What the line holds, by who chose it.
+        let held = research.selections()?;
         // Every selection of the line is settled, so that the line's own two readings can
         // be set side by side; but in the totals a day's selection counts once.
         let counts: BTreeSet<String> = (held.iter())
             .filter(|(who, _)| counted.insert((as_of.to_string(), who.clone())))
             .map(|(who, _)| who.clone())
             .collect();
-        let universe: Vec<String> = (headline["universe"].as_array().into_iter().flatten())
-            .filter_map(|t| t.as_str().map(str::to_string))
-            .collect();
+        let universe = &research.universe;
 
         // Bought at the last close known on the record's day.
         let from = days.iter().rev().find(|d| d.as_str() <= as_of);
@@ -212,7 +175,7 @@ pub fn track(root: &Path, horizons: &[u32], cost: f64, index: &str) -> Result<Va
             if !universe.is_empty() {
                 // The equal-weight benchmark of the backtest, over the record's own universe.
                 let (mut sum, mut priced, mut unpriced) = (0.0, 0usize, Vec::new());
-                for ticker in &universe {
+                for ticker in universe {
                     match kept.earned(ticker, from, to)? {
                         Some(earned) => (sum, priced) = (sum + earned, priced + 1),
                         None => unpriced.push(ticker.clone()),
@@ -247,9 +210,7 @@ pub fn track(root: &Path, horizons: &[u32], cost: f64, index: &str) -> Result<Va
             if let (Some((model, mine, earned)), Some((keywords, theirs, their_earned)), true) =
                 (both.0, both.1, reader != "keywords")
             {
-                let only = |held: &BTreeMap<String, f64>,
-                            other: &BTreeMap<String, f64>,
-                            earned: &Value| {
+                let only = |held: &Weights, other: &Weights, earned: &Value| {
                     (held.iter())
                         .filter(|(ticker, _)| !other.contains_key(*ticker))
                         .map(|(ticker, weight)| {
@@ -276,7 +237,7 @@ pub fn track(root: &Path, horizons: &[u32], cost: f64, index: &str) -> Result<Va
             "as_of_date": as_of, "recorded_at": line["at"], "commit": line["commit"],
             "data_sha256": line["data_sha256"], "reader": reader,
             // Readings the model was to make and the keywords made instead.
-            "fell_back": headline["fell_back"],
+            "fell_back": research.fell_back,
             "held": held.iter().map(|(who, _)| who).collect::<Vec<_>>(),
             // Selections a later line of the same day has too: counted there, not here.
             "superseded": (held.iter().map(|(who, _)| who))
@@ -326,43 +287,10 @@ pub fn track(root: &Path, horizons: &[u32], cost: f64, index: &str) -> Result<Va
     }))
 }
 
-/// The ledger's latest research line for `as_of` by `reader`, if it has one: when it was
-/// written, and how many readings fell back to the keywords in it. Lines written before that
-/// count was kept say it in their list of gaps. A ledger that cannot be read is an error, so
-/// that a day is not recorded twice.
-pub fn latest_line(
-    root: &Path,
-    as_of: &str,
-    reader: &str,
-) -> Result<Option<(String, u64)>, String> {
-    let lines: Vec<Value> = jsonl::values(&root.join("experiments.jsonl"))?;
-    let mut matching = lines.into_iter().filter(|line| {
-        let headline = &line["headline"];
-        line["kind"] == "research"
-            && headline["as_of_date"] == as_of
-            && headline["reader"].as_str().unwrap_or("keywords") == reader
-    });
-    let Some(line) = matching.next_back() else {
-        return Ok(None);
-    };
-    let headline = &line["headline"];
-    let fell_back = match headline["fell_back"].as_u64() {
-        _ if reader == "keywords" => 0,
-        Some(fell_back) => fell_back,
-        None if headline["reading_gaps"]
-            .as_array()
-            .is_none_or(Vec::is_empty) =>
-        {
-            0
-        }
-        None => u64::MAX,
-    };
-    Ok(line["at"].as_str().map(|at| (at.to_string(), fell_back)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::forward::latest_line;
 
     /// Weekdays from `first` to `last`.
     fn weekdays(first: &str, last: &str) -> Vec<String> {

@@ -19,7 +19,9 @@ use trade_core::{
 };
 use trade_gate::{DispatchResult, GRANTABLE_LIMITS, GateOutcome, GateRequest, run, used_up_limit};
 use trade_quant::{QuantSecurityResult, score_pit_universe};
-use trade_research::{TargetPortfolio, candidates, omissions, research_report, review};
+use trade_research::{
+    NO_MODEL_READING, ReadBy, TargetPortfolio, candidates, omissions, research_report, review,
+};
 use trade_store::{MemoryItem, Store};
 
 use crate::agent::{AgentModel, cents_up};
@@ -769,13 +771,11 @@ impl Harness {
         if config.reader == ReaderKind::Keywords {
             return Ok(report);
         }
-        let model_read = (decisions.iter().flat_map(|d| &d.worker_outputs)).any(|o| {
-            (o.assumptions.iter())
-                .any(|a| a.starts_with("read_by:") && !a.starts_with("read_by:keywords:"))
-        });
+        let model_read = (decisions.iter().flat_map(|d| &d.worker_outputs))
+            .any(|o| matches!(ReadBy::of(o), Some(ReadBy::Model(_))));
         // No model read: the report is the keywords' own, so there is nothing to set beside it.
         if !model_read {
-            report.data_gaps.push("no_model_reading".into());
+            report.data_gaps.push(NO_MODEL_READING.into());
             return Ok(report);
         }
         let (params, strategy) = (&self.strategy.research, &self.strategy);

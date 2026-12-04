@@ -100,14 +100,10 @@ pub fn research_report(
     }
     let fell_back = (examined.iter())
         .flat_map(|d| &d.worker_outputs)
-        .filter(|o| {
-            o.assumptions
-                .iter()
-                .any(|a| a.starts_with("read_by:keywords:"))
-        })
+        .filter(|o| matches!(ReadBy::of(o), Some(ReadBy::Keywords(_))))
         .count();
     if fell_back > 0 {
-        data_gaps.push(format!("model_reading_fell_back_to_keywords:{fell_back}"));
+        data_gaps.push(format!("{FELL_BACK_TO_KEYWORDS}:{fell_back}"));
     }
     for d in &examined {
         let outputs = &d.worker_outputs;
@@ -296,6 +292,47 @@ pub enum Reading {
     NotRead(String),
 }
 
+/// Who read a specialist's filings, as the specialist's output notes it among its
+/// assumptions (`read_by:<model>`, or `read_by:keywords:<why the model did not>`). An output
+/// with no such note was read by the keywords because nobody asked a model to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadBy<'a> {
+    /// The model, by name.
+    Model(&'a str),
+    /// The keywords, and why the model's reading was not used.
+    Keywords(&'a str),
+}
+
+impl<'a> ReadBy<'a> {
+    const NOTE: &'static str = "read_by:";
+
+    /// The note an output carries for it.
+    pub fn note(self) -> String {
+        match self {
+            Self::Model(model) => format!("{}{model}", Self::NOTE),
+            Self::Keywords(why) => format!("{}keywords:{why}", Self::NOTE),
+        }
+    }
+
+    /// Who read for `output`, if a model was asked to.
+    pub fn of(output: &'a AgentEvidenceOutput) -> Option<Self> {
+        output.assumptions.iter().find_map(|note| {
+            let who = note.strip_prefix(Self::NOTE)?;
+            Some(match who.strip_prefix("keywords:") {
+                Some(why) => Self::Keywords(why),
+                None => Self::Model(who),
+            })
+        })
+    }
+}
+
+/// A research report's gap when a model was to read for its specialists and read none of
+/// it: the report is the keywords' own.
+pub const NO_MODEL_READING: &str = "no_model_reading";
+/// A research report's gap when some readings fell back to the keywords; followed by `:` and
+/// how many.
+pub const FELL_BACK_TO_KEYWORDS: &str = "model_reading_fell_back_to_keywords";
+
 /// Diagram 5 "verify citations": a model finding counts only if its item is one of the
 /// specialist's, and its quote, 20 to 600 characters with at least 12 letters or digits, is
 /// in one of the records sent to it. Items and quotes are compared by their letters and
@@ -425,7 +462,7 @@ impl ModelReadings {
                     .filter(|f| f.injection_flagged || hit_in(&f.record_id))
                     .map(|f| f.record_id.clone())
                     .collect();
-                scan.notes.push(format!("read_by:{}", self.model));
+                scan.notes.push(ReadBy::Model(&self.model).note());
                 if *rejected > 0 {
                     scan.notes
                         .push(format!("model_findings_rejected:{rejected}"));
@@ -440,7 +477,7 @@ impl ModelReadings {
             Some(Reading::NotRead(why)) => why.as_str(),
             None => "no_reading",
         };
-        scan.notes.push(format!("read_by:keywords:{why}"));
+        scan.notes.push(ReadBy::Keywords(why).note());
         scan
     }
 }
