@@ -56,6 +56,22 @@ pub struct TargetPortfolio {
     pub escalated: Vec<String>,
 }
 
+/// What the committee may hold, best consensus first: what the specialists examined and did
+/// not veto, with a positive consensus. The rebalance holds the first of these, and the
+/// evaluation measures the same.
+pub fn eligible(decisions: &[CommitteeDecision]) -> Vec<&CommitteeDecision> {
+    let mut eligible: Vec<&CommitteeDecision> = decisions
+        .iter()
+        .filter(|d| d.reviewed() && !d.hard_veto && d.consensus_score > 0.0)
+        .collect();
+    eligible.sort_by(|a, b| {
+        b.consensus_score
+            .total_cmp(&a.consensus_score)
+            .then_with(|| a.ticker.cmp(&b.ticker))
+    });
+    eligible
+}
+
 impl InvestmentCommittee {
     pub fn evaluate_security(
         &self,
@@ -129,16 +145,10 @@ impl InvestmentCommittee {
             }
         }
 
-        let mut eligible: Vec<&CommitteeDecision> = decisions
-            .iter()
-            .filter(|d| d.reviewed() && !d.hard_veto && d.consensus_score > 0.0)
+        let chosen: Vec<&CommitteeDecision> = eligible(decisions)
+            .into_iter()
+            .take(max_positions)
             .collect();
-        eligible.sort_by(|a, b| {
-            b.consensus_score
-                .total_cmp(&a.consensus_score)
-                .then_with(|| a.ticker.cmp(&b.ticker))
-        });
-        let chosen: Vec<&CommitteeDecision> = eligible.into_iter().take(max_positions).collect();
 
         let mut weights: BTreeMap<String, WeightBps> = BTreeMap::new();
         let mut escalated_selected: Vec<String> = Vec::new();

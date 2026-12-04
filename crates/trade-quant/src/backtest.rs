@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use trade_core::{AsOfDate, Bps, PitMarketSource, UsdCents, round4};
 
-use crate::factors::{FactorParams, score_pit_universe};
+use crate::factors::{FactorParams, QuantSecurityResult, score_pit_universe};
 
 /// What a strategy wants to hold from `date` until the next rebalance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -243,6 +243,31 @@ pub fn equal_weight_top(
         .collect()
 }
 
+/// What the quant screen alone holds from `date`, after holding `held`: the best unvetoed
+/// securities by quant score, `scored` ranking them best first.
+pub fn quant_rebalance(
+    date: &AsOfDate,
+    scored: &[QuantSecurityResult],
+    held: &BTreeMap<String, f64>,
+    config: &BacktestConfig,
+) -> Rebalance {
+    let (vetoed, kept): (Vec<_>, Vec<_>) = scored.iter().partition(|r| r.hard_veto);
+    let ranked: Vec<Candidate> = kept
+        .iter()
+        .map(|r| Candidate {
+            ticker: r.ticker.clone(),
+            score: r.quant_score,
+            adv_usd: r.adv_usd,
+        })
+        .collect();
+    Rebalance {
+        date: date.clone(),
+        weights: equal_weight_top(&ranked, held, config),
+        scores: ranked.into_iter().map(|c| (c.ticker, c.score)).collect(),
+        vetoed: vetoed.iter().map(|r| r.ticker.clone()).collect(),
+    }
+}
+
 /// The quant screen as a strategy: on each date, the best unvetoed securities by quant score.
 pub fn quant_schedule(
     source: &dyn PitMarketSource,
@@ -255,22 +280,9 @@ pub fn quant_schedule(
     for date in dates {
         let snapshot = source.get_pit_snapshot(date, &config.markets)?;
         let scored = score_pit_universe(&snapshot, date, factors);
-        let (vetoed, kept): (Vec<_>, Vec<_>) = scored.iter().partition(|r| r.hard_veto);
-        let ranked: Vec<Candidate> = kept
-            .iter()
-            .map(|r| Candidate {
-                ticker: r.ticker.clone(),
-                score: r.quant_score,
-                adv_usd: r.adv_usd,
-            })
-            .collect();
-        held = equal_weight_top(&ranked, &held, config);
-        schedule.push(Rebalance {
-            date: date.clone(),
-            weights: held.clone(),
-            scores: ranked.into_iter().map(|c| (c.ticker, c.score)).collect(),
-            vetoed: vetoed.iter().map(|r| r.ticker.clone()).collect(),
-        });
+        let rebalance = quant_rebalance(date, &scored, &held, config);
+        held.clone_from(&rebalance.weights);
+        schedule.push(rebalance);
     }
     Ok(schedule)
 }

@@ -7,7 +7,7 @@
 
 pub mod changes;
 pub mod committee;
-pub use committee::{InvestmentCommittee, TargetPortfolio};
+pub use committee::{InvestmentCommittee, TargetPortfolio, eligible};
 
 use std::collections::{BTreeMap, BTreeSet};
 

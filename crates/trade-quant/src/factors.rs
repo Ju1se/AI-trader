@@ -244,12 +244,23 @@ fn winsorize_and_rank_to_signed(values: &[f64]) -> Vec<f64> {
     ranks
 }
 
+/// Enterprise value counts as at least this share of the market value: cash above the market
+/// value makes it zero or negative, and a yield on that has no meaning.
+pub const EV_FLOOR: f64 = 0.1;
+/// Earnings count as at least this share of revenue, so that cash conversion stays finite.
+pub const EARNINGS_FLOOR: f64 = 0.01;
+/// The fewest companies of one industry and market that are ranked among themselves; a
+/// smaller group is ranked with its whole market, and says so.
+pub const MIN_GROUP: usize = 3;
+/// What a company ranked with its whole market says among its assumptions.
+pub const POOLED: &str = "standardized_by_market_fallback";
+
 pub fn compute_raw_factors(row: &PitSecuritySnapshot) -> (BTreeMap<String, f64>, f64) {
     let market_cap = row.market_cap.max(1e-6);
     // Cash above the market value makes enterprise value zero or negative, and a yield on
     // that has no meaning. It counts as at least a tenth of the market value, which still
     // ranks such a company as very cheap.
-    let ev = row.enterprise_value.max(0.1 * market_cap);
+    let ev = row.enterprise_value.max(EV_FLOOR * market_cap);
     let total_assets = row.total_assets.max(1e-6);
     let prev_total_assets = row.prev_total_assets.max(1e-6);
     let avg_ta = 0.5 * (total_assets + prev_total_assets);
@@ -272,7 +283,7 @@ pub fn compute_raw_factors(row: &PitSecuritySnapshot) -> (BTreeMap<String, f64>,
     let raw_accruals = (row.net_income - row.cfo) / avg_ta;
     // Earnings near zero would make cash conversion arbitrarily large, so they count as at
     // least 1% of revenue.
-    let earnings = row.net_income.abs().max(0.01 * revenue);
+    let earnings = row.net_income.abs().max(EARNINGS_FLOOR * revenue);
     let cfo_ni = if earnings > 1e-9 {
         row.cfo / earnings
     } else {
@@ -362,11 +373,11 @@ pub fn score_pit_universe(
     let mut effective_groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
     let mut assumptions = vec![Vec::<String>::new(); n];
     for ((mkt, ind), idxs) in initial_groups {
-        if idxs.len() >= 3 {
+        if idxs.len() >= MIN_GROUP {
             effective_groups.insert((mkt, ind), idxs);
         } else {
             for &i in &idxs {
-                assumptions[i].push("standardized_by_market_fallback".into());
+                assumptions[i].push(POOLED.into());
             }
             effective_groups
                 .entry((mkt, "__fallback__".into()))

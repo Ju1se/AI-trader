@@ -21,10 +21,10 @@ use trade_core::{
     round4, sha256_hex,
 };
 use trade_quant::{
-    BacktestResult, Candidate, QuantSecurityResult, Rebalance, compare, equal_weight_top,
-    score_pit_universe, settle, spearman_ic,
+    BacktestResult, Candidate, EARNINGS_FLOOR, EV_FLOOR, MIN_GROUP, POOLED, QuantSecurityResult,
+    Rebalance, compare, equal_weight_top, quant_rebalance, score_pit_universe, settle, spearman_ic,
 };
-use trade_research::{candidates, review};
+use trade_research::{candidates, eligible, review};
 
 use crate::config::Strategy;
 use crate::jsonl;
@@ -101,17 +101,6 @@ fn pearson(pairs: &[(f64, f64)]) -> Option<f64> {
     (dx > 0.0 && dy > 0.0).then(|| round4(num / (dx * dy).sqrt()))
 }
 
-fn ranked(pairs: Vec<(String, f64, f64)>) -> Vec<Candidate> {
-    pairs
-        .into_iter()
-        .map(|(ticker, score, adv_usd)| Candidate {
-            ticker,
-            score,
-            adv_usd,
-        })
-        .collect()
-}
-
 /// The three portfolios over the strategy's dates, and the diagnostics.
 pub fn evaluate(market: &FixtureMarket, strategy: &Strategy) -> Result<Value, String> {
     let (s, config) = (strategy, &strategy.backtest);
@@ -127,28 +116,10 @@ pub fn evaluate(market: &FixtureMarket, strategy: &Strategy) -> Result<Value, St
     for (k, date) in dates.iter().enumerate() {
         let snapshots = market.get_pit_snapshot(date, &config.markets)?;
         let scored = score_pit_universe(&snapshots, date, &s.factors);
-        let vetoed_quant: Vec<String> = scored
-            .iter()
-            .filter(|q| q.hard_veto)
-            .map(|q| q.ticker.clone())
-            .collect();
-        // The quant screen ranks the unvetoed best first.
-        let quant_ranked = ranked(
-            scored
-                .iter()
-                .filter(|q| !q.hard_veto)
-                .map(|q| (q.ticker.clone(), q.quant_score, q.adv_usd))
-                .collect(),
-        );
-        held_quant = equal_weight_top(&quant_ranked, &held_quant, config);
-        let scores =
-            |list: &[Candidate]| list.iter().map(|c| (c.ticker.clone(), c.score)).collect();
-        quant_arm.push(Rebalance {
-            date: date.clone(),
-            weights: held_quant.clone(),
-            scores: scores(&quant_ranked),
-            vetoed: vetoed_quant,
-        });
+        // The quant screen alone, as the backtest runs it.
+        let quant = quant_rebalance(date, &scored, &held_quant, config);
+        held_quant.clone_from(&quant.weights);
+        quant_arm.push(quant);
 
         // The committee may hold what the specialists examined and did not veto, with a
         // positive consensus, best consensus first.
@@ -170,22 +141,17 @@ pub fn evaluate(market: &FixtureMarket, strategy: &Strategy) -> Result<Value, St
             .iter()
             .map(|q| (q.ticker.as_str(), q.adv_usd))
             .collect();
-        let mut eligible: Vec<&CommitteeDecision> = decisions
-            .iter()
-            .filter(|d| d.reviewed() && !d.hard_veto && d.consensus_score > 0.0)
+        let committee_ranked: Vec<Candidate> = (eligible(&decisions).into_iter())
+            .map(|d| Candidate {
+                ticker: d.ticker.clone(),
+                score: d.consensus_score,
+                adv_usd: adv[d.ticker.as_str()],
+            })
             .collect();
-        eligible.sort_by(|a, b| {
-            b.consensus_score
-                .total_cmp(&a.consensus_score)
-                .then_with(|| a.ticker.cmp(&b.ticker))
-        });
-        let committee_ranked = ranked(
-            eligible
-                .iter()
-                .map(|d| (d.ticker.clone(), d.consensus_score, adv[d.ticker.as_str()]))
-                .collect(),
-        );
         held_committee = equal_weight_top(&committee_ranked, &held_committee, config);
+        let committee_scores: BTreeMap<String, f64> = (committee_ranked.iter())
+            .map(|c| (c.ticker.clone(), c.score))
+            .collect();
         let vetoed_committee: Vec<String> = decisions
             .iter()
             .filter(|d| d.hard_veto)
@@ -194,7 +160,7 @@ pub fn evaluate(market: &FixtureMarket, strategy: &Strategy) -> Result<Value, St
         committee_arm.push(Rebalance {
             date: date.clone(),
             weights: held_committee.clone(),
-            scores: scores(&committee_ranked),
+            scores: committee_scores.clone(),
             vetoed: vetoed_committee.clone(),
         });
         let quant_by_ticker: BTreeMap<String, QuantSecurityResult> = scored
@@ -216,7 +182,7 @@ pub fn evaluate(market: &FixtureMarket, strategy: &Strategy) -> Result<Value, St
                 .iter()
                 .map(|(t, w)| (t.clone(), w.as_ratio()))
                 .collect(),
-            scores: scores(&committee_ranked),
+            scores: committee_scores,
             vetoed: vetoed_committee,
         });
 
@@ -334,18 +300,16 @@ fn count(
     seen.security_dates += snapshots.len();
     let pooled = scored
         .iter()
-        .filter(|q| {
-            q.assumptions
-                .iter()
-                .any(|a| a == "standardized_by_market_fallback")
-        })
+        .filter(|q| q.assumptions.iter().any(|a| a == POOLED))
         .count();
     seen.pooled_small_groups += pooled;
-    seen.dates_with_a_pool_under_3 += usize::from((1..3).contains(&pooled));
+    seen.dates_with_a_pool_under_3 += usize::from((1..MIN_GROUP).contains(&pooled));
     for snap in snapshots {
         seen.operating_loss += usize::from(snap.ebit <= 0.0);
-        seen.cash_above_market_value += usize::from(snap.enterprise_value <= 0.1 * snap.market_cap);
-        seen.earnings_near_zero += usize::from(snap.net_income.abs() < 0.01 * snap.revenue);
+        seen.cash_above_market_value +=
+            usize::from(snap.enterprise_value <= EV_FLOOR * snap.market_cap);
+        seen.earnings_near_zero +=
+            usize::from(snap.net_income.abs() < EARNINGS_FLOOR * snap.revenue);
     }
     let industry: BTreeMap<&str, &str> = snapshots
         .iter()
