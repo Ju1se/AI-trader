@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use trade_adapters::kept_prices;
 use trade_core::{date_of_day, day_number};
 
+use crate::jsonl;
+
 /// With fewer settled records than this, a mean says nothing yet: the backtest's own bar.
 const ENOUGH: usize = 24;
 
@@ -124,8 +126,11 @@ fn settle(
 /// read the same day): each selection of a day counts once, from the latest line that has it.
 pub fn track(root: &Path, horizons: &[u32], cost: f64, index: &str) -> Result<Value, String> {
     let ledger = root.join("experiments.jsonl");
-    let text =
-        std::fs::read_to_string(&ledger).map_err(|e| format!("{}: {e}", ledger.display()))?;
+    std::fs::metadata(&ledger).map_err(|e| format!("{}: {e}", ledger.display()))?;
+    // A line this cannot read is said, not skipped: the ledger is the record.
+    let lines: Vec<Value> = (jsonl::values::<Value>(&ledger)?.into_iter())
+        .filter(|line| line["kind"] == "research")
+        .collect();
     let raw = root.join("raw");
     let mut kept = Kept {
         folder: &raw,
@@ -137,15 +142,6 @@ pub fn track(root: &Path, horizons: &[u32], cost: f64, index: &str) -> Result<Va
         None => return Err(format!("no kept prices for {index} in {}", raw.display())),
     };
     let last = days.last().cloned().unwrap_or_default();
-    let mut lines = Vec::new();
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        // A line this cannot read is said, not skipped: the ledger is the record.
-        let line: Value =
-            serde_json::from_str(line).map_err(|e| format!("bad ledger line: {e}"))?;
-        if line["kind"] == "research" {
-            lines.push(line);
-        }
-    }
 
     let mut records = Vec::new();
     let mut counted: BTreeSet<(String, String)> = BTreeSet::new();
@@ -330,19 +326,25 @@ pub fn track(root: &Path, horizons: &[u32], cost: f64, index: &str) -> Result<Va
     }))
 }
 
-/// The ledger's latest research line for `as_of` by `reader`: when it was written, and how
-/// many readings fell back to the keywords in it. Lines written before that count was kept
-/// say it in their list of gaps.
-pub fn latest_line(root: &Path, as_of: &str, reader: &str) -> Option<(String, u64)> {
-    let ledger = std::fs::read_to_string(root.join("experiments.jsonl")).ok()?;
-    let lines = (ledger.lines()).filter_map(|l| serde_json::from_str::<Value>(l).ok());
-    let mut matching = lines.filter(|line| {
+/// The ledger's latest research line for `as_of` by `reader`, if it has one: when it was
+/// written, and how many readings fell back to the keywords in it. Lines written before that
+/// count was kept say it in their list of gaps. A ledger that cannot be read is an error, so
+/// that a day is not recorded twice.
+pub fn latest_line(
+    root: &Path,
+    as_of: &str,
+    reader: &str,
+) -> Result<Option<(String, u64)>, String> {
+    let lines: Vec<Value> = jsonl::values(&root.join("experiments.jsonl"))?;
+    let mut matching = lines.into_iter().filter(|line| {
         let headline = &line["headline"];
         line["kind"] == "research"
             && headline["as_of_date"] == as_of
             && headline["reader"].as_str().unwrap_or("keywords") == reader
     });
-    let line = matching.next_back()?;
+    let Some(line) = matching.next_back() else {
+        return Ok(None);
+    };
     let headline = &line["headline"];
     let fell_back = match headline["fell_back"].as_u64() {
         _ if reader == "keywords" => 0,
@@ -355,7 +357,7 @@ pub fn latest_line(root: &Path, as_of: &str, reader: &str) -> Option<(String, u6
         }
         None => u64::MAX,
     };
-    Some((line["at"].as_str()?.to_string(), fell_back))
+    Ok(line["at"].as_str().map(|at| (at.to_string(), fell_back)))
 }
 
 #[cfg(test)]
@@ -582,12 +584,12 @@ mod tests {
             &[],
             &lines,
         );
-        let latest = |reader: &str| latest_line(&root, "2026-01-09", reader);
+        let latest = |reader: &str| latest_line(&root, "2026-01-09", reader).unwrap();
         assert_eq!(latest("qwen3.8:27b"), Some(("t3".into(), 1)));
         assert_eq!(latest("keywords"), Some(("t2".into(), 0)));
         assert_eq!(latest("old-model"), Some(("t4".into(), 0)));
         assert_eq!(latest("older-model"), Some(("t5".into(), u64::MAX)));
-        assert_eq!(latest_line(&root, "2026-01-08", "keywords"), None);
+        assert_eq!(latest_line(&root, "2026-01-08", "keywords").unwrap(), None);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

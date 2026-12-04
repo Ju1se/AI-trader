@@ -27,6 +27,7 @@ use trade_quant::{
 use trade_research::{candidates, review};
 
 use crate::config::Strategy;
+use crate::jsonl;
 
 /// What the evaluation does not conclude, stated with every result.
 const REFUSED: [&str; 5] = [
@@ -375,7 +376,8 @@ pub fn now_utc() -> Result<String, String> {
 
 /// Append one run to `<root>/experiments.jsonl` and say which trial it is: how many runs of
 /// this kind there have been on exactly this data, this one included. The data and the
-/// strategy are identified by their SHA-256, the code by its commit.
+/// strategy are identified by their SHA-256, the code by its commit. A ledger line that
+/// cannot be read stops the run: the count would be wrong.
 pub fn record(root: &Path, repo: &Path, kind: &str, headline: Value) -> Result<usize, String> {
     let hash = |file: &str| {
         let path = root.join(file);
@@ -385,12 +387,11 @@ pub fn record(root: &Path, repo: &Path, kind: &str, headline: Value) -> Result<u
     };
     let (data, strategy) = (hash("fixtures/market.json")?, hash("config/strategy.toml")?);
     let ledger = root.join("experiments.jsonl");
-    let earlier = std::fs::read_to_string(&ledger).unwrap_or_default();
-    let trial = 1 + earlier
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|line| line["kind"] == kind && line["data_sha256"] == data.as_str())
-        .count();
+    let earlier: Vec<Value> = jsonl::values(&ledger)?;
+    let trial = 1
+        + (earlier.iter())
+            .filter(|line| line["kind"] == kind && line["data_sha256"] == data.as_str())
+            .count();
     let commit = std::process::Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])
         .current_dir(repo)
@@ -404,10 +405,7 @@ pub fn record(root: &Path, repo: &Path, kind: &str, headline: Value) -> Result<u
         "at": now_utc()?, "kind": kind, "trial": trial, "commit": commit,
         "data_sha256": data, "strategy_sha256": strategy, "headline": headline,
     });
-    let mut text = earlier;
-    text.push_str(&line.to_string());
-    text.push('\n');
-    std::fs::write(&ledger, text).map_err(|e| format!("{}: {e}", ledger.display()))?;
+    jsonl::append(&ledger, &[line.to_string()])?;
     Ok(trial)
 }
 

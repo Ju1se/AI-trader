@@ -8,6 +8,7 @@ pub mod changes;
 pub mod config;
 pub mod data;
 pub mod evaluate;
+mod jsonl;
 pub mod labels;
 pub mod readcheck;
 pub mod reader;

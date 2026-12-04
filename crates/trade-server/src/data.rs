@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 use trade_adapters::{Sources, build_dataset, last_closed_session};
 use trade_core::{AsOfDate, date_of_day, day_number};
 
+use crate::jsonl;
+
 /// Fifty large United States companies across industries, all listed today. Banks and
 /// insurers are left out: the factor model's ratios do not describe them.
 pub const DEFAULT_TICKERS: &str = "AAPL,MSFT,GOOGL,IBM,INTC,CSCO,ORCL,TXN,QCOM,ADBE,\
@@ -289,11 +291,8 @@ pub async fn build_texts(args: &TextArgs) -> Result<Value, String> {
     if args.root.join("Cargo.toml").exists() {
         return Err("refusing to write data into the repository; give --root a new folder".into());
     }
-    let named = |e: &dyn std::fmt::Display| format!("{}: {e}", args.list.display());
-    let list = std::fs::read_to_string(&args.list).map_err(|e| named(&e))?;
-    let wanted: Vec<Wanted> = (list.lines().filter(|line| !line.trim().is_empty()))
-        .map(|line| serde_json::from_str(line).map_err(|e| named(&e)))
-        .collect::<Result<_, _>>()?;
+    std::fs::metadata(&args.list).map_err(|e| format!("{}: {e}", args.list.display()))?;
+    let wanted: Vec<Wanted> = jsonl::values(&args.list)?;
     let sources = Sources::new(args.root.join("raw"), args.sec_contact.clone())?;
     let (mut companies, mut rows) = (Vec::new(), Vec::new());
     let mut failed = serde_json::Map::new();

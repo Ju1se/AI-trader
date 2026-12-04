@@ -7,7 +7,6 @@
 //! reply format reads it again.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -22,6 +21,7 @@ use trade_research::{
 };
 
 use crate::agent::{ModelPrice, json_object};
+use crate::jsonl;
 
 /// The instructions, filled in per specialist.
 pub const TEMPLATE: &str = "prompts/reader.md";
@@ -106,13 +106,9 @@ impl ReadingCache {
     /// The replies kept in `path` so far, and more appended there.
     pub fn file(path: PathBuf) -> Result<Self, String> {
         let mut replies = BTreeMap::new();
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                let cached: Cached =
-                    serde_json::from_str(line).map_err(|e| format!("{}: {e}", path.display()))?;
-                if !replies.get(&cached.key).is_some_and(Cached::readable) {
-                    replies.insert(cached.key.clone(), cached);
-                }
+        for cached in jsonl::values::<Cached>(&path)? {
+            if !replies.get(&cached.key).is_some_and(Cached::readable) {
+                replies.insert(cached.key.clone(), cached);
             }
         }
         Ok(Self {
@@ -132,12 +128,7 @@ impl ReadingCache {
         }
         if let Some(path) = &self.file {
             let line = serde_json::to_string(&cached).map_err(|e| e.to_string())?;
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            writeln!(file, "{line}").map_err(|e| format!("{}: {e}", path.display()))?;
+            jsonl::append(path, &[line])?;
         }
         replies.insert(cached.key.clone(), cached);
         Ok(())

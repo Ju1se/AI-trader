@@ -766,7 +766,7 @@ async fn forward(args: &Args) -> Result<()> {
     let reader = h.reader.as_ref().map_or("keywords", |r| r.model.name());
     // A day is recorded once. Where the model could not read everything, the day is
     // researched again, and a new line written if it could read more by now.
-    let earlier = latest_line(&root, &day, reader);
+    let earlier = latest_line(&root, &day, reader)?;
     let researched = match &earlier {
         Some((at, 0)) => json!({"as_of_date": day, "kept": format!("recorded already, at {at}")}),
         _ => research(&h, args, Some(day.clone()), earlier.map(|(_, n)| n)).await?,
