@@ -168,7 +168,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | `approvals` | 这个任务的批准,格式同批准收件箱 |
 | `draft` | 最新的调仓草稿:`draft_id`、`as_of_date`、`weights`(基点) |
 | `delivery` | 交付清单:`completeness`(`COMPLETE`、`PARTIAL`)、逐条验收结果 `criteria_results`(只有任务类型要求的那几条)、缺口 `gaps`、权重、花费。研究任务另有 `report`,见下 |
-| `handoff` | 交接包:原因、已完成和未完成的动作、已有权重、待回答的问题、接手人 |
+| `handoff` | 交接包:发起人、原始请求、原因、已完成和未完成的动作、已有权重 |
 
 ## 推进
 
@@ -394,5 +394,5 @@ curl -s -H "X-User-Id: alice" $B/v1/metrics/scorecard
 - 机器可读的接口定义(OpenAPI)。原来的 `openapi.json` 是 Python 版生成的,已删除。
 - 任务类型配置的增删改。现在从 `config/task_types/` 读,改了要重启并升版本号。
 - 事件流的身份校验和断线续传。
-- 用模型当专家。现在模型只做主 Agent 的提议,三个专家还是确定性的规则。
+- 接口里选读年报的模型。模型读年报只能在启动服务时用 `--reader-model` 指定,只给只研究的任务用,现在只验证过附注排雷这一个专家(见 [`requirements.md`](requirements.md) 3.2)。
 - 默认的后台自动推进。现在要加 `--auto-advance` 才有,不加时 `advance` 由前端或脚本调用。
