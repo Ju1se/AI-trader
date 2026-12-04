@@ -1160,6 +1160,27 @@ static SEC_ACTED: LazyLock<Regex> = LazyLock::new(|| {
         r"|received\s+an?\s+(?:\w+\s+){0,2}subpoena",
     ))
 });
+/// How the SEC closed a matter with a company, in the words a report uses once it has: a
+/// cease-and-desist order agreed to or issued, a settlement reached with the SEC or a matter
+/// settled, a penalty or disgorgement paid, findings neither admitted nor denied, a judgment
+/// consented to. Each is said as done; "could become subject to injunctions, an
+/// administrative cease and desist order" and "settlement costs" are what might happen. The
+/// words between are a few, and none ends a sentence.
+static SEC_SETTLED: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)(?:agreed|consented|entered|issued|institut(?:ed|ing))\s+(?:\S*[^\s.]\s+){0,6}?",
+        r"cease[\s-]+and[\s-]+desist",
+        r"|(?:(?:reached|entered\s+into)\s+(?:\S*[^\s.]\s+){0,3}?settlements?",
+        r"|settlements?\s+reached|settled)\s+(?:\S*[^\s.]\s+){0,4}?with\s+the\s+",
+        r"(?:(?-i:SEC)|securities\s+and\s+exchange\s+commission)",
+        r"|settled\s+(?:\S*[^\s.]\s+){0,3}?(?:investigation|inquiry|enforcement\s+action|charges)",
+        r"|(?:paid|agreed\s+to\s+pay|required\s+(?:us|it|the\s+company)\s+to\s+pay)\s+",
+        r"(?:\S*[^\s.]\s+){0,6}?(?:(?:civil|monetary)\s+(?:money\s+)?penalt|disgorgement)",
+        r"|without\s+admitting\s+or\s+denying|neither\s+admit(?:s|ted|ting)?\s+nor\s+den(?:y|ies|ied|ying)",
+        r"|did\s+not\s+admit\s+or\s+deny",
+        r"|consented\s+to\s+(?:\S*[^\s.]\s+){0,6}?(?:judgment|injunction|order)",
+    ))
+});
 /// "Amended and Restated Credit Agreement", "amends and restates the agreement", "Restated
 /// Certificate of Incorporation", a plan "restated effective January 1, 2010" or "restated
 /// November 6, 2020": a document written out again, not accounts corrected.
@@ -1244,7 +1265,8 @@ fn idle(kind: usize, text: &str, found: std::ops::Range<usize>) -> bool {
 /// section beyond its cut. Evidence is searched for, as Diagram 5 has it, not hoped to be
 /// in the opening pages: an SEC subpoena disclosed 37,000 characters into the note on
 /// contingencies is found by its words. The risk factors are searched for one thing alone:
-/// what the SEC has done already (see [`SEC_ACTED`]).
+/// what the SEC has done already (see [`SEC_ACTED`]), and how it closed a matter when no
+/// other passage is about the SEC (see [`SEC_SETTLED`]).
 ///
 /// A passage is the 500 characters either side of a trigger (see [`TRIGGERS`]), widened to
 /// whole sentences. Each kind of item gets `budget` characters: its passages are taken in
@@ -1278,12 +1300,20 @@ fn passages(
                     floor(text, found.start.saturating_sub(300))..floor(text, found.end + 300);
                 trigger.is_match(&text[near])
             };
-            let acted = SEC_ACTED.find_iter(&text[from..to]);
-            triggers.extend(
-                acted
+            let said = |words: &Regex| -> Vec<std::ops::Range<usize>> {
+                (words.find_iter(&text[from..to]))
                     .map(|found| from + found.start()..from + found.end())
-                    .filter(named),
-            );
+                    .filter(named)
+                    .collect()
+            };
+            triggers.extend(said(&SEC_ACTED));
+            // How a matter was closed is taken from them only when no other passage is
+            // about the SEC. A report that settled tells it in its notes or legal
+            // proceedings, with the sums; the risk factors' summary comes first in the
+            // report, and would take the share and leave those out.
+            if triggers.is_empty() {
+                triggers.extend(said(&SEC_SETTLED));
+            }
             triggers.sort_unstable_by_key(|found| found.start);
         }
         // Each with where its first trigger ends.
@@ -1929,6 +1959,76 @@ pub(crate) mod tests {
             let found = sections(&risks(said), 3000);
             assert!(found["passages"].contains(said.trim()), "{order}");
         }
+    }
+
+    /// How the SEC closed a matter is taken from the risk factors when no other passage is
+    /// about the SEC, as Microsoft told its cease-and-desist order. A report whose notes
+    /// tell of the SEC keeps their account, and what might happen is no matter closed.
+    #[test]
+    fn how_the_sec_closed_a_matter_is_taken_from_the_risk_factors_when_nothing_else_tells() {
+        let far = "Inventories are stated at cost. ".repeat(60);
+        let risks = |said: &str, notes: &str| {
+            let filler = "Demand may fall. ".repeat(40);
+            let notes = format!("{far}{notes}{far}");
+            report_with_notes("", &notes).replacen(&filler, &format!("{filler}{said}{filler}"), 1)
+        };
+        let ordered = "On July 22, 2019, our subsidiary entered into a non-prosecution agreement \
+                       with the Department of Justice and we agreed to the terms of a cease and \
+                       desist order with the Securities and Exchange Commission. ";
+        for (how, said) in [
+            ("cease and desist", ordered),
+            (
+                "settlement",
+                "On November 22, 2024, we entered into a settlement with the SEC, resolving \
+                 the investigation. ",
+            ),
+            (
+                "reached",
+                "In October 2015 the Company reached a civil settlement with the SEC of \
+                 alleged violations. ",
+            ),
+            (
+                "settled",
+                "We settled civil charges with the SEC, agreeing to an injunction against \
+                 further violations. ",
+            ),
+            (
+                "penalty",
+                "Under the terms of the settlement, we agreed to pay a civil penalty to the \
+                 SEC. ",
+            ),
+            (
+                "neither",
+                "Under the order, the Company neither admits nor denies the SEC's findings. ",
+            ),
+            (
+                "judgment",
+                "The Company consented to the issuance of a final judgment in the action the \
+                 SEC filed. ",
+            ),
+        ] {
+            let found = sections(&risks(said, ""), 3000);
+            assert!(found["passages"].contains(said.trim()), "{how}");
+        }
+        for might in [
+            "If the SEC were to commence legal action, we could become subject to \
+             injunctions, an administrative cease and desist order, and other remedies. ",
+            "Any settlement with the SEC could require us to pay civil penalties and \
+             disgorgement. ",
+            // The words between do not run over the end of a sentence.
+            "We entered the market in 2019. The SEC could issue a cease and desist order. ",
+            // An order of another regulator, with no SEC near it.
+            "In 2019 we agreed to a cease and desist order with the state banking regulator. ",
+        ] {
+            let found = sections(&risks(might, ""), 3000);
+            assert!(!found.contains_key("passages"), "{might}");
+        }
+        let notes = "In May 2013 we received a subpoena from the SEC for documents about our \
+                     points program. ";
+        let found = sections(&risks(ordered, notes), 3000);
+        let passages = &found["passages"];
+        assert!(passages.contains(notes.trim()), "{passages}");
+        assert!(!passages.contains("cease and desist"), "{passages}");
     }
 
     /// The text reads as the page does: a tag inside a line leaves no gap, a block does,
