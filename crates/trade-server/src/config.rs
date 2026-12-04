@@ -3,8 +3,10 @@
 
 use std::path::Path;
 
+use std::collections::BTreeSet;
+
 use serde::Deserialize;
-use trade_core::{AsOfDate, TaskTypeConfig, UsdCents, WeightBps};
+use trade_core::{AsOfDate, PASSAGES, TaskTypeConfig, UsdCents, WeightBps};
 use trade_quant::{BacktestConfig, FactorParams};
 use trade_research::{InvestmentCommittee, Specialists};
 
@@ -85,7 +87,57 @@ impl Strategy {
             WeightBps::new(bps.bps()).map_err(|e| e.0)?;
         }
         strategy.backtest.markets = strategy.markets.clone();
+        strategy
+            .names_hold()
+            .map_err(|e| format!("{}: {e}", path.as_ref().display()))?;
         Ok(strategy)
+    }
+
+    /// Whether the names the strategy matches by are names there are. A misspelt one would
+    /// not fail: a committee weight would fall back to its default, a section would not be
+    /// skipped, an item's meaning would not reach the model.
+    fn names_hold(&self) -> Result<(), String> {
+        let specialists = self.specialists.readers();
+        let mut members: BTreeSet<&str> = specialists.iter().map(|(name, _)| *name).collect();
+        members.insert("quant");
+        let weighted: BTreeSet<&str> = self.committee.weights.keys().map(String::as_str).collect();
+        if weighted != members {
+            return Err(format!(
+                "[committee.weights] names {weighted:?}; the committee is {members:?}"
+            ));
+        }
+        let sections: BTreeSet<&str> = trade_adapters::section_names().chain([PASSAGES]).collect();
+        let mut items = BTreeSet::new();
+        for (name, rules) in &specialists {
+            if let Some(odd) = (rules.skip_sections.iter()).find(|s| !sections.contains(s.as_str()))
+            {
+                return Err(format!(
+                    "[specialists.{name}.filings] skip_sections names {odd:?}; the sections \
+                     are {sections:?}"
+                ));
+            }
+            items.extend(
+                rules
+                    .negative
+                    .iter()
+                    .chain(&rules.positive)
+                    .map(String::as_str),
+            );
+        }
+        let meant: BTreeSet<&str> = self
+            .specialists
+            .meanings
+            .keys()
+            .map(String::as_str)
+            .collect();
+        if !meant.is_empty() && meant != items {
+            let unmeant: Vec<&&str> = items.difference(&meant).collect();
+            let unused: Vec<&&str> = meant.difference(&items).collect();
+            return Err(format!(
+                "[specialists.meanings]: no meaning for {unmeant:?}; no item named {unused:?}"
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -113,4 +165,49 @@ pub fn load_task_types(dir: impl AsRef<Path>) -> Result<Vec<TaskTypeConfig>, Str
 
 fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strategy() -> Strategy {
+        Strategy::load(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/strategy.toml"))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_misspelt_name_in_the_strategy_stops_it_loading() {
+        assert!(strategy().names_hold().is_ok());
+
+        let mut weights = strategy();
+        let moat = weights.committee.weights.remove("moat").unwrap();
+        weights.committee.weights.insert("moats".into(), moat);
+        assert!(
+            weights
+                .names_hold()
+                .unwrap_err()
+                .starts_with("[committee.weights]")
+        );
+
+        let mut skipped = strategy();
+        skipped.specialists.footnote_forensics.filings.skip_sections = vec!["risk-factors".into()];
+        let error = skipped.names_hold().unwrap_err();
+        assert!(
+            error.contains("skip_sections names \"risk-factors\""),
+            "{error}"
+        );
+
+        let mut meant = strategy();
+        let (item, meaning) = meant.specialists.meanings.pop_first().unwrap();
+        meant
+            .specialists
+            .meanings
+            .insert(format!("{item}s"), meaning);
+        let error = meant.names_hold().unwrap_err();
+        assert!(
+            error.contains(&format!("no meaning for [{item:?}]")),
+            "{error}"
+        );
+    }
 }

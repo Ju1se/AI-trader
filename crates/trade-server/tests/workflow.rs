@@ -789,3 +789,49 @@ async fn research_citing_an_unofficial_source_fails_verification() {
     let check = h.verify(&record, &contract, &config).await.unwrap();
     assert_eq!(check.gaps, ["no_official_sources_named"]);
 }
+
+/// A task type that names a plan tool no step runs, or a done criterion the verifier does
+/// not check, is refused when the harness starts: not halfway through a task, after the
+/// orders.
+#[tokio::test]
+async fn a_task_type_with_a_name_there_is_not_is_refused_at_start_up() {
+    let root = common::root();
+    let start = |change: fn(&mut trade_core::TaskTypeConfig)| {
+        let root = root.clone();
+        async move {
+            let mut types = trade_server::load_task_types(root.join("config/task_types")).unwrap();
+            change(types.iter_mut().find(|t| t.task_type == RESEARCH).unwrap());
+            trade_server::Harness::new(
+                trade_store::Store::connect(":memory:").await.unwrap(),
+                trade_adapters::FixtureMarket::load(root.join("fixtures/market.json")).unwrap(),
+                PaperBroker::new(PAPER_BROKER_KEY),
+                Some(PAPER_BROKER_KEY.to_string()),
+                trade_server::Strategy::load(root.join("config/strategy.toml")).unwrap(),
+                types,
+            )
+            .await
+            .err()
+            .map(|e| e.to_string())
+        }
+    };
+    assert_eq!(start(|_| {}).await, None);
+    // A tool the task type allows, that no step of the fixed rules runs.
+    let tool = start(|t| {
+        let tier = t.allowed_tools[&t.plan[0].tool];
+        t.allowed_tools.insert("read_the_tea_leaves".into(), tier);
+        t.plan[0].tool = "read_the_tea_leaves".into();
+    })
+    .await
+    .unwrap_or_default();
+    assert!(
+        tool.contains("a plan step's tool names \"read_the_tea_leaves\""),
+        "{tool}"
+    );
+
+    let criterion = start(|t| t.done_criteria.push("citations_pit_vaild".into())).await;
+    let criterion = criterion.unwrap_or_default();
+    assert!(
+        criterion.contains("done_criteria names \"citations_pit_vaild\""),
+        "{criterion}"
+    );
+}
