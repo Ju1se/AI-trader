@@ -655,9 +655,12 @@ pub fn sections(document: &str, limit: usize) -> BTreeMap<String, String> {
 /// only when the one before finds no section at all: the usual headings, headings written
 /// loosely, and the report's own index of items with the numbers at the feet of its pages.
 ///
-/// A report cut by its headings may still lack a section. Those sections alone are looked
-/// for in a second reading (see [`read_again`]); a section the first reading found stays
-/// as it was cut, so what was read and labelled of it stands.
+/// A report cut by its headings is read a second time (see [`read_again`]). A section the
+/// first reading found keeps its start, so what was read and labelled of it stands, but it
+/// ends at the next heading either reading sees: Medtronic's business for 2011 ran on over
+/// "I tem 1A. Risk Factors" to the properties. One left with 500 characters or fewer only
+/// pointed elsewhere, and is left out as in the first reading. The sections still lacking
+/// are looked for under the second reading's headings.
 fn spans(text: &str) -> Vec<(&'static str, usize, usize)> {
     let mut read = headings(text, &HEADING);
     let mut spans = under_headings(text, &read, false);
@@ -668,8 +671,14 @@ fn spans(text: &str) -> Vec<(&'static str, usize, usize)> {
     if spans.is_empty() {
         return under_index(text);
     }
+    let read = read_again(text, read);
+    for span in &mut spans {
+        let next = read.iter().find(|heading| heading.0 >= span.1);
+        span.2 = next.map_or(span.2, |next| next.0.min(span.2));
+    }
+    spans.retain(|(_, from, to)| to - from > 500);
     if spans.len() < SECTIONS.len() {
-        let again = under_headings(text, &read_again(text, read), true);
+        let again = under_headings(text, &read, true);
         let missing = |again: &(&str, usize, usize)| spans.iter().all(|span| span.0 != again.0);
         let missing: Vec<_> = again.into_iter().filter(missing).collect();
         spans.extend(missing);
@@ -677,9 +686,9 @@ fn spans(text: &str) -> Vec<(&'static str, usize, usize)> {
     spans
 }
 
-/// The headings of a second reading, for the sections the first one, which found `read`,
-/// did not find. It keeps those headings and differs in three things, each seen in reports
-/// whose other sections are cut well:
+/// The headings of a second reading, which ends the sections the first one found and looks
+/// for those it did not (see [`spans`]). It keeps the headings the first one found, `read`,
+/// and differs in three things, each seen in reports whose other sections are cut well:
 ///
 /// - It takes two more kinds of heading: the word broken by a space ([`SPLIT_HEADING`]),
 ///   and one heading over several items ([`JOINT_HEADING`]).
@@ -731,7 +740,7 @@ pub fn kept_text(cache: &Path, accession: &str) -> Option<String> {
 /// they are usually written; only a report where that finds no section at all is searched
 /// for headings written loosely, and only one where those find none either is cut by the
 /// index of its items (see [`under_index`]). A report cut by its headings is read a second
-/// time for the sections it still lacks (see [`read_again`]).
+/// time, for where its sections end and for the sections it still lacks (see [`spans`]).
 fn sections_of_text(text: &str, limit: usize) -> BTreeMap<String, String> {
     let mut found = BTreeMap::new();
     // What the passages are not taken from: the text before the first section, the risk
@@ -2253,37 +2262,71 @@ pub(crate) mod tests {
 
     /// Verizon's report for 2015 and Honeywell's for 2011: some headings are whole and in
     /// others a stray space breaks the word ("I tem 1A."). The first reading cuts by the
-    /// whole ones, and what it found stays as it was cut: the business still runs on to the
-    /// next whole heading. The second reading finds the sections under the broken headings,
-    /// and each ends at the next heading of either kind.
+    /// whole ones, and the business it found ran on over the risk factors to the next whole
+    /// heading. It keeps its start and ends at the broken heading after it. A section that,
+    /// so ended, only points elsewhere is left out. The second reading finds the sections
+    /// under the broken headings, and each ends at the next heading of either kind.
     #[test]
     fn a_broken_item_word_is_read_where_other_headings_are_whole() {
         let page = format!(
             "<p>PART I Item 1. Business</p><p>{}</p>\
              <p>I tem 1A. Risk Factors</p><p>{}</p>\
-             <p>I tem 1B. Unresolved Staff Comments None.</p>\
-             <p>It em 3. Legal Proceedings</p><p>{}</p>\
+             <p>It em 1B. Unresolved Staff Comments None.</p>\
+             <p>Item 3. Legal Proceedings</p><p>See Note 12 to the financial statements.</p>\
              <p>Ite m 4. Mine Safety Disclosures None.</p>\
+             <p>Executive Officers of the Registrant</p><p>{}</p>\
              <p>PART II Item 5. Market for Common Equity</p><p>Our stock is listed.</p>\
              <p>I tem 7. Management's Discussion and Analysis</p><p>{}</p>\
              <p>I tem 7A. Market Risk Little.</p>",
             "We run a network. ".repeat(40),
             "Demand may fall. ".repeat(40),
+            "Jane Roe has been our chief executive since 2012. ".repeat(20),
+            "Sales rose. ".repeat(60),
+        );
+        let text = plain_text(&page);
+        let first = under_headings(&text, &headings(&text, &HEADING), false);
+        let first: Vec<&str> = first.iter().map(|span| span.0).collect();
+        assert_eq!(first, ["business", "legal"]);
+
+        let found = sections(&page, 6_000);
+        assert_eq!(
+            found.keys().collect::<Vec<_>>(),
+            ["business", "mdna", "risk_factors"]
+        );
+        assert!(found["business"].starts_with("Business We run a network."));
+        assert!(found["business"].ends_with("We run a network."));
+        assert!(found["risk_factors"].starts_with("Risk Factors Demand may fall."));
+        assert!(found["risk_factors"].ends_with("Demand may fall."));
+        assert!(found["mdna"].ends_with("Sales rose."));
+    }
+
+    /// Microsoft's report for 2016 and Texas Instruments' for 2015 write "I TEM 9B. OTHER
+    /// INFORMATION" after their controls, which ran on over it to Part III. A found section
+    /// ends at such a heading in every report cut by its headings, also in one that lacks
+    /// no section.
+    #[test]
+    fn a_found_section_ends_at_a_broken_heading_after_it() {
+        let page = format!(
+            "<p>Item 1. Business</p><p>{}</p><p>Item 1A. Risk Factors</p><p>{}</p>\
+             <p>Item 3. Legal Proceedings</p><p>{}</p>\
+             <p>Item 7. Management's Discussion and Analysis</p><p>{}</p>\
+             <p>Item 9A. Controls and Procedures</p><p>{}</p>\
+             <p>I TEM 9B. OTHER INFORMATION Not applicable.</p>\
+             <p>PART III Item 10. Directors</p><p>{}</p>",
+            "We make chips. ".repeat(40),
+            "Demand may fall. ".repeat(40),
             "We are a party to claims. ".repeat(30),
             "Sales rose. ".repeat(60),
+            "No material weakness was identified. ".repeat(20),
+            "Our directors are elected every year. ".repeat(20),
         );
         let found = sections(&page, 6_000);
         assert_eq!(
             found.keys().collect::<Vec<_>>(),
-            ["business", "legal", "mdna", "risk_factors"]
+            ["business", "controls", "legal", "mdna", "risk_factors"]
         );
-        assert!(found["risk_factors"].starts_with("Risk Factors Demand may fall."));
-        assert!(found["risk_factors"].ends_with("Demand may fall."));
-        assert!(found["legal"].starts_with("Legal Proceedings We are a party to claims."));
-        assert!(found["legal"].ends_with("We are a party to claims."));
-        assert!(found["mdna"].ends_with("Sales rose."));
-        assert!(found["business"].starts_with("Business We run a network."));
-        assert!(found["business"].ends_with("Mine Safety Disclosures None. PART II"));
+        assert!(found["controls"].starts_with("Controls and Procedures No material"));
+        assert!(found["controls"].ends_with("No material weakness was identified."));
     }
 
     /// Honeywell's report for 2010 is read by its loose headings, and its business was left
