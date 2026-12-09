@@ -12,10 +12,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 
 use serde_json::{Value, json};
 
-use crate::sec::{AnnualFiling, SOURCE_10K, SecClient, Statement, annual_filings, statement};
+use crate::sec::{
+    AnnualFiling, Hosts, Kept, SOURCE_10K, SecClient, Statement, annual_filings, statement,
+};
 use crate::yahoo::{PriceHistory, fetch_prices};
 
 const MONTH: usize = 21; // trading days
@@ -66,9 +69,19 @@ pub struct Dataset {
 
 /// Where the data comes from: the SEC for annual reports and Yahoo for prices. Every answer
 /// is cached under `raw`, so a rerun fetches only what is new.
+///
+/// Some answers change over time: the SEC's list of tickers, a company's facts and its
+/// latest filings, and prices. Sources that are [asking again](Sources::asking_again) ask
+/// for those whatever is kept. An answer kept before is never deleted first: a new answer
+/// takes its place, and where asking fails the kept one is used and
+/// [said](Sources::not_refreshed). The text of a 10-K never changes and is not asked for
+/// again.
 pub struct Sources {
     sec: SecClient,
     raw: PathBuf,
+    again: bool,
+    /// By the name of the kept answer: why it was not refreshed.
+    stale: Mutex<BTreeMap<String, String>>,
 }
 
 impl Sources {
@@ -78,13 +91,51 @@ impl Sources {
         Ok(Self {
             sec: SecClient::new(raw.join("sec"), sec_contact)?,
             raw,
+            again: false,
+            stale: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Ask again for what changes over time, or not.
+    pub fn asking_again(mut self, again: bool) -> Self {
+        self.again = again;
+        self
+    }
+
+    /// Ask `hosts` in place of the SEC and Yahoo.
+    pub fn at(mut self, hosts: Hosts) -> Self {
+        self.sec.hosts = hosts;
+        self
+    }
+
+    /// The kept answers that were asked for again in vain and used as they were, by name,
+    /// each with why.
+    pub fn not_refreshed(&self) -> BTreeMap<String, String> {
+        let stale = self.stale.lock().unwrap_or_else(PoisonError::into_inner);
+        stale.clone()
+    }
+
+    fn note(&self, name: &str, stale: Option<String>) {
+        if let Some(why) = stale {
+            let mut all = self.stale.lock().unwrap_or_else(PoisonError::into_inner);
+            all.insert(name.to_string(), why);
+        }
+    }
+
+    /// An answer of the SEC that changes over time, kept as `name`.
+    async fn changing(&self, url: &str, name: &str) -> Result<Value, String> {
+        if !self.again {
+            return self.sec.json(url, name).await;
+        }
+        let (value, stale) = self.sec.json_again(url, name).await?;
+        self.note(name, stale);
+        Ok(value)
     }
 
     /// The SEC's number for every ticker it lists.
     pub async fn listed(&self) -> Result<BTreeMap<String, u64>, String> {
-        let url = "https://www.sec.gov/files/company_tickers.json";
-        let rows = self.sec.json(url, "company_tickers.json").await?;
+        let url = format!("{}/files/company_tickers.json", self.sec.hosts.sec);
+        let rows = self.changing(&url, "company_tickers.json").await?;
         let rows = rows.as_object().ok_or("bad_json:company_tickers")?;
         Ok(rows
             .values()
@@ -103,7 +154,15 @@ impl Sources {
         since: &str,
         until: &str,
     ) -> Result<PriceHistory, String> {
-        fetch_prices(&self.sec.http, &self.raw, ticker, since, until).await
+        let asked = (&self.sec.http, self.sec.hosts.yahoo.as_str());
+        let kept = if self.again {
+            Kept::AskAgain
+        } else {
+            Kept::Use
+        };
+        let (prices, stale) = fetch_prices(asked, &self.raw, ticker, (since, until), kept).await?;
+        self.note(&format!("{ticker}-prices-{since}-{until}.json"), stale);
+        Ok(prices)
     }
 
     /// One registrant's XBRL facts and its pages of filings back to `since`, cached under
@@ -114,17 +173,19 @@ impl Sources {
         cik: u64,
         since: &str,
     ) -> Result<(Value, Vec<Value>), String> {
-        let facts_url = format!("https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010}.json");
-        let facts = (self.sec.json(&facts_url, &format!("{name}-facts.json"))).await?;
+        let api = &self.sec.hosts.sec_data;
+        let facts_url = format!("{api}/api/xbrl/companyfacts/CIK{cik:010}.json");
+        let facts = (self.changing(&facts_url, &format!("{name}-facts.json"))).await?;
         Ok((facts, self.filing_pages(name, cik, since).await?))
     }
 
     /// The pages of one registrant's filings back to `since`, cached under `name`.
     async fn filing_pages(&self, name: &str, cik: u64, since: &str) -> Result<Vec<Value>, String> {
-        let (sec, api) = (&self.sec, "https://data.sec.gov");
+        let (sec, api) = (&self.sec, &self.sec.hosts.sec_data);
         let submissions_url = format!("{api}/submissions/CIK{cik:010}.json");
-        let newest = (sec.json(&submissions_url, &format!("{name}-submissions.json"))).await?;
-        // The first page holds the latest thousand filings; older ones are on pages it names.
+        let newest = (self.changing(&submissions_url, &format!("{name}-submissions.json"))).await?;
+        // The first page holds the latest thousand filings; older ones are on pages it names,
+        // which do not change.
         let mut pages = vec![newest.clone()];
         for older in newest
             .pointer("/filings/files")
@@ -759,9 +820,88 @@ mod tests {
     use super::*;
     use crate::FixtureMarket;
     use crate::sec::statement;
-    use crate::sec::tests::{facts, submissions};
+    use crate::sec::tests::{facts, stand_in, submissions};
     use crate::yahoo::Day;
+    use std::sync::atomic::Ordering;
     use trade_core::{AsOfDate, PitMarketSource, date_of_day, day_number};
+
+    /// Sources that ask again replace what changes over time by what they are answered, and
+    /// keep and use what they are not answered, saying so. Answers for other days' prices
+    /// are not touched, and sources that do not ask again ask nobody.
+    #[tokio::test]
+    async fn asking_again_replaces_what_is_answered_and_keeps_the_rest() {
+        let raw = std::env::temp_dir().join(format!("sources-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raw);
+        std::fs::create_dir_all(raw.join("sec")).unwrap();
+        let listed = |tickers: &[&str]| {
+            let rows: BTreeMap<String, Value> = (tickers.iter().enumerate())
+                .map(|(k, ticker)| (k.to_string(), json!({"cik_str": k + 1, "ticker": ticker})))
+                .collect();
+            json!(rows).to_string()
+        };
+        let chart = |close: f64| {
+            let day = day_number("2024-12-30") * 86_400 + 52_200;
+            json!({"chart": {"error": null, "result": [{
+                "timestamp": [day, day + 86_400],
+                "indicators": {"quote": [{"close": [close, close], "volume": [1.0e6, 1.0e6]}]},
+            }]}})
+            .to_string()
+        };
+        let (tickers, today, earlier) = (
+            raw.join("sec/company_tickers.json"),
+            raw.join("AAA-prices-2019-01-01-2024-12-31.json"),
+            raw.join("AAA-prices-2018-12-31-2024-12-30.json"),
+        );
+        std::fs::write(&tickers, listed(&["AAA"])).unwrap();
+        std::fs::write(&today, chart(40.0)).unwrap();
+        std::fs::write(&earlier, chart(39.0)).unwrap();
+        // The SEC lists a second company by now; Yahoo has nothing to say today.
+        let newer = listed(&["AAA", "BBB"]);
+        let (origin, asked) = stand_in(move |path| match path {
+            "/files/company_tickers.json" => (200, newer.clone()),
+            _ => (404, String::new()),
+        });
+        let sources = |again: bool| {
+            (Sources::new(&raw, Some("test".into())).unwrap())
+                .asking_again(again)
+                .at(Hosts::all_at(&origin))
+        };
+
+        let kept = sources(false);
+        assert_eq!(kept.listed().await.unwrap().len(), 1);
+        let range = ("2019-01-01", "2024-12-31");
+        assert_eq!(
+            kept.prices("AAA", range.0, range.1)
+                .await
+                .unwrap()
+                .days
+                .len(),
+            2
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+        assert!(kept.not_refreshed().is_empty());
+
+        let again = sources(true);
+        assert_eq!(
+            again.listed().await.unwrap().len(),
+            2,
+            "the new list is used"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&tickers).unwrap(),
+            listed(&["AAA", "BBB"])
+        );
+        let prices = again.prices("AAA", range.0, range.1).await.unwrap();
+        assert_eq!(prices.days[0].close, 40.0, "the kept prices are used");
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        let not_refreshed = again.not_refreshed();
+        let names: Vec<&String> = not_refreshed.keys().collect();
+        assert_eq!(names, ["AAA-prices-2019-01-01-2024-12-31.json"]);
+        assert!(not_refreshed[names[0]].starts_with("fetch_failed:404:"));
+        assert_eq!(std::fs::read_to_string(&today).unwrap(), chart(40.0));
+        assert_eq!(std::fs::read_to_string(&earlier).unwrap(), chart(39.0));
+        std::fs::remove_dir_all(&raw).unwrap();
+    }
 
     /// The report held against one is three fiscal years earlier; failing that three years
     /// later, then two earlier, then two later. With nothing that near there is none.
