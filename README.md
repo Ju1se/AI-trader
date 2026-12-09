@@ -138,10 +138,16 @@ python3 notebooks/scenarios.py
 
 ## 用 PostgreSQL
 
-默认用 SQLite。要在 PostgreSQL 上跑,先起本机数据库:
+默认用 SQLite。要在 PostgreSQL 上跑,先起本机数据库(要先打开 Docker):
 
 ```bash
 docker compose up -d db
+```
+
+只想把测试跑一遍、不留数据的话,起一个用完即删的容器,用别的端口(下面用 55432,连接串里的端口跟着改):
+
+```bash
+docker run --rm -d --name aitrader-pgtest -e POSTGRES_USER=aitrader -e POSTGRES_PASSWORD=aitrader -p 127.0.0.1:55432:5432 postgres:16-alpine
 ```
 
 然后把连接串交给服务,或者让存储层的测试在 PostgreSQL 上再跑一遍(每个测试建一个新库):
