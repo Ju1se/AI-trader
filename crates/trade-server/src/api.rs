@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -76,6 +77,11 @@ impl From<GateError> for ApiError {
             }
             GateError::PreDispatch(P::UnreconciledIntentExists(_)) => {
                 (S::CONFLICT, "unresolved_actions".into())
+            }
+            // What the caller sent cannot be taken, such as a reviewer's note that reads as
+            // orders to a model: a bad request, not a conflict with the task's state.
+            GateError::PreDispatch(P::InvalidArguments(_)) => {
+                (S::UNPROCESSABLE_ENTITY, "invalid_request".into())
             }
             GateError::PreDispatch(p) => {
                 let code = p.code();
@@ -176,6 +182,9 @@ struct Inner {
     harness: Harness,
     changes: broadcast::Sender<Change>,
     dev: bool,
+    /// Whether running tasks are advanced without being asked; see
+    /// [`App::advance_on_its_own`].
+    auto_advance: AtomicBool,
     /// When a task last failed to advance on its own; see [`App::advance_running`].
     failed: Mutex<BTreeMap<TaskId, Instant>>,
 }
@@ -191,6 +200,7 @@ impl App {
             harness,
             changes,
             dev,
+            auto_advance: AtomicBool::new(false),
             failed: Mutex::default(),
         }))
     }
@@ -291,6 +301,7 @@ impl App {
 
     /// `advance_running` every `every`, for as long as the server runs.
     pub fn advance_on_its_own(&self, every: Duration) -> tokio::task::JoinHandle<()> {
+        self.0.auto_advance.store(true, Ordering::Relaxed);
         let app = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(every);
@@ -475,6 +486,8 @@ fn task_type_view(t: &TaskTypeConfig) -> Value {
         "shape_level": t.shape_level.as_str(),
         "shape_rationale": t.shape_rationale,
         "autonomy_level": t.autonomy_level.as_str(),
+        // Who may change this configuration, and so may not approve under it.
+        "config_admin_id": t.config_admin_id,
         "allowed_tools": tools,
         "budget_limits": t.budget_limits,
         "done_criteria": t.done_criteria,
@@ -638,7 +651,15 @@ fn memory_view(lesson: &trade_store::MemoryItem) -> Value {
 async fn health(State(app): State<App>) -> Json<Value> {
     let h = app.harness();
     let model = h.agent.as_ref().map(|a| a.model.name());
-    Json(json!({"status": "ok", "database": h.store.backend(), "model": model}))
+    Json(json!({
+        "status": "ok",
+        "database": h.store.backend(),
+        "model": model,
+        // What a client may rely on: the `/v1/dev` endpoints, and tasks that advance on
+        // their own (otherwise the client calls `advance`).
+        "dev_endpoints": app.0.dev,
+        "auto_advance": app.0.auto_advance.load(Ordering::Relaxed),
+    }))
 }
 
 async fn states() -> Json<Value> {

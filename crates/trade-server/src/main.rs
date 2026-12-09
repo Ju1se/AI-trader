@@ -15,6 +15,9 @@
 //! Without it a task waits until someone calls `POST /v1/tasks/{id}/advance`, and that
 //! wait counts as working time.
 //!
+//! `serve --web DIR` also serves the workbench that `web/` builds (`npm run build` writes
+//! it to `web/dist`) at the same address: the pages and the API share one origin.
+//!
 //! `--reader-model NAME` (at `--model-url`) reads the filings for the specialists of a task
 //! type that asks for it, the research-only one: `serve`, `research`, `forward`,
 //! `read-check` and `label-sheet` take it. Its replies are kept in the data folder's `readings.jsonl`, so a filing is read once
@@ -125,7 +128,7 @@ use trade_server::{AgentModel, App, Harness, Step};
 const DEMO_DAY: &str = "2026-02-10";
 
 const USAGE: &str = "usage: trade serve [--db URL] [--root DIR] [--addr HOST:PORT] [--dev] \
-    [--auto-advance] [--model-url URL --model NAME] [READER]\n       \
+    [--auto-advance] [--web DIR] [--model-url URL --model NAME] [READER]\n       \
     trade agent [--db URL] [--root DIR] [--as-of DATE] [--model-url URL --model NAME] \
     [--approve-as NAME]\n       \
     trade backtest [--root DIR]\n       \
@@ -190,6 +193,7 @@ fn takes(command: &str) -> Option<Vec<&'static str>> {
                 "--addr",
                 "--dev",
                 "--auto-advance",
+                "--web",
                 "--model",
             ],
             READER,
@@ -228,6 +232,8 @@ struct Args {
     dev: bool,
     /// `serve`: advance running tasks without being asked.
     auto_advance: bool,
+    /// `serve`: the built workbench to serve beside the API.
+    web: Option<PathBuf>,
     model_url: Option<String>,
     model: Option<String>,
     /// The model that reads for the specialists, at `model_url`.
@@ -288,6 +294,7 @@ fn parse(
         addr: "127.0.0.1:8000".into(),
         dev: env("AITRADER_ENABLE_DEV_ENDPOINTS").is_some_and(|v| v == "true"),
         auto_advance: false,
+        web: None,
         model_url: env("AITRADER_MODEL_URL"),
         model: env("AITRADER_MODEL"),
         reader_model: None,
@@ -343,6 +350,7 @@ fn parse(
                     "--as-of" => parsed.as_of = Some(value),
                     "--root" => root = Some(PathBuf::from(value)),
                     "--addr" => parsed.addr = value,
+                    "--web" => parsed.web = Some(PathBuf::from(value)),
                     "--model-url" => parsed.model_url = Some(value),
                     "--model" => parsed.model = Some(value),
                     "--approve-as" => parsed.approve_as = Some(value),
@@ -504,16 +512,29 @@ async fn serve(h: Harness, args: &Args) -> Result<()> {
     if args.auto_advance {
         app.advance_on_its_own(std::time::Duration::from_secs(2));
     }
+    let mut router = app.router(&origins);
+    if let Some(dir) = &args.web {
+        if !dir.join("index.html").is_file() {
+            let built = format!(
+                "{} has no index.html: run `npm run build` in web/",
+                dir.display()
+            );
+            return Err(built.into());
+        }
+        router = trade_server::web::with_files(router, dir.clone());
+    }
     let listener = tokio::net::TcpListener::bind(&args.addr).await?;
     let on = |yes: bool| if yes { "on" } else { "off" };
     println!(
-        "listening on http://{} (database: {}, dev endpoints: {}, auto-advance: {})",
+        "listening on http://{} (database: {}, dev endpoints: {}, auto-advance: {}, \
+         workbench: {})",
         args.addr,
         redacted(&args.db),
         on(args.dev),
-        on(args.auto_advance)
+        on(args.auto_advance),
+        on(args.web.is_some())
     );
-    axum::serve(listener, app.router(&origins)).await?;
+    axum::serve(listener, router).await?;
     Ok(())
 }
 
