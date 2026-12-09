@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use trade_adapters::{Hosts, Sources, build_dataset, last_closed_session};
 use trade_core::{AsOfDate, date_of_day, day_number};
@@ -25,6 +25,106 @@ pub const DEFAULT_TICKERS: &str = "AAPL,MSFT,GOOGL,IBM,INTC,CSCO,ORCL,TXN,QCOM,A
 /// The broad index: each company's cost of capital is measured against it, and so is every
 /// forward record.
 pub const BENCHMARK: &str = "SPY";
+
+/// What a data folder is built with: its companies, how many years of prices and accounts
+/// and how many of 10-K text it goes back, and how many positions its strategy holds. A
+/// folder keeps them in its `run.json`, so that building it again (`trade data`) or
+/// carrying it on (`trade forward`) builds the same folder and not another one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltWith {
+    /// The companies asked for, in the order asked: also those that could not be built.
+    pub tickers: Vec<String>,
+    pub years: u32,
+    pub text_years: u32,
+    pub positions: usize,
+}
+
+/// Those of a folder's settings that a command line names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Named {
+    pub tickers: Option<Vec<String>>,
+    pub years: Option<u32>,
+    pub text_years: Option<u32>,
+    pub positions: Option<usize>,
+}
+
+impl BuiltWith {
+    /// What a new folder is built with when nothing is named.
+    pub fn defaults() -> Self {
+        Self {
+            tickers: DEFAULT_TICKERS.split(',').map(String::from).collect(),
+            years: 16,
+            text_years: 16,
+            positions: 10,
+        }
+    }
+
+    /// These settings with what `named` names in their place. The text goes back as far as
+    /// is named for it, else as far as the years named with it, else as far as it did.
+    pub fn with(self, named: &Named) -> Self {
+        Self {
+            tickers: named.tickers.clone().unwrap_or(self.tickers),
+            years: named.years.unwrap_or(self.years),
+            text_years: (named.text_years.or(named.years)).unwrap_or(self.text_years),
+            positions: named.positions.unwrap_or(self.positions),
+        }
+    }
+}
+
+/// What `root` is built with now: what it was built with before, with what the command line
+/// names in its place. A folder that is not there yet starts from the defaults.
+///
+/// A folder built before its settings were kept says only which companies it holds and
+/// which could not be fetched: those are asked for again, the rest is taken from the
+/// defaults, and this is said on standard error. A folder of texts alone (`trade texts`)
+/// is not carried on at all.
+pub fn carried_on(root: &Path, named: &Named) -> Result<BuiltWith, String> {
+    let path = root.join("run.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BuiltWith::defaults().with(named));
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let unreadable = |e: serde_json::Error| format!("{}: {e}", path.display());
+    let run: Value = serde_json::from_str(&text).map_err(unreadable)?;
+    if !run["built_with"].is_null() {
+        let kept: BuiltWith = serde_json::from_value(run["built_with"].clone())
+            .map_err(|e| format!("{}: built_with: {e}", path.display()))?;
+        return Ok(kept.with(named));
+    }
+    let Some(built) = run["tickers"].as_array() else {
+        return Err(format!(
+            "{} does not say which companies the folder holds: `trade data` and `trade \
+             forward` carry on a folder that `trade data` built",
+            path.display()
+        ));
+    };
+    // Built and, after them, asked for in vain: a company that could not be fetched one
+    // day is asked for again, not dropped for good.
+    let failed = run["failed"].as_object().into_iter().flatten();
+    let failed = failed.map(|(ticker, _)| ticker.as_str());
+    let mut tickers: Vec<String> = Vec::new();
+    for ticker in built.iter().filter_map(Value::as_str).chain(failed) {
+        if ticker != BENCHMARK && !tickers.iter().any(|t| t == ticker) {
+            tickers.push(ticker.to_string());
+        }
+    }
+    let assumed = BuiltWith {
+        tickers,
+        ..BuiltWith::defaults()
+    };
+    eprintln!(
+        "{} was built before its settings were kept: taken as {} years, {} of text and {} \
+         positions unless named; they are kept from now on",
+        root.display(),
+        assumed.years,
+        assumed.text_years,
+        assumed.positions
+    );
+    Ok(assumed.with(named))
+}
 
 pub struct DataArgs {
     /// The folder to write. Never the repository itself.
@@ -203,6 +303,13 @@ pub async fn build_root(args: &DataArgs) -> Result<Value, String> {
     let (market, mut run) = (&built.market, built.run.clone());
     run["failed"] = Value::Object(failed);
     run["text_from"] = json!(text_since);
+    // What was asked for, which is more than what was built when a company failed.
+    run["built_with"] = json!(BuiltWith {
+        tickers: args.tickers.clone(),
+        years: args.years,
+        text_years: args.text_years,
+        positions: args.positions,
+    });
     // Asked for again in vain: the answers kept before were used, and are still there.
     let not_refreshed = sources.not_refreshed();
     if !not_refreshed.is_empty() {
@@ -250,6 +357,7 @@ pub async fn build_root(args: &DataArgs) -> Result<Value, String> {
         "not_listed_by_the_sec": unlisted,
         "failed": run["failed"],
         "not_refreshed": run["not_refreshed"],
+        "built_with": run["built_with"],
         "notes": run["notes"],
     }))
 }
@@ -507,6 +615,71 @@ mod tests {
                 .unwrap_err()
                 .starts_with("refusing")
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A folder is built again with what it was built with before: what was asked for,
+    /// which is more than what was built when a company failed. What a command line names
+    /// takes its place, and a folder that is not there yet starts from the defaults.
+    #[test]
+    fn a_folder_is_carried_on_with_what_it_was_built_with() {
+        let root = std::env::temp_dir().join(format!("carried-on-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nothing = Named::default();
+        assert_eq!(carried_on(&root, &nothing).unwrap(), BuiltWith::defaults());
+        let six = Named {
+            years: Some(6),
+            ..Named::default()
+        };
+        let short = carried_on(&root, &six).unwrap();
+        assert_eq!((short.years, short.text_years, short.positions), (6, 6, 10));
+        assert_eq!(short.tickers.len(), 50);
+
+        std::fs::create_dir_all(&root).unwrap();
+        let run = |run: Value| std::fs::write(root.join("run.json"), run.to_string()).unwrap();
+        let kept = BuiltWith {
+            tickers: ["WMT", "KO", "PG"].map(String::from).to_vec(),
+            years: 6,
+            text_years: 4,
+            positions: 2,
+        };
+        // PG could not be fetched that day: it was asked for, and is asked for again.
+        run(json!({"built_with": kept, "tickers": ["WMT", "KO"], "failed": {"PG": "why"}}));
+        assert_eq!(carried_on(&root, &nothing).unwrap(), kept);
+        let named = Named {
+            years: Some(8),
+            positions: Some(3),
+            ..Named::default()
+        };
+        let changed = carried_on(&root, &named).unwrap();
+        assert_eq!(
+            (changed.years, changed.text_years, changed.positions),
+            (8, 8, 3)
+        );
+        assert_eq!(changed.tickers, kept.tickers);
+        let text = Named {
+            text_years: Some(5),
+            ..Named::default()
+        };
+        let longer = carried_on(&root, &text).unwrap();
+        assert_eq!((longer.years, longer.text_years), (6, 5));
+
+        // A folder built before its settings were kept: the companies it holds and those
+        // that failed, not the index, and the defaults for the rest.
+        run(json!({"tickers": ["WMT", "KO"], "failed": {"PG": "why", "SPY": "why"}}));
+        let old = carried_on(&root, &nothing).unwrap();
+        assert_eq!(old.tickers, ["WMT", "KO", "PG"]);
+        assert_eq!((old.years, old.text_years, old.positions), (16, 16, 10));
+
+        // A folder of texts alone is not carried on, and neither is one that cannot be read.
+        run(json!({"companies": [], "failed": {}}));
+        let texts = carried_on(&root, &nothing).unwrap_err();
+        assert!(texts.contains("does not say which companies"), "{texts}");
+        std::fs::write(root.join("run.json"), "{").unwrap();
+        assert!(carried_on(&root, &nothing).is_err());
+        run(json!({"built_with": {"tickers": ["WMT"]}}));
+        let partly = carried_on(&root, &nothing).unwrap_err();
+        assert!(partly.contains("built_with"), "{partly}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use trade_adapters::Hosts;
 use trade_core::{PitMarketSource, TaskState, date_of_day, day_number};
 use trade_quant::{quant_schedule, settle};
-use trade_server::data::{DataArgs, build_root};
+use trade_server::data::{DataArgs, Named, build_root, carried_on};
 use trade_server::evaluate::{evaluate, record};
 use trade_server::{Harness, Step};
 
@@ -200,6 +200,12 @@ async fn a_data_folder_is_built_from_cached_answers_and_runs_like_any_other() {
         notes.contains("FY2021: text not read (SEC_CONTACT is not set"),
         "{notes}"
     );
+
+    // The folder says what it was built with, the company the SEC does not list too, so
+    // that building it again or carrying it on asks for the same.
+    let kept = carried_on(&root, &Named::default()).unwrap();
+    assert_eq!(kept.tickers, ["AAA", "BBB", "CCC", "NOPE"]);
+    assert_eq!((kept.years, kept.text_years, kept.positions), (6, 6, 2));
 
     // The folder is a root like any other: the backtest runs on it...
     let h = Harness::open(&root, ":memory:").await.unwrap();
