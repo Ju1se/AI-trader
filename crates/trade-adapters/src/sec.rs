@@ -24,13 +24,15 @@ const NO_CONTACT: &str = "SEC_CONTACT is not set. The SEC asks automated clients
     export SEC_CONTACT=\"Your Name you@example.com\"\nIt is sent to sec.gov as the User-Agent \
     header and is not stored or printed.";
 
-/// Where the sources are asked: the SEC's two hosts and Yahoo's. The real ones, unless a
-/// test stands in for them.
+/// Where the sources are asked: the SEC's two hosts and Yahoo's, and how long to wait
+/// before each request to them. The real ones, unless a test stands in for them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hosts {
     pub sec: String,
     pub sec_data: String,
     pub yahoo: String,
+    pub sec_pause: Duration,
+    pub yahoo_pause: Duration,
 }
 
 impl Default for Hosts {
@@ -39,17 +41,22 @@ impl Default for Hosts {
             sec: "https://www.sec.gov".into(),
             sec_data: "https://data.sec.gov".into(),
             yahoo: "https://query1.finance.yahoo.com".into(),
+            sec_pause: PAUSE,
+            yahoo_pause: Duration::from_secs(1),
         }
     }
 }
 
 impl Hosts {
-    /// Every source at one address: a stand-in that answers for all three.
+    /// Every source at one address: a stand-in that answers for all three, and needs no
+    /// sparing.
     pub fn all_at(origin: &str) -> Self {
         Self {
             sec: origin.into(),
             sec_data: origin.into(),
             yahoo: origin.into(),
+            sec_pause: Duration::ZERO,
+            yahoo_pause: Duration::ZERO,
         }
     }
 }
@@ -209,7 +216,8 @@ impl SecClient {
             return Err(NO_CONTACT.into());
         }
         let contact = self.contact.as_deref().unwrap_or_default();
-        cached(&self.http, (url, contact), path, PAUSE, kept, sound).await
+        let pause = self.hosts.sec_pause;
+        cached(&self.http, (url, contact), path, pause, kept, sound).await
     }
 
     /// The body at `url`, cached as `name`. Asks the SEC only when the cache has no answer,

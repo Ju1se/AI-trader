@@ -96,7 +96,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use serde_json::json;
-use trade_adapters::ChatModel;
+use trade_adapters::{ChatModel, Hosts};
 use trade_core::TaskState;
 use trade_quant::{pitfalls, quant_schedule, settle};
 use trade_server::agent::{ModelPrice, OBSERVATION, REPLY};
@@ -402,6 +402,7 @@ fn data_args(args: &Args, root: PathBuf) -> DataArgs {
         sec_contact: std::env::var("SEC_CONTACT").ok(),
         refresh: args.refresh,
         until: args.as_of.clone(),
+        hosts: Hosts::default(),
     }
 }
 

@@ -154,7 +154,7 @@ impl Sources {
         since: &str,
         until: &str,
     ) -> Result<PriceHistory, String> {
-        let asked = (&self.sec.http, self.sec.hosts.yahoo.as_str());
+        let asked = (&self.sec.http, &self.sec.hosts);
         let kept = if self.again {
             Kept::AskAgain
         } else {

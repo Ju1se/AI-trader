@@ -8,12 +8,12 @@
 //! the last day that has closed: see [`last_closed_session`].
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use trade_core::{date_of_day, day_number};
 
-use crate::sec::{Kept, cached};
+use crate::sec::{Hosts, Kept, cached};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Day {
@@ -128,14 +128,14 @@ fn is_chart(bytes: &[u8]) -> Result<(), String> {
 }
 
 /// A ticker's daily prices from `since` to `until`, and its splits, cached in `folder`;
-/// `yahoo` is where Yahoo is asked. With [`Kept::AskAgain`] the range is asked for again,
+/// `hosts` says where Yahoo is asked. With [`Kept::AskAgain`] the range is asked for again,
 /// and the second value says why the answer kept before is the one used, when it is.
 ///
 /// When `until` is in the past, Yahoo is asked through the last day that has closed, and
 /// the days after `until` are dropped: its closes are on the share basis of the day it
 /// answers, so a split since `until` has to come with them.
 pub(crate) async fn fetch_prices(
-    (http, yahoo): (&reqwest::Client, &str),
+    (http, hosts): (&reqwest::Client, &Hosts),
     folder: &Path,
     ticker: &str,
     (since, until): (&str, &str),
@@ -144,8 +144,9 @@ pub(crate) async fn fetch_prices(
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let closed = last_closed_session(now.map_or(0, |since_1970| since_1970.as_secs()));
     let url = format!(
-        "{yahoo}/v8/finance/chart/{ticker}?period1={}&period2={}\
+        "{}/v8/finance/chart/{ticker}?period1={}&period2={}\
          &interval=1d&events=div%2Csplits",
+        hosts.yahoo,
         day_number(since) * 86_400,
         (day_number(until).max(closed) + 1) * 86_400,
     );
@@ -155,7 +156,7 @@ pub(crate) async fn fetch_prices(
     let path = folder.join(format!("{ticker}-prices-{since}-{until}.json"));
     // Yahoo answers a browser's name and refuses an empty one.
     let asked = (&*url, "Mozilla/5.0");
-    let (body, stale) = cached(http, asked, path, Duration::from_secs(1), kept, is_chart).await?;
+    let (body, stale) = cached(http, asked, path, hosts.yahoo_pause, kept, is_chart).await?;
     let chart = serde_json::from_slice(&body).map_err(|e| format!("bad_chart:{ticker}:{e}"))?;
     Ok((parse_chart(&chart)?.until(until), stale))
 }

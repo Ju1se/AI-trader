@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use trade_adapters::{Sources, build_dataset, last_closed_session};
+use trade_adapters::{Hosts, Sources, build_dataset, last_closed_session};
 use trade_core::{AsOfDate, date_of_day, day_number};
 
 use crate::jsonl;
@@ -44,33 +44,15 @@ pub struct DataArgs {
     /// Who the SEC should see asking; see `trade_adapters::SecClient`.
     pub sec_contact: Option<String>,
     /// Ask again for what changes over time (the SEC's list of tickers, each company's
-    /// facts and filings list, and prices) instead of using the cache. 10-K texts never
+    /// facts and filings list, and the prices of this range of days) instead of using the
+    /// cache. Nothing kept is deleted for it: a new answer takes the old one's place, and
+    /// where asking fails the old one is used and named in the summary. 10-K texts never
     /// change and stay cached.
     pub refresh: bool,
     /// The last day of data: the last day whose trading is over, or this earlier day.
     pub until: Option<String>,
-}
-
-/// Forget the cached answers that change over time; see `DataArgs::refresh`.
-fn forget_changing_answers(raw: &Path) -> Result<usize, String> {
-    let mut forgotten = 0;
-    for folder in [raw.to_path_buf(), raw.join("sec")] {
-        let Ok(entries) = std::fs::read_dir(&folder) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let changes = name == "company_tickers.json"
-                || name.ends_with("-facts.json")
-                || (name.ends_with("-submissions.json") && !name.starts_with("CIK"))
-                || name.contains("-prices-");
-            if changes {
-                std::fs::remove_file(entry.path()).map_err(|e| format!("{name}: {e}"))?;
-                forgotten += 1;
-            }
-        }
-    }
-    Ok(forgotten)
+    /// Where the SEC and Yahoo are asked: `Hosts::default()` but in a test.
+    pub hosts: Hosts,
 }
 
 fn write(path: &Path, content: &str) -> Result<(), String> {
@@ -171,11 +153,9 @@ pub async fn build_root(args: &DataArgs) -> Result<Value, String> {
     };
     let back = |years: u32| date_of_day(last - (f64::from(years) * 365.25) as i64);
     let (since, text_since, until) = (back(args.years), back(args.text_years), date_of_day(last));
-    let raw = args.root.join("raw");
-    if args.refresh {
-        eprintln!("forgot {} cached answers", forget_changing_answers(&raw)?);
-    }
-    let sources = Sources::new(raw, args.sec_contact.clone())?;
+    let sources = Sources::new(args.root.join("raw"), args.sec_contact.clone())?
+        .asking_again(args.refresh)
+        .at(args.hosts.clone());
     let listed = sources.listed().await?;
     let mut failed = serde_json::Map::new();
     // Without the index each company's cost of capital uses a beta of 1: noted, not fatal.
@@ -223,6 +203,15 @@ pub async fn build_root(args: &DataArgs) -> Result<Value, String> {
     let (market, mut run) = (&built.market, built.run.clone());
     run["failed"] = Value::Object(failed);
     run["text_from"] = json!(text_since);
+    // Asked for again in vain: the answers kept before were used, and are still there.
+    let not_refreshed = sources.not_refreshed();
+    if !not_refreshed.is_empty() {
+        eprintln!(
+            "{} kept answers could not be refreshed and were used as they were",
+            not_refreshed.len()
+        );
+    }
+    run["not_refreshed"] = json!(not_refreshed);
     let count = |table: &str| market[table].as_array().map_or(0, Vec::len);
     let dates = run["rebalance_dates"]
         .as_array()
@@ -260,6 +249,7 @@ pub async fn build_root(args: &DataArgs) -> Result<Value, String> {
         "to": dates.last(),
         "not_listed_by_the_sec": unlisted,
         "failed": run["failed"],
+        "not_refreshed": run["not_refreshed"],
         "notes": run["notes"],
     }))
 }
@@ -535,6 +525,7 @@ mod tests {
             sec_contact: None,
             refresh: false,
             until: None,
+            hosts: Hosts::default(),
         };
         let err = build_root(&args).await.unwrap_err();
         assert!(
