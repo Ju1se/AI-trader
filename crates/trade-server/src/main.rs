@@ -113,7 +113,7 @@ use trade_server::changes::report_changes;
 use trade_server::data::{
     BENCHMARK, DataArgs, Named, TextArgs, build_root, build_texts, carried_on,
 };
-use trade_server::evaluate::{evaluate, record};
+use trade_server::evaluate::{evaluate, ledger_reads, record};
 use trade_server::forward::{self, latest_line, reads_more};
 use trade_server::labels::{self, Row, Texts};
 use trade_server::readcheck::{Scope, read_check};
@@ -608,6 +608,10 @@ async fn research(
     as_of: Option<String>,
     fewer_than: Option<u64>,
 ) -> Result<serde_json::Value> {
+    // The line goes to the folder's ledger: one that cannot be read stops the run here.
+    if let Some(root) = (args.out.as_ref()).filter(|root| !root.join("Cargo.toml").exists()) {
+        ledger_reads(root)?;
+    }
     let (mut out, line) = forward::research(h, as_of).await?;
     let Some(line) = line else {
         return Ok(out);

@@ -187,9 +187,6 @@ impl Harness {
         strategy: Strategy,
         task_types: Vec<TaskTypeConfig>,
     ) -> Result<Self, GateError> {
-        for config in &task_types {
-            store.put_task_type(config).await?;
-        }
         let task_types: BTreeMap<String, TaskTypeConfig> = task_types
             .into_iter()
             .map(|t| (t.task_type.clone(), t))
@@ -239,6 +236,10 @@ impl Harness {
                 );
                 return Err(SchemaError(what).into());
             }
+        }
+        // Registered only once every name in them holds.
+        for config in task_types.values() {
+            store.put_task_type(config).await?;
         }
         if store.calibrations().await?.is_empty() {
             for (agent, confidence) in market.seed_calibrations() {
@@ -769,8 +770,9 @@ impl Harness {
     }
 
     /// The specialists' view: the task's markets, the current calibration, and the official
-    /// sources only.
-    async fn specialist_view(&self, task: &TaskRecord) -> Result<ScopedView, GateError> {
+    /// sources only. Whatever reads a company's filings for a task reads through this one:
+    /// the specialists, the model that reads for them, and the model's own `read_filings`.
+    pub(crate) async fn specialist_view(&self, task: &TaskRecord) -> Result<ScopedView, GateError> {
         let calibrations = self.store.calibrations().await?;
         let view = self
             .market

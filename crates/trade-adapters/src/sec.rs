@@ -1565,7 +1565,12 @@ pub(crate) mod tests {
             "/refused" => (403, String::new()),
             _ => (404, String::new()),
         });
-        let http = reqwest::Client::new();
+        // No proxy between the test and this machine, whatever the environment says.
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        // A port nothing listens on: taken, and given back.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nobody = format!("http://{}/x", closed.local_addr().unwrap());
+        drop(closed);
         let ask = async |url: String, kept: Kept| {
             let asked = (url.as_str(), "test");
             cached(&http, asked, path.clone(), Duration::ZERO, kept, is_json).await
@@ -1587,13 +1592,10 @@ pub(crate) mod tests {
             let why = format!("fetch_failed:{why}:{origin}/{what}");
             assert_eq!((body, stale), (old.clone(), Some(why)));
         }
-        // Nothing listens on port 9: the source cannot be reached at all.
-        let (body, stale) = (ask("http://127.0.0.1:9/x".into(), Kept::AskAgain).await).unwrap();
+        // The source cannot be reached at all.
+        let (body, stale) = (ask(nobody.clone(), Kept::AskAgain).await).unwrap();
         assert_eq!(body, old);
-        assert_eq!(
-            stale.unwrap(),
-            "fetch_failed:unreachable:http://127.0.0.1:9/x"
-        );
+        assert_eq!(stale.unwrap(), format!("fetch_failed:unreachable:{nobody}"));
         let refused = ask(at("refused"), Kept::AskAgain).await.unwrap_err();
         assert!(refused.starts_with("refused:403"), "{refused}");
         assert_eq!(

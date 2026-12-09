@@ -60,7 +60,9 @@ impl BuiltWith {
     }
 
     /// These settings with what `named` names in their place. The text goes back as far as
-    /// is named for it, else as far as the years named with it, else as far as it did.
+    /// is named for it, else as far as the years named with it, else as far as it did. (A
+    /// folder that keeps its own years of text does not let `--years` move them: see
+    /// [`carried_on`].)
     pub fn with(self, named: &Named) -> Self {
         Self {
             tickers: named.tickers.clone().unwrap_or(self.tickers),
@@ -92,7 +94,12 @@ pub fn carried_on(root: &Path, named: &Named) -> Result<BuiltWith, String> {
     if !run["built_with"].is_null() {
         let kept: BuiltWith = serde_json::from_value(run["built_with"].clone())
             .map_err(|e| format!("{}: built_with: {e}", path.display()))?;
-        return Ok(kept.with(named));
+        // The folder has years of text of its own: only `--text-years` changes them.
+        let named = Named {
+            text_years: named.text_years.or(Some(kept.text_years)),
+            ..named.clone()
+        };
+        return Ok(kept.with(&named));
     }
     let Some(built) = run["tickers"].as_array() else {
         return Err(format!(
@@ -747,9 +754,10 @@ mod tests {
             ..Named::default()
         };
         let changed = carried_on(&root, &named).unwrap();
+        // The years of text the folder keeps stay: only `--text-years` moves them.
         assert_eq!(
             (changed.years, changed.text_years, changed.positions),
-            (8, 8, 3)
+            (8, 4, 3)
         );
         assert_eq!(changed.tickers, kept.tickers);
         let text = Named {

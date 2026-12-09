@@ -87,9 +87,14 @@ impl Strategy {
             WeightBps::new(bps.bps()).map_err(|e| e.0)?;
         }
         strategy.backtest.markets = strategy.markets.clone();
-        strategy
-            .names_hold()
-            .map_err(|e| format!("{}: {e}", path.as_ref().display()))?;
+        // A data folder's copy may be older than these checks: building the folder again
+        // writes it anew from the repository's, and does not read this one.
+        strategy.names_hold().map_err(|e| {
+            let path = path.as_ref().display();
+            format!(
+                "{path}: {e} (in a data folder, `trade data --root DIR` writes this file again)"
+            )
+        })?;
         Ok(strategy)
     }
 
