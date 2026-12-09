@@ -34,6 +34,7 @@
 | 依赖只朝下;core、quant、research、gate 不碰 IO | 各 crate 的 `Cargo.toml` | 编译本身 |
 | 往前走的记录只追加,同一天只算一次;读不了的行报错,不跳过 | `jsonl.rs`;`evaluate.rs` 的 `record`;`forward.rs` 的 `ResearchLine`、`latest_line` | `a_day_is_recorded_once_every_reading_is_made`、`a_day_read_again_counts_once_from_the_later_line`、`jsonl.rs` 和 `forward.rs` 的单元测试 |
 | 标注只追加,不为过线改真值;一条标注只对它判过的那段文本算数 | `server/src/labels.rs` | `a_sheet_lists_what_nobody_has_judged_and_what_was_judged_on_another_text` 和 `labels.rs` 的单元测试 |
+| 数据目录里存下的东西不悄悄丢、不悄悄变:存着的回答只被合格的新回答替换,不先删;目录沿用自己的构建参数;手改过的策略文件挪到旁边留着 | `adapters/src/sec.rs` 的 `cached`、`dataset.rs` 的 `Sources`;`server/src/data.rs` 的 `carried_on`、`write_strategy` | `a_kept_answer_is_replaced_only_by_a_new_one`、`a_refresh_that_fails_leaves_what_was_kept_and_builds_from_it`、`a_folder_is_carried_on_with_what_it_was_built_with`、`a_strategy_changed_by_hand_is_kept_when_the_folder_is_built_again` |
 | SEC 联系方式、模型密钥、券商凭证只在环境变量和服务里,不落盘、不进提交 | `main.rs` 从环境变量读;数据不写进仓库 | `data_is_never_written_into_the_repository` |
 | 配置里的名字必须是有的:委员会成员、节名、释义、计划工具、验收条件;命令只接受它用得上的参数 | `config.rs`、`workflow.rs` 的 `Harness::new`、`main.rs` 的 `takes` | `a_misspelt_name_in_the_strategy_stops_it_loading`、`a_task_type_with_a_name_there_is_not_is_refused_at_start_up`、`main.rs` 的单元测试 |
 
@@ -69,7 +70,7 @@
 
 | 需求 | 入口 | 代码 | 状态 |
 |---|---|---|---|
-| 从 SEC 年报和 Yahoo 价格建数据目录;缓存一切回答 | `trade data` | `server/src/data.rs`、`adapters/src/dataset.rs`、`sec.rs`、`yahoo.rs` | 已做 |
+| 从 SEC 年报和 Yahoo 价格建数据目录;缓存一切回答;目录记住自己的构建参数;`--refresh` 取到新的才替换旧的 | `trade data` | `server/src/data.rs`、`adapters/src/dataset.rs`、`sec.rs`、`yahoo.rs` | 已做 |
 | 只取清单上的年报文本,用来验证读法 | `trade texts` | `data.rs` | 已做 |
 | 把年报切成业务、风险因素、法律诉讼、管理层讨论、内控五节 | 建数据时 | `sec.rs` | 已做:`edgar-v5` 的 799 份年报里,业务一节还缺 9 份,风险因素缺 4 份 |
 | 风险因素里 SEC 了结的事项,别处没写时才取 | 建数据时 | `sec.rs` | 已做 |
@@ -141,8 +142,8 @@
 - Beneish M-score 用到了没标注项目的占位数,却能触发否决。
 - 关键词的否定规则在 "U.S." 这类缩写处断句,前面的否定词看不到。
 - 模型主 Agent 的 `read_filings` 没走"只读最新一份官方年报"的规则。
-- `trade data --refresh` 在联网之前删掉全部已存的价格。
-- `trade forward` 不沿用数据目录的构建参数,并重写它的 `strategy.toml`。
+
+同一批里已经修了的两个(见 8.29):`trade data --refresh` 先删后取;`trade forward` 不沿用数据目录的构建参数、悄悄覆盖手改过的 `strategy.toml`。
 
 有意留着的(见 8.8):闸门的内存账本和它的测试;`hand-back`、`evaluations` 两个接口;数据库里写了、还没读的审计列。
 
