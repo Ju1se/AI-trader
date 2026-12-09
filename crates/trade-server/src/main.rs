@@ -717,6 +717,7 @@ async fn forward(args: &Args) -> Result<()> {
         "data": {"to": built["to"], "securities": built["securities"],
                  "annual_reports": built["annual_reports"], "built_with": built["built_with"],
                  "failed": built["failed"], "not_refreshed": built["not_refreshed"],
+                 "edited_strategy_kept_as": built["edited_strategy_kept_as"],
                  "notes": built["notes"]},
         "research": researched,
         "track": tracked,

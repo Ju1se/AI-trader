@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use trade_adapters::{Hosts, Sources, build_dataset, last_closed_session};
-use trade_core::{AsOfDate, date_of_day, day_number};
+use trade_core::{AsOfDate, date_of_day, day_number, sha256_hex};
 
 use crate::jsonl;
 
@@ -193,8 +193,51 @@ fn strategy_for(repo: &Path, dates: &Value, positions: usize) -> Result<String, 
     let body = toml::to_string(&strategy).map_err(|e| e.to_string())?;
     Ok(format!(
         "# Written by `trade data` from the repository's config/strategy.toml, with this \
-         data's\n# rebalance dates. Edit it to try other settings on this data.\n\n{body}"
+         data's\n# rebalance dates and portfolio size, and written again every time the \
+         folder is built\n# (`trade data`, `trade forward`). A change made here lasts until \
+         then; the changed\n# file is then kept beside this one as \
+         strategy.edited-<sha256>.toml. To change a\n# setting for good, change the \
+         repository's file.\n\n{body}"
     ))
+}
+
+/// What the folder's `run.json` says now, before this build writes it again; null when it
+/// says nothing that can be read.
+fn last_run(root: &Path) -> Value {
+    let text = std::fs::read_to_string(root.join("run.json")).ok();
+    text.and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Write `text` as the folder's strategy: its SHA-256, for `run.json` to keep, and where a
+/// strategy someone had changed was put.
+///
+/// A folder's strategy is made from the repository's on every build, so what stands in the
+/// folder is written over. `written` is the SHA-256 of what the last build wrote, as
+/// `run.json` kept it: a file that is not that was changed since by someone, and is moved
+/// beside the new one under a name with its own SHA-256 instead of being lost. A folder
+/// built before this was kept says nothing, and its file is written over as it always was.
+fn write_strategy(
+    root: &Path,
+    text: &str,
+    written: Option<&str>,
+) -> Result<(String, Option<PathBuf>), String> {
+    let path = root.join("config/strategy.toml");
+    let mut aside = None;
+    if let (Some(written), Ok(there)) = (written, std::fs::read(&path)) {
+        let theirs = sha256_hex(&there);
+        if theirs != written {
+            let kept = root.join(format!("config/strategy.edited-{}.toml", &theirs[..12]));
+            std::fs::rename(&path, &kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+            eprintln!(
+                "config/strategy.toml was changed since it was written: kept as {}",
+                kept.display()
+            );
+            aside = Some(kept);
+        }
+    }
+    write(&path, text)?;
+    Ok((sha256_hex(text.as_bytes()), aside))
 }
 
 /// `target` made available at `link`: a symbolic link, or a copy where the disk takes no
@@ -333,12 +376,13 @@ pub async fn build_root(args: &DataArgs) -> Result<Value, String> {
         std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     write(&args.root.join("fixtures/market.json"), &market.to_string())?;
+    let strategy = strategy_for(&args.repo, &run["rebalance_dates"], args.positions)?;
+    let before = last_run(&args.root);
+    let (written, edited) =
+        write_strategy(&args.root, &strategy, before["strategy_sha256"].as_str())?;
+    run["strategy_sha256"] = json!(written);
     let pretty = serde_json::to_string_pretty(&run).map_err(|e| e.to_string())?;
     write(&args.root.join("run.json"), &pretty)?;
-    write(
-        &args.root.join("config/strategy.toml"),
-        &strategy_for(&args.repo, &run["rebalance_dates"], args.positions)?,
-    )?;
     for shared in ["config/task_types", "prompts"] {
         let target = args.repo.join(shared);
         let target = target
@@ -358,6 +402,7 @@ pub async fn build_root(args: &DataArgs) -> Result<Value, String> {
         "failed": run["failed"],
         "not_refreshed": run["not_refreshed"],
         "built_with": run["built_with"],
+        "edited_strategy_kept_as": edited,
         "notes": run["notes"],
     }))
 }
@@ -419,7 +464,7 @@ pub async fn build_texts(args: &TextArgs) -> Result<Value, String> {
         };
         companies.iter().map(of).sum()
     };
-    let summary = json!({
+    let mut summary = json!({
         "root": args.root,
         "listed": wanted.len(),
         "reports": reports("event"),
@@ -439,12 +484,19 @@ pub async fn build_texts(args: &TextArgs) -> Result<Value, String> {
         ],
     });
     write(&args.root.join("fixtures/market.json"), &market.to_string())?;
-    let run = json!({"companies": companies, "failed": summary["failed"]});
+    // The repository's strategy as it is: a folder of texts has no dates of its own.
+    let strategy = args.repo.join("config/strategy.toml");
+    let strategy =
+        std::fs::read_to_string(&strategy).map_err(|e| format!("{}: {e}", strategy.display()))?;
+    let before = last_run(&args.root);
+    let (written, edited) =
+        write_strategy(&args.root, &strategy, before["strategy_sha256"].as_str())?;
+    summary["edited_strategy_kept_as"] = json!(edited);
+    let run = json!({
+        "companies": companies, "failed": summary["failed"], "strategy_sha256": written,
+    });
     let pretty = serde_json::to_string_pretty(&run).map_err(|e| e.to_string())?;
     write(&args.root.join("run.json"), &pretty)?;
-    let strategy = args.repo.join("config/strategy.toml");
-    std::fs::copy(&strategy, args.root.join("config/strategy.toml"))
-        .map_err(|e| format!("{}: {e}", strategy.display()))?;
     for shared in ["config/task_types", "prompts"] {
         let target = args.repo.join(shared);
         let target = target
@@ -589,15 +641,26 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(root.join("run.json")).unwrap()).unwrap();
         assert_eq!(run["companies"][0]["reports"][1]["role"], "control");
         assert!(root.join("config/strategy.toml").exists() && root.join("prompts").exists());
+        assert_eq!(summary["edited_strategy_kept_as"], Value::Null);
 
         // A report that is not one of the company's 10-Ks is said, not fatal; the repository
-        // is never written into.
+        // is never written into. A strategy changed by hand since the last build is kept.
         std::fs::write(
             &args.list,
             r#"{"cik": 7, "accession": "0000000007-21-000009"}"#,
         )
         .unwrap();
+        let strategy = root.join("config/strategy.toml");
+        let mine = std::fs::read_to_string(&strategy).unwrap() + "\n# tried here\n";
+        std::fs::write(&strategy, &mine).unwrap();
         let missing = build_texts(&args).await.unwrap();
+        let kept = missing["edited_strategy_kept_as"].as_str().unwrap();
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), mine);
+        assert!(
+            !std::fs::read_to_string(&strategy)
+                .unwrap()
+                .contains("# tried here")
+        );
         assert!(
             missing["failed"]["0000000007-21-000009"]
                 .as_str()
@@ -615,6 +678,38 @@ mod tests {
                 .unwrap_err()
                 .starts_with("refusing")
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A folder's strategy is written over on every build. One that was changed since the
+    /// last build wrote it is kept beside the new one, under its own SHA-256; one that is
+    /// as it was written, or of a folder that never kept what was written, is replaced.
+    #[test]
+    fn a_strategy_changed_since_it_was_written_is_kept_beside_the_new_one() {
+        let root = std::env::temp_dir().join(format!("strategy-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        let path = root.join("config/strategy.toml");
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+
+        let (first, aside) = write_strategy(&root, "top_n = 10\n", None).unwrap();
+        assert_eq!((first.len(), aside), (64, None));
+        // As it was written: replaced, and nothing to keep.
+        let (second, aside) = write_strategy(&root, "top_n = 12\n", Some(&first)).unwrap();
+        assert_eq!((read(&path).as_str(), aside), ("top_n = 12\n", None));
+        // Changed by hand since: moved beside, whole, and the new one written.
+        std::fs::write(&path, "top_n = 5 # mine\n").unwrap();
+        let (third, aside) = write_strategy(&root, "top_n = 12\n", Some(&second)).unwrap();
+        let aside = aside.unwrap();
+        assert_eq!(read(&aside), "top_n = 5 # mine\n");
+        let name = aside.file_name().unwrap().to_string_lossy().into_owned();
+        let theirs = sha256_hex(b"top_n = 5 # mine\n");
+        assert_eq!(name, format!("strategy.edited-{}.toml", &theirs[..12]));
+        assert_eq!((read(&path).as_str(), &third), ("top_n = 12\n", &second));
+        // A folder that never kept what was written: written over, as it always was.
+        std::fs::write(&path, "top_n = 7\n").unwrap();
+        let (_, aside) = write_strategy(&root, "top_n = 12\n", None).unwrap();
+        assert_eq!((read(&path).as_str(), aside), ("top_n = 12\n", None));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

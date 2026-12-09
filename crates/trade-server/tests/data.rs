@@ -424,6 +424,41 @@ async fn a_refresh_that_fails_leaves_what_was_kept_and_builds_from_it() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A folder's strategy is the repository's with the folder's dates and size, written again
+/// on every build. Built again untouched it is simply replaced; changed by hand in between,
+/// the changed file is kept beside the new one and the build says where.
+#[tokio::test]
+async fn a_strategy_changed_by_hand_is_kept_when_the_folder_is_built_again() {
+    let root = scratch("strategy");
+    let build = || async {
+        build_root(&kept_answers(&root, "2024-12-31"))
+            .await
+            .unwrap()
+    };
+    assert_eq!(build().await["edited_strategy_kept_as"], Value::Null);
+    let path = root.join("config/strategy.toml");
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.contains("written again every time the folder is built"));
+    assert_eq!(build().await["edited_strategy_kept_as"], Value::Null);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+
+    let mine = written.replace("top_n = 2", "top_n = 3");
+    assert_ne!(mine, written);
+    std::fs::write(&path, &mine).unwrap();
+    let rebuilt = build().await;
+    let kept = PathBuf::from(rebuilt["edited_strategy_kept_as"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), mine);
+    assert_eq!(kept.parent(), path.parent());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+    assert_eq!(
+        trade_server::Strategy::load(&path).unwrap().backtest.top_n,
+        2
+    );
+    // Nothing more to keep the next time.
+    assert_eq!(build().await["edited_strategy_kept_as"], Value::Null);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// Data that ends in the past holds no report filed after its last day, though the SEC's
 /// answer, asked for today, lists it; and nobody is asked for that report's text.
 #[tokio::test]
