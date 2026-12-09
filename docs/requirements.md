@@ -29,6 +29,7 @@
 | 一个任务只下一次单;请求发出后出错,先对账再定 | `tools.rs`;`workflow.rs` 的 `reconcile`、`recover` | `orders_are_placed_once_per_task`、`a_lost_reply_after_a_fill_is_reconciled_without_a_second_order`、`a_restart_settles_what_a_crash_left_in_flight` |
 | 只研究的任务不能写;只有不写东西的任务类型可以让模型读年报 | 任务类型配置和它的校验(`core/src/contracts.rs`) | `only_a_task_type_that_writes_nothing_may_read_with_a_model` |
 | 年报原文是数据,不是指令;引用的记录必须存在、当时已公开、来自官方来源 | `UntrustedFiling`;`workflow.rs` 的 `verify` | `a_tampered_citation_stops_the_writes_and_goes_to_a_person` |
+| 读一家公司只读最新一份官方年报;它没有原文时,不拿更早的顶替。专家、替专家读的模型、模型主 Agent 都一样 | `adapters/src/market.rs` 的 `official`;`workflow.rs` 的 `specialist_view` | `an_older_report_is_not_read_in_place_of_the_latest`、`research_does_not_read_last_years_report_for_this_years`、`the_model_is_not_shown_last_years_report_for_this_years` |
 | 任务状态只按图 4a 的边走 | `core/src/state.rs` 的迁移表;store 带版本号的更新 | `transition_table_matches_diagram_4a_exactly`、`random_walks_keep_diagram_invariants` |
 | 数据库是唯一的真相;SQL 两种库都能跑 | `trade-store`、`migrations/` | store 的测试(SQLite;PostgreSQL 16 手工跑过) |
 | 依赖只朝下;core、quant、research、gate 不碰 IO | 各 crate 的 `Cargo.toml` | 编译本身 |
@@ -49,7 +50,7 @@
 | 批准收件箱和批准 | `/v1/approvals` | `api.rs`、`workflow.rs`、store | 已做 |
 | 轮数、花费、时间的上限;加额度;交付已完成的部分;到期处理 | `/limit`、每 30 秒的到期处理 | `workflow.rs` | 已做 |
 | 出错后的恢复和对账;查不清时转人 | 启动时、`/resolve` | `workflow.rs` | 已做 |
-| 模型当主 Agent,只提议 | `--model-url`、`--model` | `agent.rs` | 已做 |
+| 模型当主 Agent,只提议;它读年报和专家走同一个视图 | `--model-url`、`--model` | `agent.rs` | 已做 |
 | 人做完决定后自动推进 | `serve --auto-advance` | `api.rs` | 已做,默认不开 |
 | 记分卡、实时事件流 | `/v1/metrics/scorecard`、`/v1/stream` | `api.rs`、store | 已做 |
 | 记忆审核(图 6) | 无 | 验收时写入 `curated_memory`,只有测试读它 | 没做(PR 4) |
@@ -141,9 +142,8 @@
 
 - Beneish M-score 用到了没标注项目的占位数,却能触发否决。
 - 关键词的否定规则在 "U.S." 这类缩写处断句,前面的否定词看不到。
-- 模型主 Agent 的 `read_filings` 没走"只读最新一份官方年报"的规则。
 
-同一批里已经修了的两个(见 8.29):`trade data --refresh` 先删后取;`trade forward` 不沿用数据目录的构建参数、悄悄覆盖手改过的 `strategy.toml`。
+同一批里已经修了的三个:`trade data --refresh` 先删后取;`trade forward` 不沿用数据目录的构建参数、悄悄覆盖手改过的 `strategy.toml`(都见 8.29);模型主 Agent 的 `read_filings` 没走"只读最新一份官方年报"的规则(见 8.30)。
 
 有意留着的(见 8.8):闸门的内存账本和它的测试;`hand-back`、`evaluations` 两个接口;数据库里写了、还没读的审计列。
 
