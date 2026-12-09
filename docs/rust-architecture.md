@@ -208,7 +208,7 @@ M7 结束时在 Colab 的 L4 上用 qwen3.8:27b 跑了一遍:固定规则和模�
 | 图 4a 状态机 | `core/src/state.rs` 的迁移表;store 带版本号的更新;触上限也是等待状态,`Harness::grant_budget` 加额度回到运行,`deliver_what_is_done` 和到期处理交付已完成的部分 | `transition_table_matches_diagram_4a_exactly` 对照的是图上的边加图下的两条通则(8 个状态可转人工,7 个可取消);`random_walks_keep_diagram_invariants`、`stale_copy_cannot_overwrite_a_newer_write`、`the_owner_grants_more_budget_and_the_task_finishes`、`a_used_up_limit_waits_for_the_owner_then_delivers_what_was_finished`、`a_grant_cannot_buy_more_reworks` |
 | 图 4b 恢复 | `Harness::reconcile`、`Harness::recover`(启动时);两个工具按幂等键回读;查不清时转人工,接手人用 `Harness::resolve_action` 记下结果 | `a_request_lost_before_the_broker_is_reconciled_and_sent_once`、`a_lost_reply_after_a_fill_is_reconciled_without_a_second_order`、`a_restart_settles_what_a_crash_left_in_flight`、`a_person_settles_an_action_the_system_could_not` |
 | 图 5 场景 | `POST /v1/tasks`、`/advance`、批准和 `/settle`;命令行 `agent` 走同一条路 | `tests/api.rs` 的 `full_path_with_both_approvals_delivery_and_settlement` 按图上的时序走一遍;`tests/parity.rs` 把研究的数字和 Python 基准逐项比对 |
-| 图 6 收尾与度量 | `Harness::verify`(只读库、行情和券商)、交付、验收、到期结案;store 的单位成本 | `verification_fails_without_any_evidence`、`a_tampered_citation_stops_the_writes_and_goes_to_a_person`、`spend_limit_sees_every_cost_and_unit_economics_counts_ended_tasks_once` |
+| 图 6 收尾与度量 | `Harness::verify`(只读库、行情和券商)、交付、验收、到期结案;store 的单位成本 | `verification_fails_without_any_evidence`、`a_tampered_citation_stops_the_writes_and_goes_to_a_person`、`spend_limit_sees_every_cost_and_unit_economics_counts_ended_tasks_once`;经验的审核和复用:`a_lesson_is_reviewed_by_someone_else_and_then_shown_to_later_tasks`、`the_model_is_told_the_approved_lessons_of_earlier_tasks_of_its_kind` |
 | 图 7 组件 | crate 划分;`server/src/api.rs` 的接口和事件流 | `tests/api.rs` |
 | 图 8 数据模型 | `migrations/0001_schema.sql`;`0002_plans.sql` 存计划的各个版本(PLAN);`0003_budget_grants.sql` 记负责人加的额度 | store 的测试,SQLite 和 PostgreSQL 16 上都跑过 |
 
@@ -314,7 +314,7 @@ M7 之后拿代码对照导图和软件工程图检查了一遍,又修了这些:
 
 还没做的:
 
-- 图 6 的记忆审核:验收时写入一条经验(`curated_memory`,状态 `pending_review`),还没有审核和复用它的接口。写入的代码留着,下一轮做审核。
+- (2026-12-08 已做,见 8.31)图 6 的记忆审核:验收时写入一条经验(`curated_memory`,状态 `pending_review`),还没有审核和复用它的接口。写入的代码留着,下一轮做审核。
 - 图 3b 的「在业务系统里批准」:现在只能通过 `/v1/approvals` 批准。
 - 图 2 的按难度选模型、用模型当专家:现在一个模型只做主 Agent 的提议,三个专家还是确定性的规则。
 - OpenAPI 文件;真实登录和角色;多实例下的对账租约。后台自动推进 `advance` 已做,默认不开(见 8.15)。
@@ -1765,6 +1765,69 @@ PR 2 合并之后(#12),按顺序做 PR 3a:读到审计报告和附注。计划�
 
 **代码量**:非测试代码净增 11 行,测试 68 行。
 
+### 8.31 审查、合并,和图 6 的经验审核
+
+2026-12-08 用户要求:合并三个 PR 并做代码审查,然后对照最初的设想(流程图)推进下一个需求点。
+
+**审查。** 三个 PR 叠在一起,所以审的是 #21 相对 main 的全部改动(15 个提交)。找出 7 条,没有会阻止合并的大问题:
+
+| 问题 | 处理 |
+|---|---|
+| 台账里有读不了的行时,`trade research` 要等研究跑完、写台账时才发现,研究结果就丢了 | 已修:开跑之前先检查台账 |
+| 任务类型没通过名字核对时,已经先写进了数据库 | 已修:核对完再写 |
+| 已有的目录,只写 `--years` 会连带改掉它的文本年数 | 已修:只有 `--text-years` 改它 |
+| 旧数据目录的策略文件过不了新的名字核对时,报错没说怎么办 | 已修:报错里说明重跑 `trade data` 会重写它 |
+| 新测试假定 9 号端口没人监听、没有代理 | 已修 |
+| 价格文件只增不减,一天约 22 MB | 没改:哪些能删要先定规则,记在 8.29 的限制里 |
+| 构建中途断掉,下次会把自己写的策略文件当成被人改过 | 没改:只是多留一份,不丢东西 |
+
+修完之后三个 PR 按 #19、#20、#21 的顺序合并,main 到 `39227c0`。
+
+**对照流程图回顾。** 图上标着「未实现」的还有这些:
+
+| 图 | 还没做的 | 判断 |
+|---|---|---|
+| 图 0、图 6 | 经验的审核和复用 | 这一轮做 |
+| 图 0 | 定时和回调触发 | 定时任务要用户点头才建;命令本身(`trade forward`)已有 |
+| 图 2 | 按难度选模型;结果超出合约时回去重新确认 | 没做;要先有多个模型可选 |
+| 图 3a | 按角色的权限 | 没做;等有真实登录 |
+| 图 3b | 在业务系统里批准 | 没做;没有可接的业务系统 |
+| 图 4a | 排队超时;任务终止时通知发起人 | 没做;小,可以排在后面 |
+| 图 6 | 提问、批准、加额度、交接的人工时间 | 没做 |
+
+选经验审核的理由:它是唯一一处「数据已经在写,却没有任何地方读」的环节。8.8 当时写的是「写入的代码留着,下一轮做审核」。它不等标注、不等 GPU,范围小,做完图 0 的「学习期」就闭合了。等标注的两项(段落的读法、另外两个专家)照旧在等。
+
+**做了什么。**
+
+- **审核**(`Harness::review_memory`):
+  - 审核人不能是来源任务的发起人,也不能是配置管理员,和批准的规矩一样。
+  - 一条经验只审一次,通过或不通过;两个人同时审,只有一个算数。
+  - 审核人可以补一句话。这句话以后要给模型看,所以读起来像在给模型下命令的会被拒绝。
+  - 审核记进来源任务的时间线;花的分钟数记进它的成本。
+- **复用**(`agent.rs` 的 `conversation`):通过的经验放进之后同一种任务类型的任务给模型的开场说明里,标明是背景、不是指令。最多五条,新的在前。
+  - 只给审核之后才开始的任务。一个任务从第一轮到最后一轮看到的经验不变,不会因为中途有人审了一条而改变。
+  - 没有通过的经验时,给模型的说明和原来一字不差,所以现有的场景和测试不受影响。
+  - 替专家读年报的模型用的是另一个提示,不放经验。那个提示验证过,一改就要重新验证。
+- **接口**:`GET /v1/memories`、`POST /v1/memories/{id}/review`,见 `api.md`。
+- **数据库**:迁移 `0004_memory_review.sql` 给经验表加两列:审核时间、审核人补的话。
+
+**验证。**
+
+- 新测试 3 个:审核的规矩和「给谁看」(`tests/workflow.rs`);模型收到的说明里有通过的经验,早开始的任务和别的任务类型没有(`tests/agent.rs`);两个接口(`tests/api.rs`)。
+- 旧数据库升级:用合并前的程序建一个 SQLite 库并跑一个任务,再用新程序接着跑,第四个迁移自动加上两列,任务照常。
+- 测试从 237 个到 240 个,`cargo fmt`、`clippy` 干净。
+
+**没有做的,和已知的限制:**
+
+- **经验的内容还很薄**:系统写的只有一行统计(几轮、几次返工、花了多少),有用的部分要靠审核人补的那句话。自动总结被拒的原因、交付的缺口,没有做。
+- 只有接了模型的任务会读经验;固定规则那条路不读。
+- 只按任务类型匹配。没有撤回和过期:审过就定了。
+- 没有真实登录,审核人是请求头里自称的,和批准一样。
+- 没有在 PostgreSQL 上跑(本机没有);新加的 SQL 是两种库通用的写法。
+- 经验还没有放进单股深度研究的报告(那份报告还没做)。
+
+**代码量**:非测试代码加了约 220 行(含注释和迁移),测试约 260 行。
+
 ## 9. 里程碑
 
 | 阶段 | 内容 | 状态 |
@@ -1780,7 +1843,8 @@ PR 2 合并之后(#12),按顺序做 PR 3a:读到审计报告和附注。计划�
 | M8 | 研究和回测,见 8.9 到 8.14 | 进行中:R1、R2、R4 完成;2026-11-29 第一次在真实 SEC 数据上跑通(50 只、60 期),词规则修过之后剩下的命中全是真的;R5 代码完成并在 L4 上量过(114 对人工标注):qwen3.8:27b 在其他负面上比关键词准,但两个模型在会否决的负面上都没过 0.8,按规则不换;用户复核了标注;数据泄露核查见 8.13;Gemini 第二次审查和数据核查之后修了引文核对、文本清洗、没标签的财务项目和研究的轮数(8.14),新口径下的数字待重算;第三段的频率已算出,等用户定;两个新场景还没让真模型跑 |
 | Phase 1 | 投研后端工程化,四个 PR,见 8.15 | PR 1(价格截止日、并发阅读、自动推进)和它的两处遗留(8.17)、PR 2(往前走的记录,8.19、8.20)、PR 3a(搜到再读,8.21、8.22)都已合进 main;段落的读法等第六张表的标注和一次 L4 才能过线;标注工具(8.24,#15)、跨年对比第一版(8.25,PR 3b 的第一块,#16)、风险因素里 SEC 了结的事项(8.27,#18)都已合进 main;PR 3b 的其余部分和 PR 4 未开始 |
 | 切节修复 | 正文里提到的条目不再当成标题,见 8.16 | 完成,合进 main;数据已重建到 `edgar-v5` 和 `validation-v3`,qwen3.8:27b 在新文本上仍过线,见 8.18;没有文本的 38 份年报也切出来了(8.23,#14),`edgar-v5` 已重建;缺业务或风险因素的 68 份年报里 55 份补齐,越过新认出标题的 5 节截到那里(8.26,#17);12 月 4 日按合并后的 main 离线重建了 `edgar-v5`(3,844 条文本记录,台账和阅读缓存没动),下一次用模型读时要补读 COP、MSFT 新切出的节 |
-| 代码整理 | 需求清单、结构检查和第一批不改结果的整理,见 8.28;其中三个问题已修:两处会丢东西的(`--refresh` 先删后取、`forward` 不沿用构建参数)见 8.29,模型主 Agent 读年报的规则见 8.30 | 8.28 在 `code-cleanup` 分支,PR #19;8.29 在 `forward-keeps-folder` 分支,PR #20;模型主 Agent 读年报的规则(8.30)在 `agent-reads-latest-report` 分支。三个分支依次叠着 |
+| 代码整理 | 需求清单、结构检查和第一批不改结果的整理,见 8.28;其中三个问题已修:两处会丢东西的(`--refresh` 先删后取、`forward` 不沿用构建参数)见 8.29,模型主 Agent 读年报的规则见 8.30 | 8.28 在 `code-cleanup` 分支,PR #19;8.29 在 `forward-keeps-folder` 分支,PR #20;模型主 Agent 读年报的规则(8.30)在 `agent-reads-latest-report` 分支。三个 PR 已于 12 月 8 日按顺序合进 main(`39227c0`),合并前审查出的问题也一并修了(8.31) |
+| 图 6 经验审核 | 验收时写下的经验由别人审核,通过的给之后同类任务的模型当背景,见 8.31 | 在 `memory-review` 分支 |
 
 ## 10. 代码量
 
@@ -1825,3 +1889,5 @@ R2 加了 1,152 行(adapters 943、server 180、core 23、research 6),到 9,735 
 2026-12-08 修两处会丢东西的地方之后(8.29):非测试代码多约 345 行(这一次的数含注释),测试多 476 行,236 个测试。
 
 同一天修模型主 Agent 读年报的规则(8.30):非测试代码多 11 行,测试多 68 行,237 个测试。
+
+图 6 的经验审核(8.31):非测试代码多约 220 行,测试多约 260 行,240 个测试。

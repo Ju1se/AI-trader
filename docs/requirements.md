@@ -53,7 +53,7 @@
 | 模型当主 Agent,只提议;它读年报和专家走同一个视图 | `--model-url`、`--model` | `agent.rs` | 已做 |
 | 人做完决定后自动推进 | `serve --auto-advance` | `api.rs` | 已做,默认不开 |
 | 记分卡、实时事件流 | `/v1/metrics/scorecard`、`/v1/stream` | `api.rs`、store | 已做 |
-| 记忆审核(图 6) | 无 | 验收时写入 `curated_memory`,只有测试读它 | 没做(PR 4) |
+| 经验的审核和复用(图 6) | `GET /v1/memories`、`POST /v1/memories/{id}/review` | `workflow.rs` 的 `review_memory`;`agent.rs` 的 `conversation`;store 的 `lessons` | 已做第一版:别人审核,通过的给之后同类任务的模型当背景。经验内容还只有一行统计加审核人的话 |
 | 在业务系统里批准(图 3b)、真实登录和角色、OpenAPI、多实例 | 无 | 无 | 没做 |
 
 ### 3.2 研究
@@ -104,7 +104,7 @@
 
 ### 3.7 给前端的接口(PR 4)
 
-标注接口、记忆审核、引文在原文里的位置、公司快照、OpenAPI:都没做。
+经验审核的两个接口已做(见 3.1)。标注接口、引文在原文里的位置、公司快照、OpenAPI:都没做。
 
 ## 4. 命令一览
 
