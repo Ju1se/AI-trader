@@ -205,7 +205,7 @@ sequenceDiagram
   Note over H: 任务状态为等批准,进程可以退出
   A->>B: 批准。批准人不是发起人,也不是配置管理员
   B->>B: 任务回到运行中
-  C->>H: POST /advance(没有自动唤醒)
+  C->>H: POST /advance(服务带 --auto-advance 时由它自己推进)
   H->>B: 按批准的确切内容原样重过闸门,不再问模型
   B->>B: 一个事务:用掉批准,动作登记为已发出,更新任务
   B->>S: 执行

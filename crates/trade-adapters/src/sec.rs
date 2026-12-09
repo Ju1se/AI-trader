@@ -468,6 +468,11 @@ const SECTIONS: [(&str, &str, &str); 5] = [
     ("mdna", "7", "management"),
     ("controls", "9a", "controls and procedures"),
 ];
+/// The names of the sections a report is cut into, as the text records name them.
+pub fn section_names() -> impl Iterator<Item = &'static str> {
+    SECTIONS.iter().map(|(name, _, _)| *name)
+}
+
 /// Sections cut to twice the length of the others. Item 9A ends with the auditor's opinion
 /// on internal control: at the others' length it stopped inside that opinion ("expressed an
 /// unqualified opin"). Item 3 is a list of cases, each as likely as the last to be the one

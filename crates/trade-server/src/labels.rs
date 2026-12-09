@@ -27,6 +27,7 @@ use trade_core::{PASSAGES, UntrustedFiling, sha256_hex};
 use trade_research::Specialists;
 
 use crate::evaluate::now_utc;
+use crate::jsonl;
 use crate::readcheck::{Scope, choose, read_check};
 use crate::reader::ReaderModel;
 
@@ -78,15 +79,7 @@ impl Label {
 
 /// Every line of the file with what it says, in order. No file yet means none.
 fn lines(path: &Path) -> Result<Vec<(String, Label)>, String> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Ok(Vec::new());
-    };
-    let rows = text.lines().filter(|l| !l.trim().is_empty());
-    rows.map(|line| {
-        let label = serde_json::from_str(line).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok((line.to_string(), label))
-    })
-    .collect()
+    jsonl::lines(path)
 }
 
 /// The last line for each pair.
@@ -429,15 +422,7 @@ pub fn enter(
             "rows {against:?} have a label that says otherwise; --revise writes these after it"
         ));
     }
-    let mut file = std::fs::read_to_string(path).unwrap_or_default();
-    if !file.is_empty() && !file.ends_with('\n') {
-        file.push('\n');
-    }
-    for label in &new {
-        file.push_str(&label.line());
-        file.push('\n');
-    }
-    std::fs::write(path, file).map_err(|e| format!("{}: {e}", path.display()))?;
+    jsonl::append(path, &new.iter().map(Label::line).collect::<Vec<_>>())?;
     let unanswered: Vec<usize> = (rows.iter().map(|row| row.n))
         .filter(|n| !given.contains_key(n))
         .collect();
@@ -481,7 +466,7 @@ pub fn check(path: &Path, texts: &Texts, pin: bool) -> Result<Value, String> {
             }
             file.push('\n');
         }
-        std::fs::write(path, file).map_err(|e| format!("{}: {e}", path.display()))?;
+        jsonl::replace(path, &file)?;
     }
     let labels = latest(path)?;
     let here: Vec<&Label> = (labels.values())

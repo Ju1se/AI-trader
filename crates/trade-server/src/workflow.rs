@@ -14,12 +14,15 @@ use trade_core::{
     ActionIntentRecord, ActionIntentStatus, ApprovalId, ApprovalRecord, ApprovalStatus, AsOfDate,
     CommitteeDecision, Completeness, CostEntry, DeliveryManifest, GateError, HandoffPackage,
     IdempotencyKey, PitMarketSource, PitSecuritySnapshot, Plan, PortfolioActionPayload,
-    PreDispatchError, ReaderKind, ResearchReport, RiskTier, TaskContract, TaskId, TaskRecord,
-    TaskState, TaskTypeConfig, TimeoutAction, TransitionError, UsdCents, WaitMetadata, sha256_hex,
+    PreDispatchError, ReaderKind, ResearchReport, RiskTier, SchemaError, TaskContract, TaskId,
+    TaskRecord, TaskState, TaskTypeConfig, TimeoutAction, TransitionError, UsdCents, WaitMetadata,
+    sha256_hex,
 };
 use trade_gate::{DispatchResult, GRANTABLE_LIMITS, GateOutcome, GateRequest, run, used_up_limit};
 use trade_quant::{QuantSecurityResult, score_pit_universe};
-use trade_research::{TargetPortfolio, candidates, omissions, research_report, review};
+use trade_research::{
+    NO_MODEL_READING, ReadBy, TargetPortfolio, candidates, omissions, research_report, review,
+};
 use trade_store::{MemoryItem, Store};
 
 use crate::agent::{AgentModel, cents_up};
@@ -35,12 +38,16 @@ pub const REBALANCE: &str = "value_committee_rebalance";
 /// Research only: a report, with no draft and no orders.
 pub const RESEARCH: &str = "equity_research";
 
-/// The done criteria the verifier knows how to check. Any other name fails closed.
+/// The done criteria the verifier knows how to check. A task type that names another is
+/// refused when the harness starts.
 const CITATIONS: &str = "citations_pit_valid";
 const OFFICIAL: &str = "official_sources_only";
 const HOLDINGS: &str = "no_vetoed_holdings";
 const CONSTRAINTS: &str = "portfolio_constraints_valid";
 const ACTIONS: &str = "executed_actions_readback_verified";
+const CRITERIA: [&str; 5] = [CITATIONS, OFFICIAL, HOLDINGS, CONSTRAINTS, ACTIONS];
+/// The tools a plan step may use: the fixed rules know how to run each.
+const PLAN_TOOLS: [&str; 4] = [READ_MARKET, READ_FILINGS, DRAFT_TOOL, ORDER_TOOL];
 
 /// `advance` stops after this many rounds; every round either changes the task or returns.
 const MAX_ROUNDS: usize = 64;
@@ -189,14 +196,48 @@ impl Harness {
             .collect();
         let task_type = (task_types.get(REBALANCE).cloned())
             .ok_or_else(|| GateError::not_found("task_type", REBALANCE))?;
-        // A task type may name the specialists a model reads for: only ones there are.
+        // A task type names specialists, plan tools and done criteria: only ones there are,
+        // so that a misspelt name stops the start, not a task halfway.
         let known = strategy.specialists.readers().map(|(name, _)| name);
         for config in task_types.values() {
-            if let Some(odd) =
-                (config.reader_specialists.iter()).find(|s| !known.contains(&s.as_str()))
-            {
-                let what = format!("{}: reader_specialists names {odd:?}", config.task_type);
-                return Err(GateError::not_found("specialist", &what));
+            let odd = |names: Vec<&str>, known: &[&str]| {
+                (names.into_iter())
+                    .find(|name| !known.contains(name))
+                    .map(str::to_string)
+            };
+            let names = [
+                (
+                    "reader_specialists",
+                    odd(
+                        config
+                            .reader_specialists
+                            .iter()
+                            .map(String::as_str)
+                            .collect(),
+                        &known,
+                    ),
+                ),
+                (
+                    "a plan step's tool",
+                    odd(
+                        config.plan.iter().map(|s| s.tool.as_str()).collect(),
+                        &PLAN_TOOLS,
+                    ),
+                ),
+                (
+                    "done_criteria",
+                    odd(
+                        config.done_criteria.iter().map(String::as_str).collect(),
+                        &CRITERIA,
+                    ),
+                ),
+            ];
+            if let Some((field, Some(name))) = names.into_iter().find(|(_, odd)| odd.is_some()) {
+                let what = format!(
+                    "{}: {field} names {name:?}, which is none",
+                    config.task_type
+                );
+                return Err(SchemaError(what).into());
             }
         }
         if store.calibrations().await?.is_empty() {
@@ -549,10 +590,11 @@ impl Harness {
                 )
             }
             // The research step: the fixed rules read and score the universe themselves.
-            _ => {
+            READ_MARKET | READ_FILINGS => {
                 self.research(&mut task, &contract).await?;
                 return Ok(None);
             }
+            other => return Err(SchemaError(format!("no step runs {other}")).into()),
         };
         gated(self.send(&request, &step.tool).await, &step.tool, true)
     }
@@ -769,13 +811,11 @@ impl Harness {
         if config.reader == ReaderKind::Keywords {
             return Ok(report);
         }
-        let model_read = (decisions.iter().flat_map(|d| &d.worker_outputs)).any(|o| {
-            (o.assumptions.iter())
-                .any(|a| a.starts_with("read_by:") && !a.starts_with("read_by:keywords:"))
-        });
+        let model_read = (decisions.iter().flat_map(|d| &d.worker_outputs))
+            .any(|o| matches!(ReadBy::of(o), Some(ReadBy::Model(_))));
         // No model read: the report is the keywords' own, so there is nothing to set beside it.
         if !model_read {
-            report.data_gaps.push("no_model_reading".into());
+            report.data_gaps.push(NO_MODEL_READING.into());
             return Ok(report);
         }
         let (params, strategy) = (&self.strategy.research, &self.strategy);
@@ -910,10 +950,9 @@ impl Harness {
             criteria: BTreeMap::new(),
             gaps: Vec::new(),
         };
-        let known = [CITATIONS, OFFICIAL, HOLDINGS, CONSTRAINTS, ACTIONS];
         for criterion in &config.done_criteria {
             check.criteria.insert(criterion.clone(), true);
-            if !known.contains(&criterion.as_str()) {
+            if !CRITERIA.contains(&criterion.as_str()) {
                 check.fail(criterion, format!("unknown_criterion:{criterion}"));
             }
         }

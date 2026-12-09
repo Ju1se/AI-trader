@@ -13,17 +13,19 @@
 |---|---|
 | `crates/trade-core` | 类型、ID、任务状态机(图 4a)、步骤计划(图 2)、风险分级、合约、错误类型。无 IO |
 | `crates/trade-quant` | 因子打分和否决;回测的记账:收益、成本、基准、误差范围、五个陷阱的清单。无 IO |
-| `crates/trade-research` | 三个专家和投资委员会。无 IO |
+| `crates/trade-research` | 三个专家、投资委员会、年报的跨年对比。无 IO |
 | `crates/trade-gate` | 闸门:纯函数 `decide`(图 3a)和执行顺序 `run`。只定义接口,无 IO |
 | `crates/trade-store` | 唯一访问数据库的地方。SQLite 和 PostgreSQL 共用一套 SQL |
 | `crates/trade-adapters` | 外部系统:时点行情(读 `fixtures/`)、模拟券商、OpenAI 兼容的模型接口;数据来源(SEC EDGAR 年报、Yahoo 价格)和整理规则 |
-| `crates/trade-server` | 用例(图 0)、模型驱动的执行循环、受控的读写工具、`/v1` 接口和事件流、命令行 |
+| `crates/trade-server` | 用例(图 0)、模型驱动的执行循环、受控的读写工具、`/v1` 接口和事件流、命令行;数据和评估工具:建数据目录、往前走的记录和对账、读法验证、标注、跨年对比 |
 | `config/strategy.toml` | 策略参数:因子权重和阈值、三个专家的打分规则、委员会、仓位上限、回测。改了不用重新编译 |
 | `config/task_types/` | 任务类型配置:工具的风险分级、步骤计划、上限、放权级别、等待期限。现在有两种:调仓,和只研究、不下单 |
 | `fixtures/market.json` | 演示和测试用的时点数据 |
 | `prompts/` | 给模型的说明:可用的工具和规则,按任务类型各一份(`<任务类型>.md`,没有的用 `agent.md`)。改了不用重新编译 |
 | `migrations/` | 数据库结构 |
 | `notebooks/` | Colab 笔记本 `colab.ipynb`;`scenarios.py` 跑失败场景 |
+| `docs/requirements.md` | 需求清单:要做到什么、做在哪里、怎么验证、还差什么 |
+| `docs/rust-architecture.md` | 结构、写法约定,和每一轮的记录(第 8 节) |
 
 ## 常用命令
 
