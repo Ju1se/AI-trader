@@ -16,14 +16,14 @@ use trade_core::{
     IdempotencyKey, PitMarketSource, PitSecuritySnapshot, Plan, PortfolioActionPayload,
     PreDispatchError, ReaderKind, ResearchReport, RiskTier, SchemaError, TaskContract, TaskId,
     TaskRecord, TaskState, TaskTypeConfig, TimeoutAction, TransitionError, UsdCents, WaitMetadata,
-    sha256_hex,
+    detect_prompt_injection, sha256_hex,
 };
 use trade_gate::{DispatchResult, GRANTABLE_LIMITS, GateOutcome, GateRequest, run, used_up_limit};
 use trade_quant::{QuantSecurityResult, score_pit_universe};
 use trade_research::{
     NO_MODEL_READING, ReadBy, TargetPortfolio, candidates, omissions, research_report, review,
 };
-use trade_store::{MemoryItem, Store};
+use trade_store::{APPROVED, MemoryItem, PENDING_REVIEW, REJECTED, Store};
 
 use crate::agent::{AgentModel, cents_up};
 use crate::config::Strategy;
@@ -1211,11 +1211,67 @@ impl Harness {
                 task.reworks_used,
                 task.spend.to_dollars()
             ),
-            status: "pending_review".into(),
+            status: PENDING_REVIEW.into(),
             reviewed_by: None,
+            reviewed_epoch_s: None,
+            review_note: None,
         };
         self.store.add_memory(&lesson).await?;
         self.task(task_id).await
+    }
+
+    /// Diagram 6 ORGANIZE: a person reviews a lesson before any later task is shown it. The
+    /// reviewer is neither the requester of the task the lesson comes from nor the task
+    /// type's administrator, as with an approval, and a lesson is reviewed once. What the
+    /// reviewer adds is shown to a model later, as background: text that reads as an order
+    /// to a model is refused. The review is written to the source task's log, and the
+    /// minutes it took are booked to that task.
+    pub async fn review_memory(
+        &self,
+        memory_id: &str,
+        reviewer_id: &str,
+        approve: bool,
+        note: Option<&str>,
+        review_minutes: f64,
+    ) -> Result<MemoryItem, GateError> {
+        let missing = || GateError::not_found("memory", memory_id);
+        let lesson = self.store.memory(memory_id).await?.ok_or_else(missing)?;
+        let task_id = TaskId::new(lesson.source_task_id.as_str());
+        let task = self.task(&task_id).await?;
+        let config = self.config_of(&task).await?;
+        if reviewer_id == task.requester_id || reviewer_id == config.config_admin_id {
+            return Err(PreDispatchError::SeparationOfDutiesViolation(reviewer_id.into()).into());
+        }
+        let note = note.map(str::trim).filter(|note| !note.is_empty());
+        if note.is_some_and(detect_prompt_injection) {
+            let why = "note_reads_as_instructions_to_a_model";
+            return Err(PreDispatchError::InvalidArguments(why.into()).into());
+        }
+        let status = if approve { APPROVED } else { REJECTED };
+        let reviewed = (self.store)
+            .review_memory(memory_id, status, reviewer_id, note)
+            .await?;
+        if !reviewed {
+            return Err(GateError::Conflict(format!(
+                "{memory_id} is {}, not {PENDING_REVIEW}",
+                lesson.status
+            )));
+        }
+        let said = format!(
+            "{status}:{memory_id}{}",
+            note.map_or(String::new(), |n| format!(":{n}"))
+        );
+        (self.store)
+            .note(&task_id, "memory.reviewed", reviewer_id, &said, false)
+            .await?;
+        if review_minutes > 0.0 {
+            let cost = CostEntry {
+                human_minutes: review_minutes,
+                ..CostEntry::new("LEARN", "memory_review", UsdCents::ZERO, reviewer_id)
+            };
+            self.store.record_cost(&task_id, &cost).await?;
+        }
+        self.store.memory(memory_id).await?.ok_or_else(missing)
     }
 
     /// The requester disputes the delivery during the settlement window: rework.
