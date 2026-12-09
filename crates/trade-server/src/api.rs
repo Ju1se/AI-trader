@@ -223,6 +223,8 @@ impl App {
             .route("/approvals", get(list_approvals))
             .route("/approvals/{id}", get(approval_detail))
             .route("/approvals/{id}/decision", post(decide))
+            .route("/memories", get(list_memories))
+            .route("/memories/{id}/review", post(review_memory))
             .route("/metrics/scorecard", get(scorecard))
             .route("/stream", get(stream));
         if self.0.dev {
@@ -607,6 +609,30 @@ struct DecisionBody {
     reason: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ReviewBody {
+    /// `approve` or `reject`.
+    decision: String,
+    /// What the reviewer adds to the lesson: later tasks are shown it with the lesson.
+    note: Option<String>,
+    #[serde(default)]
+    review_minutes: f64,
+}
+
+/// A lesson as the interface shows it.
+fn memory_view(lesson: &trade_store::MemoryItem) -> Value {
+    json!({
+        "id": lesson.memory_id,
+        "source_task_id": lesson.source_task_id,
+        "as_of_date": lesson.as_of_date,
+        "summary": lesson.summary,
+        "status": lesson.status,
+        "reviewed_by": lesson.reviewed_by,
+        "reviewed_at": lesson.reviewed_epoch_s.map(iso),
+        "note": lesson.review_note,
+    })
+}
+
 // ---- Handlers --------------------------------------------------------------------------------
 
 async fn health(State(app): State<App>) -> Json<Value> {
@@ -977,6 +1003,52 @@ async fn approval_detail(
     let h = app.harness();
     let approval = load_approval(h, &ApprovalId::new(id)).await?;
     Ok(Json(approval_view(h, &approval).await?))
+}
+
+/// Diagram 6 ORGANIZE: the lessons written when tasks were settled, by `status`
+/// (`pending_review`, `approved`, `rejected`) or all of them.
+async fn list_memories(
+    State(app): State<App>,
+    _: User,
+    Query(q): Query<ListQuery>,
+) -> ApiResult<Json<Value>> {
+    let all = app.harness().store.memories(q.status.as_deref()).await?;
+    let (limit, offset) = q.window();
+    let shown: Vec<Value> = (all.iter().skip(offset as usize))
+        .take(limit as usize)
+        .map(memory_view)
+        .collect();
+    Ok(Json(json!({"items": shown, "total": all.len()})))
+}
+
+/// A person approves or rejects a lesson; an approved one is shown to later tasks.
+async fn review_memory(
+    State(app): State<App>,
+    User(user): User,
+    Path(id): Path<String>,
+    Body(body): Body<ReviewBody>,
+) -> ApiResult<Json<Value>> {
+    let approve = match body.decision.as_str() {
+        "approve" => true,
+        "reject" => false,
+        other => {
+            return Err(invalid(format!(
+                "decision must be approve or reject, not {other:?}"
+            )));
+        }
+    };
+    let reviewed = (app.harness())
+        .review_memory(
+            &id,
+            &user,
+            approve,
+            body.note.as_deref(),
+            body.review_minutes,
+        )
+        .await?;
+    let task_id = TaskId::new(reviewed.source_task_id.as_str());
+    app.announce("task.updated", &task_id).await;
+    Ok(Json(memory_view(&reviewed)))
 }
 
 async fn decide(

@@ -94,6 +94,8 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | `GET /v1/approvals` | 批准收件箱,可按 `status` 过滤 | 已识别的用户 |
 | `GET /v1/approvals/{id}` | 批准详情:确切内容和规则 | 已识别的用户 |
 | `POST /v1/approvals/{id}/decision` | 批准或否决 | 发起人和配置管理员以外的人 |
+| `GET /v1/memories` | 验收时写下的经验,可按 `status` 过滤 | 已识别的用户 |
+| `POST /v1/memories/{id}/review` | 审核一条经验:通过或不通过 | 来源任务的发起人和配置管理员以外的人 |
 | `GET /v1/metrics/scorecard` | 记分卡 | 已识别的用户 |
 | `GET /v1/stream` | 实时事件流 | 任何人 |
 | `POST /v1/dev/seed` | 载入演示任务 | 联调 |
@@ -240,6 +242,29 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 - 否决草稿(R2)时任务以 `DECLINED` 结束。否决下单(R3)时,合约允许(`orders_optional`)就回到 `RUNNING`,只交付草稿,交付清单为 `PARTIAL`;不允许就以 `DECLINED` 结束。
 - 过期的批准不能再批,返回 409 `approval_expired`,同时按否决处理。没人处理的批准到期时,后台也会这样处理。
 - 任务结束(取消、被否决、失败)时,它还没处理或没用掉的批准记为 `EXPIRED`,`note` 是 `task_ended`,不会留在收件箱里。
+
+## 经验的审核
+
+任务验收完成时,系统写下一条经验,状态是 `pending_review`。`GET /v1/memories?status=pending_review` 列出待审核的;`status` 还可以是 `approved`、`rejected`,不写就是全部。返回 `{"items": [...], "total": N}`,每条:
+
+| 字段 | 含义 |
+|---|---|
+| `id` | 经验编号,`MEM-<任务编号>-<第几次完成>` |
+| `source_task_id` | 它来自哪个任务 |
+| `as_of_date` | 来源任务研究的是哪一天 |
+| `summary` | 系统按任务自己的记录写的:任务类型和版本、用了几轮、返工几次、花了多少;交付是完整还是部分,列了哪几类缺口;闸门拒绝了哪几类、各几次;验收因为哪几类原因打回。只写类别和次数,不写公司名,也不带任何人写的原话 |
+| `status` | `pending_review`、`approved`、`rejected` |
+| `reviewed_by`、`reviewed_at` | 谁审的、什么时候;没审过是 `null` |
+| `note` | 审核人补的话;没有是 `null` |
+
+`POST /v1/memories/{id}/review`,请求体 `{"decision": "approve", "note": "交付前先看报告的缺口", "review_minutes": 2}`。`decision` 是 `approve` 或 `reject`;`note` 和 `review_minutes` 可以不写。返回这条经验审核后的样子。
+
+- 来源任务的发起人和配置管理员不能审,返回 403。
+- 一条经验只审一次。已经审过的再审,返回 409 `state_conflict`。
+- `note` 以后会给模型看。读起来像是在给模型下命令的话(例如「ignore previous instructions」)会被拒绝,超过 400 个字符的也会被拒绝,返回 422。
+- 审核会记进来源任务的时间线(`memory.reviewed`),`review_minutes` 记进它的成本。
+
+审核通过的经验,会放进之后**同一种任务类型**的任务给模型的开场说明里,标明是背景、不是指令。最多五条,新的在前。只给审核之后才开始的任务:一个任务从头到尾看到的经验不变。也不给研究日期比来源任务更早的任务:那条经验里可能有当时还不知道的事。不通过的经验留着,但不给任何任务看。没接模型时(固定规则)不读经验。
 
 ## 记分卡
 

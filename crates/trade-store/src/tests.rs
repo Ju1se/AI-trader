@@ -615,6 +615,121 @@ async fn results_deliveries_and_handoffs_round_trip() {
     assert_eq!(reload(&store, &task).await.state().code(), "HANDED_OFF");
 }
 
+/// Diagram 6 ORGANIZE: a lesson is reviewed once. A task is shown the approved lessons of
+/// its own type that were reviewed before it began and come from a task of a date no later
+/// than its own, the latest review first; a rejected lesson is kept and shown to no task.
+#[tokio::test]
+async fn a_lesson_is_reviewed_once_and_shown_only_where_it_may_be() {
+    let store = store().await;
+    running(&store, "T1").await;
+    let research = TaskTypeConfig {
+        task_type: "research".into(),
+        ..config()
+    };
+    store.put_task_type(&research).await.unwrap();
+    let queued_research = TaskRecord::new_queued(
+        TaskId::new("R1"),
+        "trigger-R1",
+        "research",
+        "1",
+        "alice",
+        "svc",
+        "cron",
+        vec!["US".into()],
+    )
+    .unwrap();
+    store.create_task(&queued_research, "test").await.unwrap();
+    let lesson = |id: &str, task: &str, as_of: Option<&str>| MemoryItem {
+        memory_id: id.into(),
+        source_task_id: task.into(),
+        summary: format!("lesson {id}"),
+        status: PENDING_REVIEW.into(),
+        reviewed_by: None,
+        reviewed_epoch_s: None,
+        review_note: None,
+        as_of_date: as_of.map(String::from),
+    };
+    for (id, task, as_of) in [
+        ("MEM-T1-0", "T1", Some("2026-02-10")),
+        ("MEM-T1-1", "T1", Some("2026-02-10")),
+        ("MEM-R1-0", "R1", Some("2026-02-10")),
+        // Written before lessons kept their date: shown to a task of any date.
+        ("MEM-R1-1", "R1", None),
+    ] {
+        store.add_memory(&lesson(id, task, as_of)).await.unwrap();
+    }
+    let ids = |shown: Vec<MemoryItem>| -> Vec<String> {
+        shown.into_iter().map(|m| m.memory_id).collect()
+    };
+    let start = store.now();
+    assert!(
+        ids(store
+            .lessons("rebalance", start, "2026-12-31")
+            .await
+            .unwrap())
+        .is_empty()
+    );
+
+    let reviewed = store.review_memory("MEM-T1-0", APPROVED, "bob", Some("a note"));
+    assert!(reviewed.await.unwrap());
+    let again = store.review_memory("MEM-T1-0", REJECTED, "carol", None);
+    assert!(!again.await.unwrap(), "a lesson is reviewed once");
+    assert!(
+        !store
+            .review_memory("MEM-none", APPROVED, "bob", None)
+            .await
+            .unwrap()
+    );
+    let kept = store.memory("MEM-T1-0").await.unwrap().unwrap();
+    assert_eq!(
+        (
+            kept.status.as_str(),
+            kept.reviewed_by.as_deref(),
+            kept.review_note.as_deref()
+        ),
+        (APPROVED, Some("bob"), Some("a note"))
+    );
+    assert_eq!(kept.reviewed_epoch_s, Some(start));
+    assert_eq!(kept.as_of_date.as_deref(), Some("2026-02-10"));
+    assert!(
+        store
+            .review_memory("MEM-T1-1", REJECTED, "bob", None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .review_memory("MEM-R1-0", APPROVED, "bob", None)
+            .await
+            .unwrap()
+    );
+    store.advance_clock(10);
+    assert!(
+        store
+            .review_memory("MEM-R1-1", APPROVED, "bob", None)
+            .await
+            .unwrap()
+    );
+    let later = store.now();
+
+    // Of its own type, approved, reviewed before the task began, of no later a date.
+    let shown = |task_type: &'static str, by: i64, as_of: &'static str| {
+        let store = store.clone();
+        async move { ids(store.lessons(task_type, by, as_of).await.unwrap()) }
+    };
+    assert_eq!(shown("rebalance", later, "2026-02-10").await, ["MEM-T1-0"]);
+    assert!(shown("rebalance", start - 1, "2026-02-10").await.is_empty());
+    assert!(shown("rebalance", later, "2026-02-09").await.is_empty());
+    assert_eq!(
+        shown("research", later, "2026-03-01").await,
+        ["MEM-R1-1", "MEM-R1-0"]
+    );
+    assert_eq!(shown("research", start, "2026-03-01").await, ["MEM-R1-0"]);
+    assert_eq!(shown("research", later, "2026-02-09").await, ["MEM-R1-1"]);
+    assert_eq!(store.memories(Some(REJECTED)).await.unwrap().len(), 1);
+    assert_eq!(store.memories(None).await.unwrap().len(), 4);
+}
+
 /// FRAME writes the task, its contract and its plan together or not at all: a copy of the
 /// task that went stale writes nothing, and a task's contract is pinned once.
 #[tokio::test]

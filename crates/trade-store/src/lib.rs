@@ -26,7 +26,7 @@ use trade_core::{
 };
 use trade_gate::DispatchResult;
 
-pub use results::{MemoryItem, UnitEconomics};
+pub use results::{APPROVED, MemoryItem, PENDING_REVIEW, REJECTED, UnitEconomics};
 pub use tasks::TaskEvent;
 
 /// How often a write that only records facts is retried after a version conflict.

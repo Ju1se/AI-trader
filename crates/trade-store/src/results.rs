@@ -53,10 +53,22 @@ pub struct MemoryItem {
     pub memory_id: String,
     pub source_task_id: String,
     pub summary: String,
-    /// `pending_review` until a person approves or rejects it.
+    /// `pending_review` until a person reviews it; then `approved` or `rejected`, for good.
     pub status: String,
     pub reviewed_by: Option<String>,
+    /// When it was reviewed, and what the reviewer added to it.
+    pub reviewed_epoch_s: Option<i64>,
+    pub review_note: Option<String>,
+    /// The date the source task worked as of; none for a lesson written before this was kept.
+    pub as_of_date: Option<String>,
 }
+
+/// A lesson nobody has reviewed yet.
+pub const PENDING_REVIEW: &str = "pending_review";
+/// A lesson a person approved: later tasks of its kind may be shown it.
+pub const APPROVED: &str = "approved";
+/// A lesson a person rejected: it is kept, and shown to no task.
+pub const REJECTED: &str = "rejected";
 
 pub(crate) async fn insert_cost_in(
     conn: &mut AnyConnection,
@@ -262,20 +274,86 @@ impl Store {
 
     pub async fn add_memory(&self, item: &MemoryItem) -> Result<(), GateError> {
         sqlx::query(
-            "INSERT INTO curated_memory (memory_id, source_task_id, summary, status, reviewed_by)
-             VALUES ($1, $2, $3, $4, $5)
+            "INSERT INTO curated_memory
+                 (memory_id, source_task_id, summary, status, reviewed_by, as_of_date)
+             VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT (memory_id) DO UPDATE SET summary = EXCLUDED.summary,
-                 status = EXCLUDED.status, reviewed_by = EXCLUDED.reviewed_by",
+                 status = EXCLUDED.status, reviewed_by = EXCLUDED.reviewed_by,
+                 as_of_date = EXCLUDED.as_of_date",
         )
         .bind(&item.memory_id)
         .bind(&item.source_task_id)
         .bind(&item.summary)
         .bind(&item.status)
         .bind(&item.reviewed_by)
+        .bind(&item.as_of_date)
         .execute(&self.pool)
         .await
         .map_err(db)?;
         Ok(())
+    }
+
+    pub async fn memory(&self, memory_id: &str) -> Result<Option<MemoryItem>, GateError> {
+        sqlx::query_as::<_, MemoryItem>("SELECT * FROM curated_memory WHERE memory_id = $1")
+            .bind(memory_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)
+    }
+
+    /// Record a person's review of a lesson: `status` is [`APPROVED`] or [`REJECTED`]. Only
+    /// a lesson still pending is reviewed, in one statement, so of two reviews at once one
+    /// counts. False when it was not pending (or is not there): nothing changed.
+    pub async fn review_memory(
+        &self,
+        memory_id: &str,
+        status: &str,
+        reviewer: &str,
+        note: Option<&str>,
+    ) -> Result<bool, GateError> {
+        let done = sqlx::query(
+            "UPDATE curated_memory
+             SET status = $1, reviewed_by = $2, reviewed_epoch_s = $3, review_note = $4
+             WHERE memory_id = $5 AND status = $6",
+        )
+        .bind(status)
+        .bind(reviewer)
+        .bind(self.now())
+        .bind(note)
+        .bind(memory_id)
+        .bind(PENDING_REVIEW)
+        .execute(&self.pool)
+        .await
+        .map_err(db)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// The lessons a task of `task_type` that works as of `as_of` may be shown: approved
+    /// ones from tasks of the same type, reviewed no later than `by` (when the task began),
+    /// the latest first. A lesson approved while a task runs does not reach it: what a task
+    /// is shown is settled when it starts. And a lesson of a task that worked as of a later
+    /// date is not shown: it may hold what was not known yet on `as_of`.
+    pub async fn lessons(
+        &self,
+        task_type: &str,
+        by: i64,
+        as_of: &str,
+    ) -> Result<Vec<MemoryItem>, GateError> {
+        sqlx::query_as::<_, MemoryItem>(
+            "SELECT m.memory_id, m.source_task_id, m.summary, m.status, m.reviewed_by,
+                    m.reviewed_epoch_s, m.review_note, m.as_of_date
+             FROM curated_memory m JOIN tasks t ON t.task_id = m.source_task_id
+             WHERE m.status = $1 AND t.task_type = $2 AND m.reviewed_epoch_s <= $3
+               AND (m.as_of_date IS NULL OR m.as_of_date <= $4)
+             ORDER BY m.reviewed_epoch_s DESC, m.memory_id DESC",
+        )
+        .bind(APPROVED)
+        .bind(task_type)
+        .bind(by)
+        .bind(as_of)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db)
     }
 
     pub async fn memories(&self, status: Option<&str>) -> Result<Vec<MemoryItem>, GateError> {

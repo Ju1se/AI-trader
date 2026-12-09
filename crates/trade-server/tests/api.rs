@@ -177,6 +177,106 @@ async fn a_research_task_is_delivered_with_its_report() {
     assert_eq!(err["error"]["code"], "task_type_not_found");
 }
 
+/// Diagram 6 ORGANIZE over the interface: the lesson of a settled task is listed, the
+/// requester may not review it, someone else approves it once, and it then says who and when.
+#[tokio::test]
+async fn a_lesson_is_listed_and_reviewed_over_the_interface() {
+    let (_, router) = app(false).await;
+    let mut body = new_task(Some("2026-02-10"));
+    body["task_type"] = json!("equity_research");
+    let (_, created) = call(&router, "POST", "/v1/tasks", Some("alice"), Some(body)).await;
+    let id = created["task"]["id"].as_str().unwrap().to_string();
+    advance(&router, &id).await;
+    let accept = json!({"decision": "accept", "review_minutes": 1});
+    let path = format!("/v1/tasks/{id}/settle");
+    let (status, _) = call(&router, "POST", &path, Some("alice"), Some(accept)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let pending = "/v1/memories?status=pending_review";
+    let (status, listed) = call(&router, "GET", pending, Some("bob"), None).await;
+    assert_eq!(
+        (status, &listed["total"]),
+        (StatusCode::OK, &json!(1)),
+        "{listed}"
+    );
+    let lesson = &listed["items"][0];
+    assert_eq!(
+        (&lesson["source_task_id"], &lesson["status"]),
+        (&json!(id), &json!("pending_review"))
+    );
+    assert_eq!(
+        (&lesson["reviewed_by"], &lesson["reviewed_at"]),
+        (&Value::Null, &Value::Null)
+    );
+    let review = format!("/v1/memories/{}/review", lesson["id"].as_str().unwrap());
+
+    let approve =
+        json!({"decision": "approve", "note": "Check the gaps first.", "review_minutes": 2});
+    let (status, err) = call(
+        &router,
+        "POST",
+        &review,
+        Some("alice"),
+        Some(approve.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{err}");
+    let maybe = json!({"decision": "maybe"});
+    let (status, _) = call(&router, "POST", &review, Some("bob"), Some(maybe)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, reviewed) =
+        call(&router, "POST", &review, Some("bob"), Some(approve.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{reviewed}");
+    assert_eq!(
+        (&reviewed["status"], &reviewed["reviewed_by"]),
+        (&json!("approved"), &json!("bob"))
+    );
+    assert_eq!(reviewed["note"], "Check the gaps first.");
+    assert!(
+        reviewed["reviewed_at"]
+            .as_str()
+            .is_some_and(|at| at.ends_with('Z'))
+    );
+    let (status, err) = call(&router, "POST", &review, Some("bob"), Some(approve)).await;
+    assert_eq!(
+        (status, &err["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("state_conflict"))
+    );
+    let none = "/v1/memories/MEM-none/review";
+    let (status, _) = call(
+        &router,
+        "POST",
+        none,
+        Some("bob"),
+        Some(json!({"decision": "reject"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (_, listed) = call(&router, "GET", pending, Some("bob"), None).await;
+    assert_eq!(listed["total"], 0);
+    let (_, listed) = call(
+        &router,
+        "GET",
+        "/v1/memories?status=approved",
+        Some("bob"),
+        None,
+    )
+    .await;
+    assert_eq!(listed["total"], 1);
+    // The review is on the source task's timeline, and its minutes are booked after it.
+    let events = format!("/v1/tasks/{id}/events");
+    let (_, events) = call(&router, "GET", &events, Some("alice"), None).await;
+    let kinds: Vec<&str> = (events.as_array().into_iter().flatten())
+        .filter_map(|e| e["kind"].as_str())
+        .collect();
+    assert_eq!(
+        kinds[kinds.len() - 2..],
+        ["memory.reviewed", "cost"],
+        "{kinds:?}"
+    );
+}
+
 #[tokio::test]
 async fn the_state_table_lists_all_thirteen_and_their_moves() {
     let (_, router) = app(false).await;

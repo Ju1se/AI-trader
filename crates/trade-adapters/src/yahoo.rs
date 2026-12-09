@@ -152,7 +152,9 @@ pub(crate) async fn fetch_prices(
     );
     // Named by the range asked for, and kept: the same range is asked for again only when
     // the sources are refreshed. The answers of other ranges are never touched: `track`
-    // settles from them, and a day long past is built again from its own.
+    // settles from them, and a day long past is built again from its own. Nothing prunes
+    // them, so a folder grows by one answer a ticker for every day that closes: about
+    // 22 MB a day for fifty tickers and sixteen years.
     let path = folder.join(format!("{ticker}-prices-{since}-{until}.json"));
     // Yahoo answers a browser's name and refuses an empty one.
     let asked = (&*url, "Mozilla/5.0");
