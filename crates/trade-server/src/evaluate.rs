@@ -338,6 +338,12 @@ pub fn now_utc() -> Result<String, String> {
     ))
 }
 
+/// Whether the ledger of `root` can be read, every line of it: asked before a run that
+/// is to be recorded, so that a line nobody can read stops it before the work and not after.
+pub fn ledger_reads(root: &Path) -> Result<(), String> {
+    jsonl::values::<Value>(&root.join("experiments.jsonl")).map(|_| ())
+}
+
 /// Append one run to `<root>/experiments.jsonl` and say which trial it is: how many runs of
 /// this kind there have been on exactly this data, this one included. The data and the
 /// strategy are identified by their SHA-256, the code by its commit. A ledger line that

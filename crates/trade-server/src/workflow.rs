@@ -187,9 +187,6 @@ impl Harness {
         strategy: Strategy,
         task_types: Vec<TaskTypeConfig>,
     ) -> Result<Self, GateError> {
-        for config in &task_types {
-            store.put_task_type(config).await?;
-        }
         let task_types: BTreeMap<String, TaskTypeConfig> = task_types
             .into_iter()
             .map(|t| (t.task_type.clone(), t))
@@ -239,6 +236,10 @@ impl Harness {
                 );
                 return Err(SchemaError(what).into());
             }
+        }
+        // Registered only once every name in them holds.
+        for config in task_types.values() {
+            store.put_task_type(config).await?;
         }
         if store.calibrations().await?.is_empty() {
             for (agent, confidence) in market.seed_calibrations() {
