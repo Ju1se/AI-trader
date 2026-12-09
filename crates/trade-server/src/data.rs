@@ -224,6 +224,10 @@ fn last_run(root: &Path) -> Value {
 /// `run.json` kept it: a file that is not that was changed since by someone, and is moved
 /// beside the new one under a name with its own SHA-256 instead of being lost. A folder
 /// built before this was kept says nothing, and its file is written over as it always was.
+///
+/// A build that stopped after writing the strategy and before `run.json` leaves such a
+/// file as well. Where it is the very text this build writes, nothing would be lost and
+/// nothing is kept; otherwise it is kept like a changed one, and the note says so.
 fn write_strategy(
     root: &Path,
     text: &str,
@@ -233,11 +237,12 @@ fn write_strategy(
     let mut aside = None;
     if let (Some(written), Ok(there)) = (written, std::fs::read(&path)) {
         let theirs = sha256_hex(&there);
-        if theirs != written {
+        if theirs != written && theirs != sha256_hex(text.as_bytes()) {
             let kept = root.join(format!("config/strategy.edited-{}.toml", &theirs[..12]));
             std::fs::rename(&path, &kept).map_err(|e| format!("{}: {e}", kept.display()))?;
             eprintln!(
-                "config/strategy.toml was changed since it was written: kept as {}",
+                "config/strategy.toml is not what the last finished build wrote (changed by \
+                 hand, or left by a build that did not finish): kept as {}",
                 kept.display()
             );
             aside = Some(kept);
@@ -713,6 +718,11 @@ mod tests {
         let theirs = sha256_hex(b"top_n = 5 # mine\n");
         assert_eq!(name, format!("strategy.edited-{}.toml", &theirs[..12]));
         assert_eq!((read(&path).as_str(), &third), ("top_n = 12\n", &second));
+        // Left by a build that wrote the strategy and stopped before `run.json`: the
+        // file is not what `run.json` names, but it is what this build writes. Nothing kept.
+        std::fs::write(&path, "top_n = 14\n").unwrap();
+        let (_, aside) = write_strategy(&root, "top_n = 14\n", Some(&second)).unwrap();
+        assert_eq!((read(&path).as_str(), aside), ("top_n = 14\n", None));
         // A folder that never kept what was written: written over, as it always was.
         std::fs::write(&path, "top_n = 7\n").unwrap();
         let (_, aside) = write_strategy(&root, "top_n = 12\n", None).unwrap();
