@@ -8,6 +8,8 @@ Rust 后端的 HTTP 接口,代码在 `crates/trade-server/src/api.rs`。Agent �
 cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 ```
 
+加 `--web web/dist` 时,同一个地址还提供投研工作台(`web/` 构建出的页面):不是 `/v1/...` 和 `/health` 的路径都交给它,工作台和接口同源,不涉及跨域。`/v1` 下没有的路径仍然是 404。
+
 ## 约定
 
 | 项 | 约定 |
@@ -44,7 +46,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | 409 | `not_awaiting_input` `not_settling` `not_limit_reached` `not_handed_off` | 任务不在对应的等待状态 |
 | 409 | `approval_not_pending` | 这条批准已经处理过 |
 | 409 | `approval_expired` | 批准已过期,按否决处理,任务同时变化(见「批准」) |
-| 422 | `invalid_request` | 请求体不合法,或字段取值不认识 |
+| 422 | `invalid_request` | 请求体不合法,或字段取值不认识;审核经验时补的话读起来像在给模型下命令,或超过 400 个字符 |
 | 502 | `model_unreachable` `model_error` `model_bad_response` `external_error` | 模型或行情数据出错;任务保持原样,可以再推进 |
 | 500 | `internal` | 数据库等内部错误,`message` 里有原因;任务保持原样,可以重试 |
 
@@ -74,7 +76,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 
 | 方法和路径 | 用途 | 谁能调 |
 |---|---|---|
-| `GET /health` | 健康检查,带数据库类型和当前模型(没有为 `null`) | 任何人 |
+| `GET /health` | 健康检查:数据库类型、当前模型(没有为 `null`)、联调接口开没开(`dev_endpoints`)、任务会不会自己往下走(`auto_advance`,为 `true` 时客户端不用调 `advance`) | 任何人 |
 | `GET /v1/meta/states` | 状态表 | 任何人 |
 | `GET /v1/task-types` | 所有任务类型的配置:工具风险分级、计划模板、上限、放权级别、等待期限 | 任何人 |
 | `POST /v1/tasks` | 创建任务并定义合约,自动去重 | 已识别的用户,即发起人 |
@@ -333,6 +335,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | `task_type`、`version` | 名字和版本。同一版本的内容不会变 |
 | `shape_level`、`shape_rationale` | 任务形态(如 `MULTI_AGENT`)和理由 |
 | `autonomy_level` | 放权级别:`SHADOW`、`DRAFT_ONLY`、`PER_ACTION_APPROVAL`、`BOUNDED_AUTO` |
+| `config_admin_id` | 配置管理员。这类任务的批准和经验审核都不能由他来做 |
 | `allowed_tools` | 工具到风险分级 `R0` 到 `R4`。不在表里的工具一律拒绝 |
 | `plan` | 计划模板:每一步的 `id`、`tool`、`depends_on`。一个任务能不能跳过某一步,在定合约时决定,见任务详情的 `plan` |
 | `budget_limits` | 上限:`max_turns`、`max_spend` 和 `reserved_close_spend`(分)、`max_wall_ms`(毫秒,每段运行时间)、`max_retries`、`max_consecutive_denials`、`max_reworks` |
@@ -421,3 +424,4 @@ curl -s -H "X-User-Id: alice" $B/v1/metrics/scorecard
 - 事件流的身份校验和断线续传。
 - 接口里选读年报的模型。模型读年报只能在启动服务时用 `--reader-model` 指定,只给只研究的任务用,现在只验证过附注排雷这一个专家(见 [`requirements.md`](requirements.md) 3.2)。
 - 默认的后台自动推进。现在要加 `--auto-advance` 才有,不加时 `advance` 由前端或脚本调用。
+- 等回答的任务的原始请求。合约定下来之前,接口不返回当初交的请求;回答时要把整份请求再交一次(`goal` 也要)。工作台只能在建任务的那个浏览器里替人填回。
