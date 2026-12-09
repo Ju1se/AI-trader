@@ -24,25 +24,90 @@ const NO_CONTACT: &str = "SEC_CONTACT is not set. The SEC asks automated clients
     export SEC_CONTACT=\"Your Name you@example.com\"\nIt is sent to sec.gov as the User-Agent \
     header and is not stored or printed.";
 
-/// The body at `url`, from the cache file `path` if it is there, else fetched after `pause`
-/// and cached. Errors name the URL and never the headers.
+/// Where the sources are asked: the SEC's two hosts and Yahoo's, and how long to wait
+/// before each request to them. The real ones, unless a test stands in for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hosts {
+    pub sec: String,
+    pub sec_data: String,
+    pub yahoo: String,
+    pub sec_pause: Duration,
+    pub yahoo_pause: Duration,
+}
+
+impl Default for Hosts {
+    fn default() -> Self {
+        Self {
+            sec: "https://www.sec.gov".into(),
+            sec_data: "https://data.sec.gov".into(),
+            yahoo: "https://query1.finance.yahoo.com".into(),
+            sec_pause: PAUSE,
+            yahoo_pause: Duration::from_secs(1),
+        }
+    }
+}
+
+impl Hosts {
+    /// Every source at one address: a stand-in that answers for all three, and needs no
+    /// sparing.
+    pub fn all_at(origin: &str) -> Self {
+        Self {
+            sec: origin.into(),
+            sec_data: origin.into(),
+            yahoo: origin.into(),
+            sec_pause: Duration::ZERO,
+            yahoo_pause: Duration::ZERO,
+        }
+    }
+}
+
+/// What to do with an answer kept from before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kept {
+    /// Use it: nobody is asked.
+    Use,
+    /// Ask again. A new answer takes the kept one's place; if asking fails, the kept one
+    /// stays and is used.
+    AskAgain,
+}
+
+/// What is wrong with an answer, if anything: one that is not sound is not kept.
+pub(crate) type Sound = fn(&[u8]) -> Result<(), String>;
+
+/// Whether `bytes` are JSON: what an answer must be before it is kept as one.
+pub(crate) fn is_json(bytes: &[u8]) -> Result<(), String> {
+    (serde_json::from_slice::<serde::de::IgnoredAny>(bytes).map(|_| ()))
+        .map_err(|_| "not_json".to_string())
+}
+
+/// Keep `bytes` as the file `path`, whole or not at all: they are written beside it first,
+/// so a write cut short leaves what was kept before.
+pub(crate) fn keep(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let named = |e: std::io::Error| format!("{}: {e}", path.display());
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder).map_err(named)?;
+    }
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(".new");
+    let beside = PathBuf::from(beside);
+    std::fs::write(&beside, bytes).map_err(named)?;
+    std::fs::rename(&beside, path).map_err(named)
+}
+
+/// The body at `url`, fetched after `pause`. Errors name the URL and never the headers.
 ///
 /// "Too many requests", a server error or a timeout is tried again after waiting 2, 4 and
 /// 8 seconds. A refusal (403) is not: it starts with `refused:`, and the caller stops.
-pub(crate) async fn cached(
+async fn fetched(
     http: &reqwest::Client,
     url: &str,
-    path: PathBuf,
     user_agent: &str,
     pause: Duration,
 ) -> Result<Vec<u8>, String> {
-    if let Ok(bytes) = std::fs::read(&path) {
-        return Ok(bytes);
-    }
     let failed = |what: &str| format!("fetch_failed:{what}:{url}");
     let mut wait = pause;
     let mut attempt = 0;
-    let bytes = loop {
+    loop {
         tokio::time::sleep(wait).await;
         attempt += 1;
         let last = attempt == 4;
@@ -73,17 +138,51 @@ pub(crate) async fn cached(
         if !status.is_success() {
             return Err(failed(status.as_str()));
         }
-        break response.bytes().await.map_err(|_| failed("body"))?;
-    };
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+        return (response.bytes().await)
+            .map(|bytes| bytes.to_vec())
+            .map_err(|_| failed("body"));
     }
-    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-    Ok(bytes.to_vec())
+}
+
+/// The body at `url`, kept in the cache file `path`: from the file if it is there, else
+/// fetched and kept. With [`Kept::AskAgain`] it is fetched whatever is kept.
+///
+/// An answer kept before is never deleted to make room: it is replaced only by a new answer
+/// that is `sound`, and an answer that is not sound is never kept. When asking again fails,
+/// or what comes back is not sound, the kept answer stays and is the one returned, with why
+/// as the second value. A refusal still stops the caller, with everything kept as it was.
+pub(crate) async fn cached(
+    http: &reqwest::Client,
+    (url, user_agent): (&str, &str),
+    path: PathBuf,
+    pause: Duration,
+    kept: Kept,
+    sound: Sound,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    let before = std::fs::read(&path).ok();
+    if kept == Kept::Use
+        && let Some(bytes) = before
+    {
+        return Ok((bytes, None));
+    }
+    let asked = (fetched(http, url, user_agent, pause).await).and_then(|bytes| {
+        sound(&bytes).map_err(|what| format!("fetch_failed:{what}:{url}"))?;
+        Ok(bytes)
+    });
+    match (asked, before) {
+        (Ok(bytes), _) => {
+            keep(&path, &bytes)?;
+            Ok((bytes, None))
+        }
+        (Err(why), _) if why.starts_with("refused:") => Err(why),
+        (Err(why), Some(bytes)) => Ok((bytes, Some(why))),
+        (Err(why), None) => Err(why),
+    }
 }
 
 pub struct SecClient {
     pub(crate) http: reqwest::Client,
+    pub(crate) hosts: Hosts,
     contact: Option<String>,
     cache: PathBuf,
 }
@@ -97,25 +196,53 @@ impl SecClient {
             .map_err(|e| e.to_string())?;
         Ok(Self {
             http,
+            hosts: Hosts::default(),
             contact: contact.filter(|c| !c.trim().is_empty()),
             cache: cache.into(),
         })
     }
 
-    /// The body at `url`, cached as `name`. Asks the SEC only when the cache has no answer,
-    /// and only when a contact was given.
-    pub async fn get(&self, url: &str, name: &str) -> Result<Vec<u8>, String> {
+    /// The body at `url`, kept as `name`, and why it is the one kept from before when the
+    /// SEC was asked again in vain. The SEC is asked only when a contact was given.
+    async fn answer(
+        &self,
+        (url, name): (&str, &str),
+        kept: Kept,
+        sound: Sound,
+    ) -> Result<(Vec<u8>, Option<String>), String> {
         let path = self.cache.join(name);
-        if !path.exists() && self.contact.is_none() {
+        let asks = kept == Kept::AskAgain || !path.exists();
+        if asks && self.contact.is_none() {
             return Err(NO_CONTACT.into());
         }
         let contact = self.contact.as_deref().unwrap_or_default();
-        cached(&self.http, url, path, contact, PAUSE).await
+        let pause = self.hosts.sec_pause;
+        cached(&self.http, (url, contact), path, pause, kept, sound).await
+    }
+
+    /// The body at `url`, cached as `name`. Asks the SEC only when the cache has no answer,
+    /// and only when a contact was given.
+    pub async fn get(&self, url: &str, name: &str) -> Result<Vec<u8>, String> {
+        let (body, _) = self.answer((url, name), Kept::Use, |_| Ok(())).await?;
+        Ok(body)
     }
 
     pub async fn json(&self, url: &str, name: &str) -> Result<Value, String> {
-        serde_json::from_slice(&self.get(url, name).await?)
-            .map_err(|e| format!("bad_json:{url}:{e}"))
+        let (body, _) = self.answer((url, name), Kept::Use, is_json).await?;
+        serde_json::from_slice(&body).map_err(|e| format!("bad_json:{url}:{e}"))
+    }
+
+    /// As [`SecClient::json`], for an answer that changes over time: the SEC is asked again
+    /// whatever is kept, and a new answer takes the kept one's place. If asking fails, the
+    /// kept answer is the one returned, with why.
+    pub async fn json_again(
+        &self,
+        url: &str,
+        name: &str,
+    ) -> Result<(Value, Option<String>), String> {
+        let (body, stale) = (self.answer((url, name), Kept::AskAgain, is_json)).await?;
+        let value = serde_json::from_slice(&body).map_err(|e| format!("bad_json:{url}:{e}"))?;
+        Ok((value, stale))
     }
 
     /// A 10-K as plain text. The text is cached, not the document: the document is several
@@ -137,12 +264,12 @@ impl SecClient {
             format!("{}.htm", filing.accession),
         );
         let url = format!(
-            "https://www.sec.gov/Archives/edgar/data/{cik}/{folder}/{}",
-            filing.document
+            "{}/Archives/edgar/data/{cik}/{folder}/{}",
+            self.hosts.sec, filing.document
         );
         let document = self.get(&url, &name).await?;
         let text = plain_text(&String::from_utf8_lossy(&document));
-        std::fs::write(&kept, &text).map_err(|e| e.to_string())?;
+        keep(&kept, text.as_bytes())?;
         std::fs::remove_file(self.cache.join(name)).map_err(|e| e.to_string())?;
         Ok(text)
     }
@@ -1383,6 +1510,127 @@ fn cut_to(text: &str, limit: usize) -> String {
 pub(crate) mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A stand-in for a source, on this machine: it answers every request with the status
+    /// and body `answer` gives for the request's path, and counts the requests. Returns
+    /// where it listens.
+    pub(crate) fn stand_in(
+        answer: impl Fn(&str) -> (u16, String) + Send + 'static,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let (mut request, mut part) = (Vec::new(), [0_u8; 1024]);
+                while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                    match stream.read(&mut part) {
+                        Ok(read) if read > 0 => request.extend_from_slice(&part[..read]),
+                        _ => break,
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let path = request.split_whitespace().nth(1).unwrap_or("/");
+                count.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = answer(path);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} -\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (origin, asked)
+    }
+
+    /// An answer kept before is used as it is, and nobody is asked. Asked for again, it is
+    /// replaced by a new answer and by nothing else: where the source cannot be reached, has
+    /// nothing, or sends something that is no answer, the kept one stays and is the one
+    /// used, with why. A refusal stops the caller and changes nothing.
+    #[tokio::test]
+    async fn a_kept_answer_is_replaced_only_by_a_new_one() {
+        let folder = std::env::temp_dir().join(format!("sec-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("answer.json");
+        let (old, new) = (br#"{"n": 1}"#.to_vec(), br#"{"n": 2}"#.to_vec());
+        std::fs::write(&path, &old).unwrap();
+        let (origin, asked) = stand_in(|path| match path {
+            "/new" => (200, r#"{"n": 2}"#.into()),
+            "/busy" => (200, "<html>Please try again later</html>".into()),
+            "/refused" => (403, String::new()),
+            _ => (404, String::new()),
+        });
+        let http = reqwest::Client::new();
+        let ask = async |url: String, kept: Kept| {
+            let asked = (url.as_str(), "test");
+            cached(&http, asked, path.clone(), Duration::ZERO, kept, is_json).await
+        };
+        let at = |what: &str| format!("{origin}/{what}");
+
+        assert_eq!(
+            ask(at("new"), Kept::Use).await.unwrap(),
+            (old.clone(), None)
+        );
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            0,
+            "what is kept is not asked for"
+        );
+
+        for (what, why) in [("gone", "404"), ("busy", "not_json")] {
+            let (body, stale) = ask(at(what), Kept::AskAgain).await.unwrap();
+            let why = format!("fetch_failed:{why}:{origin}/{what}");
+            assert_eq!((body, stale), (old.clone(), Some(why)));
+        }
+        // Nothing listens on port 9: the source cannot be reached at all.
+        let (body, stale) = (ask("http://127.0.0.1:9/x".into(), Kept::AskAgain).await).unwrap();
+        assert_eq!(body, old);
+        assert_eq!(
+            stale.unwrap(),
+            "fetch_failed:unreachable:http://127.0.0.1:9/x"
+        );
+        let refused = ask(at("refused"), Kept::AskAgain).await.unwrap_err();
+        assert!(refused.starts_with("refused:403"), "{refused}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            old,
+            "the kept answer is still there"
+        );
+
+        assert_eq!(
+            ask(at("new"), Kept::AskAgain).await.unwrap(),
+            (new.clone(), None)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), new);
+        assert!(
+            !folder.join("answer.json.new").exists(),
+            "nothing is left beside it"
+        );
+
+        // With nothing kept, what is no answer is an error, and is not kept as one.
+        let fresh = folder.join("fresh.json");
+        let asked = (&*at("busy"), "test");
+        let none = cached(
+            &http,
+            asked,
+            fresh.clone(),
+            Duration::ZERO,
+            Kept::Use,
+            is_json,
+        )
+        .await;
+        assert_eq!(
+            none.unwrap_err(),
+            format!("fetch_failed:not_json:{origin}/busy")
+        );
+        assert!(!fresh.exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     fn fact(end: &str, value: f64, accession: &str, start: Option<&str>) -> Value {
         let mut row = json!({"end": end, "val": value, "accn": accession, "form": "10-K"});
@@ -2105,6 +2353,15 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(answer, json!({"ok": true}));
+        // Asking again is asking: without a contact it is not done, whatever is kept.
+        let again = silent.json_again("http://127.0.0.1:9/x", "answer.json");
+        assert!(
+            again
+                .await
+                .unwrap_err()
+                .starts_with("SEC_CONTACT is not set")
+        );
+        assert!(folder.join("answer.json").exists());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

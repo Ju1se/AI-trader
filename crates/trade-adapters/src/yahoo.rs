@@ -8,12 +8,12 @@
 //! the last day that has closed: see [`last_closed_session`].
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use trade_core::{date_of_day, day_number};
 
-use crate::sec::cached;
+use crate::sec::{Hosts, Kept, cached};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Day {
@@ -117,32 +117,48 @@ pub fn parse_chart(chart: &Value) -> Result<PriceHistory, String> {
     Ok(PriceHistory { days, splits })
 }
 
-/// A ticker's daily prices from `since` to `until`, and its splits, cached in `folder`.
+/// Whether `bytes` are a chart with prices in it: what an answer must be before it is kept.
+/// An answer without a single day would stand in `folder` as the one that reaches furthest.
+fn is_chart(bytes: &[u8]) -> Result<(), String> {
+    let chart = serde_json::from_slice(bytes).map_err(|_| "not_json".to_string())?;
+    match parse_chart(&chart)?.days.is_empty() {
+        true => Err("bad_chart:no prices".into()),
+        false => Ok(()),
+    }
+}
+
+/// A ticker's daily prices from `since` to `until`, and its splits, cached in `folder`;
+/// `hosts` says where Yahoo is asked. With [`Kept::AskAgain`] the range is asked for again,
+/// and the second value says why the answer kept before is the one used, when it is.
 ///
 /// When `until` is in the past, Yahoo is asked through the last day that has closed, and
 /// the days after `until` are dropped: its closes are on the share basis of the day it
 /// answers, so a split since `until` has to come with them.
-pub async fn fetch_prices(
-    http: &reqwest::Client,
+pub(crate) async fn fetch_prices(
+    (http, hosts): (&reqwest::Client, &Hosts),
     folder: &Path,
     ticker: &str,
-    since: &str,
-    until: &str,
-) -> Result<PriceHistory, String> {
+    (since, until): (&str, &str),
+    kept: Kept,
+) -> Result<(PriceHistory, Option<String>), String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let closed = last_closed_session(now.map_or(0, |since_1970| since_1970.as_secs()));
     let url = format!(
-        "https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?period1={}&period2={}\
+        "{}/v8/finance/chart/{ticker}?period1={}&period2={}\
          &interval=1d&events=div%2Csplits",
+        hosts.yahoo,
         day_number(since) * 86_400,
         (day_number(until).max(closed) + 1) * 86_400,
     );
-    // Named by the range asked for, and kept: the same range is never asked for again.
+    // Named by the range asked for, and kept: the same range is asked for again only when
+    // the sources are refreshed. The answers of other ranges are never touched: `track`
+    // settles from them, and a day long past is built again from its own.
     let path = folder.join(format!("{ticker}-prices-{since}-{until}.json"));
     // Yahoo answers a browser's name and refuses an empty one.
-    let body = cached(http, &url, path, "Mozilla/5.0", Duration::from_secs(1)).await?;
+    let asked = (&*url, "Mozilla/5.0");
+    let (body, stale) = cached(http, asked, path, hosts.yahoo_pause, kept, is_chart).await?;
     let chart = serde_json::from_slice(&body).map_err(|e| format!("bad_chart:{ticker}:{e}"))?;
-    Ok(parse_chart(&chart)?.until(until))
+    Ok((parse_chart(&chart)?.until(until), stale))
 }
 
 /// The prices kept in `folder` for `ticker`, from the kept answer that reaches furthest.

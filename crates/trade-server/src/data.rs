@@ -9,10 +9,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use trade_adapters::{Sources, build_dataset, last_closed_session};
-use trade_core::{AsOfDate, date_of_day, day_number};
+use trade_adapters::{Hosts, Sources, build_dataset, last_closed_session};
+use trade_core::{AsOfDate, date_of_day, day_number, sha256_hex};
 
 use crate::jsonl;
 
@@ -25,6 +25,106 @@ pub const DEFAULT_TICKERS: &str = "AAPL,MSFT,GOOGL,IBM,INTC,CSCO,ORCL,TXN,QCOM,A
 /// The broad index: each company's cost of capital is measured against it, and so is every
 /// forward record.
 pub const BENCHMARK: &str = "SPY";
+
+/// What a data folder is built with: its companies, how many years of prices and accounts
+/// and how many of 10-K text it goes back, and how many positions its strategy holds. A
+/// folder keeps them in its `run.json`, so that building it again (`trade data`) or
+/// carrying it on (`trade forward`) builds the same folder and not another one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltWith {
+    /// The companies asked for, in the order asked: also those that could not be built.
+    pub tickers: Vec<String>,
+    pub years: u32,
+    pub text_years: u32,
+    pub positions: usize,
+}
+
+/// Those of a folder's settings that a command line names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Named {
+    pub tickers: Option<Vec<String>>,
+    pub years: Option<u32>,
+    pub text_years: Option<u32>,
+    pub positions: Option<usize>,
+}
+
+impl BuiltWith {
+    /// What a new folder is built with when nothing is named.
+    pub fn defaults() -> Self {
+        Self {
+            tickers: DEFAULT_TICKERS.split(',').map(String::from).collect(),
+            years: 16,
+            text_years: 16,
+            positions: 10,
+        }
+    }
+
+    /// These settings with what `named` names in their place. The text goes back as far as
+    /// is named for it, else as far as the years named with it, else as far as it did.
+    pub fn with(self, named: &Named) -> Self {
+        Self {
+            tickers: named.tickers.clone().unwrap_or(self.tickers),
+            years: named.years.unwrap_or(self.years),
+            text_years: (named.text_years.or(named.years)).unwrap_or(self.text_years),
+            positions: named.positions.unwrap_or(self.positions),
+        }
+    }
+}
+
+/// What `root` is built with now: what it was built with before, with what the command line
+/// names in its place. A folder that is not there yet starts from the defaults.
+///
+/// A folder built before its settings were kept says only which companies it holds and
+/// which could not be fetched: those are asked for again, the rest is taken from the
+/// defaults, and this is said on standard error. A folder of texts alone (`trade texts`)
+/// is not carried on at all.
+pub fn carried_on(root: &Path, named: &Named) -> Result<BuiltWith, String> {
+    let path = root.join("run.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BuiltWith::defaults().with(named));
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let unreadable = |e: serde_json::Error| format!("{}: {e}", path.display());
+    let run: Value = serde_json::from_str(&text).map_err(unreadable)?;
+    if !run["built_with"].is_null() {
+        let kept: BuiltWith = serde_json::from_value(run["built_with"].clone())
+            .map_err(|e| format!("{}: built_with: {e}", path.display()))?;
+        return Ok(kept.with(named));
+    }
+    let Some(built) = run["tickers"].as_array() else {
+        return Err(format!(
+            "{} does not say which companies the folder holds: `trade data` and `trade \
+             forward` carry on a folder that `trade data` built",
+            path.display()
+        ));
+    };
+    // Built and, after them, asked for in vain: a company that could not be fetched one
+    // day is asked for again, not dropped for good.
+    let failed = run["failed"].as_object().into_iter().flatten();
+    let failed = failed.map(|(ticker, _)| ticker.as_str());
+    let mut tickers: Vec<String> = Vec::new();
+    for ticker in built.iter().filter_map(Value::as_str).chain(failed) {
+        if ticker != BENCHMARK && !tickers.iter().any(|t| t == ticker) {
+            tickers.push(ticker.to_string());
+        }
+    }
+    let assumed = BuiltWith {
+        tickers,
+        ..BuiltWith::defaults()
+    };
+    eprintln!(
+        "{} was built before its settings were kept: taken as {} years, {} of text and {} \
+         positions unless named; they are kept from now on",
+        root.display(),
+        assumed.years,
+        assumed.text_years,
+        assumed.positions
+    );
+    Ok(assumed.with(named))
+}
 
 pub struct DataArgs {
     /// The folder to write. Never the repository itself.
@@ -44,33 +144,15 @@ pub struct DataArgs {
     /// Who the SEC should see asking; see `trade_adapters::SecClient`.
     pub sec_contact: Option<String>,
     /// Ask again for what changes over time (the SEC's list of tickers, each company's
-    /// facts and filings list, and prices) instead of using the cache. 10-K texts never
+    /// facts and filings list, and the prices of this range of days) instead of using the
+    /// cache. Nothing kept is deleted for it: a new answer takes the old one's place, and
+    /// where asking fails the old one is used and named in the summary. 10-K texts never
     /// change and stay cached.
     pub refresh: bool,
     /// The last day of data: the last day whose trading is over, or this earlier day.
     pub until: Option<String>,
-}
-
-/// Forget the cached answers that change over time; see `DataArgs::refresh`.
-fn forget_changing_answers(raw: &Path) -> Result<usize, String> {
-    let mut forgotten = 0;
-    for folder in [raw.to_path_buf(), raw.join("sec")] {
-        let Ok(entries) = std::fs::read_dir(&folder) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let changes = name == "company_tickers.json"
-                || name.ends_with("-facts.json")
-                || (name.ends_with("-submissions.json") && !name.starts_with("CIK"))
-                || name.contains("-prices-");
-            if changes {
-                std::fs::remove_file(entry.path()).map_err(|e| format!("{name}: {e}"))?;
-                forgotten += 1;
-            }
-        }
-    }
-    Ok(forgotten)
+    /// Where the SEC and Yahoo are asked: `Hosts::default()` but in a test.
+    pub hosts: Hosts,
 }
 
 fn write(path: &Path, content: &str) -> Result<(), String> {
@@ -111,8 +193,51 @@ fn strategy_for(repo: &Path, dates: &Value, positions: usize) -> Result<String, 
     let body = toml::to_string(&strategy).map_err(|e| e.to_string())?;
     Ok(format!(
         "# Written by `trade data` from the repository's config/strategy.toml, with this \
-         data's\n# rebalance dates. Edit it to try other settings on this data.\n\n{body}"
+         data's\n# rebalance dates and portfolio size, and written again every time the \
+         folder is built\n# (`trade data`, `trade forward`). A change made here lasts until \
+         then; the changed\n# file is then kept beside this one as \
+         strategy.edited-<sha256>.toml. To change a\n# setting for good, change the \
+         repository's file.\n\n{body}"
     ))
+}
+
+/// What the folder's `run.json` says now, before this build writes it again; null when it
+/// says nothing that can be read.
+fn last_run(root: &Path) -> Value {
+    let text = std::fs::read_to_string(root.join("run.json")).ok();
+    text.and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Write `text` as the folder's strategy: its SHA-256, for `run.json` to keep, and where a
+/// strategy someone had changed was put.
+///
+/// A folder's strategy is made from the repository's on every build, so what stands in the
+/// folder is written over. `written` is the SHA-256 of what the last build wrote, as
+/// `run.json` kept it: a file that is not that was changed since by someone, and is moved
+/// beside the new one under a name with its own SHA-256 instead of being lost. A folder
+/// built before this was kept says nothing, and its file is written over as it always was.
+fn write_strategy(
+    root: &Path,
+    text: &str,
+    written: Option<&str>,
+) -> Result<(String, Option<PathBuf>), String> {
+    let path = root.join("config/strategy.toml");
+    let mut aside = None;
+    if let (Some(written), Ok(there)) = (written, std::fs::read(&path)) {
+        let theirs = sha256_hex(&there);
+        if theirs != written {
+            let kept = root.join(format!("config/strategy.edited-{}.toml", &theirs[..12]));
+            std::fs::rename(&path, &kept).map_err(|e| format!("{}: {e}", kept.display()))?;
+            eprintln!(
+                "config/strategy.toml was changed since it was written: kept as {}",
+                kept.display()
+            );
+            aside = Some(kept);
+        }
+    }
+    write(&path, text)?;
+    Ok((sha256_hex(text.as_bytes()), aside))
 }
 
 /// `target` made available at `link`: a symbolic link, or a copy where the disk takes no
@@ -171,11 +296,9 @@ pub async fn build_root(args: &DataArgs) -> Result<Value, String> {
     };
     let back = |years: u32| date_of_day(last - (f64::from(years) * 365.25) as i64);
     let (since, text_since, until) = (back(args.years), back(args.text_years), date_of_day(last));
-    let raw = args.root.join("raw");
-    if args.refresh {
-        eprintln!("forgot {} cached answers", forget_changing_answers(&raw)?);
-    }
-    let sources = Sources::new(raw, args.sec_contact.clone())?;
+    let sources = Sources::new(args.root.join("raw"), args.sec_contact.clone())?
+        .asking_again(args.refresh)
+        .at(args.hosts.clone());
     let listed = sources.listed().await?;
     let mut failed = serde_json::Map::new();
     // Without the index each company's cost of capital uses a beta of 1: noted, not fatal.
@@ -223,6 +346,22 @@ pub async fn build_root(args: &DataArgs) -> Result<Value, String> {
     let (market, mut run) = (&built.market, built.run.clone());
     run["failed"] = Value::Object(failed);
     run["text_from"] = json!(text_since);
+    // What was asked for, which is more than what was built when a company failed.
+    run["built_with"] = json!(BuiltWith {
+        tickers: args.tickers.clone(),
+        years: args.years,
+        text_years: args.text_years,
+        positions: args.positions,
+    });
+    // Asked for again in vain: the answers kept before were used, and are still there.
+    let not_refreshed = sources.not_refreshed();
+    if !not_refreshed.is_empty() {
+        eprintln!(
+            "{} kept answers could not be refreshed and were used as they were",
+            not_refreshed.len()
+        );
+    }
+    run["not_refreshed"] = json!(not_refreshed);
     let count = |table: &str| market[table].as_array().map_or(0, Vec::len);
     let dates = run["rebalance_dates"]
         .as_array()
@@ -237,12 +376,13 @@ pub async fn build_root(args: &DataArgs) -> Result<Value, String> {
         std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     write(&args.root.join("fixtures/market.json"), &market.to_string())?;
+    let strategy = strategy_for(&args.repo, &run["rebalance_dates"], args.positions)?;
+    let before = last_run(&args.root);
+    let (written, edited) =
+        write_strategy(&args.root, &strategy, before["strategy_sha256"].as_str())?;
+    run["strategy_sha256"] = json!(written);
     let pretty = serde_json::to_string_pretty(&run).map_err(|e| e.to_string())?;
     write(&args.root.join("run.json"), &pretty)?;
-    write(
-        &args.root.join("config/strategy.toml"),
-        &strategy_for(&args.repo, &run["rebalance_dates"], args.positions)?,
-    )?;
     for shared in ["config/task_types", "prompts"] {
         let target = args.repo.join(shared);
         let target = target
@@ -260,6 +400,9 @@ pub async fn build_root(args: &DataArgs) -> Result<Value, String> {
         "to": dates.last(),
         "not_listed_by_the_sec": unlisted,
         "failed": run["failed"],
+        "not_refreshed": run["not_refreshed"],
+        "built_with": run["built_with"],
+        "edited_strategy_kept_as": edited,
         "notes": run["notes"],
     }))
 }
@@ -321,7 +464,7 @@ pub async fn build_texts(args: &TextArgs) -> Result<Value, String> {
         };
         companies.iter().map(of).sum()
     };
-    let summary = json!({
+    let mut summary = json!({
         "root": args.root,
         "listed": wanted.len(),
         "reports": reports("event"),
@@ -341,12 +484,19 @@ pub async fn build_texts(args: &TextArgs) -> Result<Value, String> {
         ],
     });
     write(&args.root.join("fixtures/market.json"), &market.to_string())?;
-    let run = json!({"companies": companies, "failed": summary["failed"]});
+    // The repository's strategy as it is: a folder of texts has no dates of its own.
+    let strategy = args.repo.join("config/strategy.toml");
+    let strategy =
+        std::fs::read_to_string(&strategy).map_err(|e| format!("{}: {e}", strategy.display()))?;
+    let before = last_run(&args.root);
+    let (written, edited) =
+        write_strategy(&args.root, &strategy, before["strategy_sha256"].as_str())?;
+    summary["edited_strategy_kept_as"] = json!(edited);
+    let run = json!({
+        "companies": companies, "failed": summary["failed"], "strategy_sha256": written,
+    });
     let pretty = serde_json::to_string_pretty(&run).map_err(|e| e.to_string())?;
     write(&args.root.join("run.json"), &pretty)?;
-    let strategy = args.repo.join("config/strategy.toml");
-    std::fs::copy(&strategy, args.root.join("config/strategy.toml"))
-        .map_err(|e| format!("{}: {e}", strategy.display()))?;
     for shared in ["config/task_types", "prompts"] {
         let target = args.repo.join(shared);
         let target = target
@@ -491,15 +641,26 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(root.join("run.json")).unwrap()).unwrap();
         assert_eq!(run["companies"][0]["reports"][1]["role"], "control");
         assert!(root.join("config/strategy.toml").exists() && root.join("prompts").exists());
+        assert_eq!(summary["edited_strategy_kept_as"], Value::Null);
 
         // A report that is not one of the company's 10-Ks is said, not fatal; the repository
-        // is never written into.
+        // is never written into. A strategy changed by hand since the last build is kept.
         std::fs::write(
             &args.list,
             r#"{"cik": 7, "accession": "0000000007-21-000009"}"#,
         )
         .unwrap();
+        let strategy = root.join("config/strategy.toml");
+        let mine = std::fs::read_to_string(&strategy).unwrap() + "\n# tried here\n";
+        std::fs::write(&strategy, &mine).unwrap();
         let missing = build_texts(&args).await.unwrap();
+        let kept = missing["edited_strategy_kept_as"].as_str().unwrap();
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), mine);
+        assert!(
+            !std::fs::read_to_string(&strategy)
+                .unwrap()
+                .contains("# tried here")
+        );
         assert!(
             missing["failed"]["0000000007-21-000009"]
                 .as_str()
@@ -520,6 +681,103 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A folder's strategy is written over on every build. One that was changed since the
+    /// last build wrote it is kept beside the new one, under its own SHA-256; one that is
+    /// as it was written, or of a folder that never kept what was written, is replaced.
+    #[test]
+    fn a_strategy_changed_since_it_was_written_is_kept_beside_the_new_one() {
+        let root = std::env::temp_dir().join(format!("strategy-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        let path = root.join("config/strategy.toml");
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+
+        let (first, aside) = write_strategy(&root, "top_n = 10\n", None).unwrap();
+        assert_eq!((first.len(), aside), (64, None));
+        // As it was written: replaced, and nothing to keep.
+        let (second, aside) = write_strategy(&root, "top_n = 12\n", Some(&first)).unwrap();
+        assert_eq!((read(&path).as_str(), aside), ("top_n = 12\n", None));
+        // Changed by hand since: moved beside, whole, and the new one written.
+        std::fs::write(&path, "top_n = 5 # mine\n").unwrap();
+        let (third, aside) = write_strategy(&root, "top_n = 12\n", Some(&second)).unwrap();
+        let aside = aside.unwrap();
+        assert_eq!(read(&aside), "top_n = 5 # mine\n");
+        let name = aside.file_name().unwrap().to_string_lossy().into_owned();
+        let theirs = sha256_hex(b"top_n = 5 # mine\n");
+        assert_eq!(name, format!("strategy.edited-{}.toml", &theirs[..12]));
+        assert_eq!((read(&path).as_str(), &third), ("top_n = 12\n", &second));
+        // A folder that never kept what was written: written over, as it always was.
+        std::fs::write(&path, "top_n = 7\n").unwrap();
+        let (_, aside) = write_strategy(&root, "top_n = 12\n", None).unwrap();
+        assert_eq!((read(&path).as_str(), aside), ("top_n = 12\n", None));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A folder is built again with what it was built with before: what was asked for,
+    /// which is more than what was built when a company failed. What a command line names
+    /// takes its place, and a folder that is not there yet starts from the defaults.
+    #[test]
+    fn a_folder_is_carried_on_with_what_it_was_built_with() {
+        let root = std::env::temp_dir().join(format!("carried-on-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nothing = Named::default();
+        assert_eq!(carried_on(&root, &nothing).unwrap(), BuiltWith::defaults());
+        let six = Named {
+            years: Some(6),
+            ..Named::default()
+        };
+        let short = carried_on(&root, &six).unwrap();
+        assert_eq!((short.years, short.text_years, short.positions), (6, 6, 10));
+        assert_eq!(short.tickers.len(), 50);
+
+        std::fs::create_dir_all(&root).unwrap();
+        let run = |run: Value| std::fs::write(root.join("run.json"), run.to_string()).unwrap();
+        let kept = BuiltWith {
+            tickers: ["WMT", "KO", "PG"].map(String::from).to_vec(),
+            years: 6,
+            text_years: 4,
+            positions: 2,
+        };
+        // PG could not be fetched that day: it was asked for, and is asked for again.
+        run(json!({"built_with": kept, "tickers": ["WMT", "KO"], "failed": {"PG": "why"}}));
+        assert_eq!(carried_on(&root, &nothing).unwrap(), kept);
+        let named = Named {
+            years: Some(8),
+            positions: Some(3),
+            ..Named::default()
+        };
+        let changed = carried_on(&root, &named).unwrap();
+        assert_eq!(
+            (changed.years, changed.text_years, changed.positions),
+            (8, 8, 3)
+        );
+        assert_eq!(changed.tickers, kept.tickers);
+        let text = Named {
+            text_years: Some(5),
+            ..Named::default()
+        };
+        let longer = carried_on(&root, &text).unwrap();
+        assert_eq!((longer.years, longer.text_years), (6, 5));
+
+        // A folder built before its settings were kept: the companies it holds and those
+        // that failed, not the index, and the defaults for the rest.
+        run(json!({"tickers": ["WMT", "KO"], "failed": {"PG": "why", "SPY": "why"}}));
+        let old = carried_on(&root, &nothing).unwrap();
+        assert_eq!(old.tickers, ["WMT", "KO", "PG"]);
+        assert_eq!((old.years, old.text_years, old.positions), (16, 16, 10));
+
+        // A folder of texts alone is not carried on, and neither is one that cannot be read.
+        run(json!({"companies": [], "failed": {}}));
+        let texts = carried_on(&root, &nothing).unwrap_err();
+        assert!(texts.contains("does not say which companies"), "{texts}");
+        std::fs::write(root.join("run.json"), "{").unwrap();
+        assert!(carried_on(&root, &nothing).is_err());
+        run(json!({"built_with": {"tickers": ["WMT"]}}));
+        let partly = carried_on(&root, &nothing).unwrap_err();
+        assert!(partly.contains("built_with"), "{partly}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[tokio::test]
     async fn data_is_never_written_into_the_repository() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -535,6 +793,7 @@ mod tests {
             sec_contact: None,
             refresh: false,
             until: None,
+            hosts: Hosts::default(),
         };
         let err = build_root(&args).await.unwrap_err();
         assert!(

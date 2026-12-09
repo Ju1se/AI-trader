@@ -4,12 +4,14 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use trade_adapters::Hosts;
 use trade_core::{PitMarketSource, TaskState, date_of_day, day_number};
 use trade_quant::{quant_schedule, settle};
-use trade_server::data::{DataArgs, build_root};
+use trade_server::data::{DataArgs, Named, build_root, carried_on};
 use trade_server::evaluate::{evaluate, record};
 use trade_server::{Harness, Step};
 
@@ -168,6 +170,7 @@ async fn a_data_folder_is_built_from_cached_answers_and_runs_like_any_other() {
         benchmark: "SPY".into(),
         sec_contact: None, // everything is in the cache, so nobody is asked
         refresh: false,
+        hosts: trade_adapters::Hosts::default(),
         until: Some(until.into()),
     };
     let summary = build_root(&args()).await.unwrap();
@@ -197,6 +200,12 @@ async fn a_data_folder_is_built_from_cached_answers_and_runs_like_any_other() {
         notes.contains("FY2021: text not read (SEC_CONTACT is not set"),
         "{notes}"
     );
+
+    // The folder says what it was built with, the company the SEC does not list too, so
+    // that building it again or carrying it on asks for the same.
+    let kept = carried_on(&root, &Named::default()).unwrap();
+    assert_eq!(kept.tickers, ["AAA", "BBB", "CCC", "NOPE"]);
+    assert_eq!((kept.years, kept.text_years, kept.positions), (6, 6, 2));
 
     // The folder is a root like any other: the backtest runs on it...
     let h = Harness::open(&root, ":memory:").await.unwrap();
@@ -280,6 +289,176 @@ async fn a_data_folder_is_built_from_cached_answers_and_runs_like_any_other() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// The answers of the SEC and of Yahoo for three companies and the index, kept in `root` for
+/// data of six years that ends on `until`; and what `trade data` is asked to build from them.
+fn kept_answers(root: &Path, until: &str) -> DataArgs {
+    let (raw, sec) = (root.join("raw"), root.join("raw/sec"));
+    let since = date_of_day(day_number(until) - (6.0_f64 * 365.25) as i64);
+    let prices = |ticker: &str| format!("{ticker}-prices-{since}-{until}.json");
+    let mut listed = serde_json::Map::new();
+    for (k, ticker) in ["AAA", "BBB", "CCC"].into_iter().enumerate() {
+        let row = json!({"cik_str": 1000 + k, "ticker": ticker, "title": ticker});
+        listed.insert(k.to_string(), row);
+        let (facts, submissions, accessions) = company(ticker, 1.0 + k as f64, 0.12);
+        put(&sec, &format!("{ticker}-facts.json"), &facts);
+        put(&sec, &format!("{ticker}-submissions.json"), &submissions);
+        put(&raw, &prices(ticker), &chart(40.0 + 10.0 * k as f64, 0.06));
+        let text = format!(
+            "Item 7. Management's Discussion and Analysis {} Item 8. Financial Statements",
+            "Sales rose on pricing power. ".repeat(30)
+        );
+        std::fs::write(sec.join(format!("{}.txt", accessions[2])), text).unwrap();
+    }
+    put(&sec, "company_tickers.json", &Value::Object(listed));
+    put(&raw, &prices("SPY"), &chart(300.0, 0.08));
+    DataArgs {
+        root: root.to_path_buf(),
+        repo: common::root(),
+        tickers: ["AAA", "BBB", "CCC"].map(String::from).to_vec(),
+        years: 6,
+        text_years: 6,
+        positions: 2,
+        section_chars: 6_000,
+        benchmark: "SPY".into(),
+        sec_contact: None, // everything is in the cache, so nobody is asked
+        refresh: false,
+        until: Some(until.into()),
+        hosts: Hosts::default(),
+    }
+}
+
+/// Every file under `folder`, by its path from there, with what it holds.
+fn files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(next) = folders.pop() {
+        for entry in std::fs::read_dir(&next).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let name = path.strip_prefix(folder).unwrap().to_path_buf();
+                found.insert(name, std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// `--refresh` asks the sources again for what changes over time, and deletes nothing to do
+/// so. Without a contact the SEC cannot be asked: the build stops, and every kept answer is
+/// still there. With sources that have no answer the folder is built from what is kept, the
+/// same as without `--refresh`, and the summary names each answer that was not refreshed.
+#[tokio::test]
+async fn a_refresh_that_fails_leaves_what_was_kept_and_builds_from_it() {
+    let root = scratch("refresh");
+    let args = kept_answers(&root, "2024-12-31");
+    let first = build_root(&args).await.unwrap();
+    assert_eq!(first["not_refreshed"], json!({}));
+    let market = || std::fs::read(root.join("fixtures/market.json")).unwrap();
+    let (built, kept) = (market(), files(&root.join("raw")));
+    assert_eq!(
+        kept.len(),
+        14,
+        "three answers a company, its report, the list and the index"
+    );
+
+    let nobody_to_say_who_asks = DataArgs {
+        refresh: true,
+        ..kept_answers(&root, "2024-12-31")
+    };
+    let stopped = build_root(&nobody_to_say_who_asks).await.unwrap_err();
+    assert!(stopped.starts_with("SEC_CONTACT is not set"), "{stopped}");
+    assert!(
+        files(&root.join("raw")) == kept,
+        "a kept answer was lost or changed"
+    );
+
+    // Sources that are there and have nothing: every request is answered 404.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let nothing = axum::Router::new().fallback(|| async { axum::http::StatusCode::NOT_FOUND });
+    tokio::spawn(async move { axum::serve(listener, nothing).await.unwrap() });
+    let unanswered = DataArgs {
+        refresh: true,
+        sec_contact: Some("a test".into()),
+        hosts: Hosts::all_at(&origin),
+        ..kept_answers(&root, "2024-12-31")
+    };
+    let summary = build_root(&unanswered).await.unwrap();
+    assert!(
+        files(&root.join("raw")) == kept,
+        "a kept answer was lost or changed"
+    );
+    assert!(
+        market() == built,
+        "the market file is not the one built from what was kept"
+    );
+    let not_refreshed = summary["not_refreshed"].as_object().unwrap();
+    let names: Vec<&str> = not_refreshed.keys().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "AAA-facts.json",
+            "AAA-prices-2019-01-01-2024-12-31.json",
+            "AAA-submissions.json",
+            "BBB-facts.json",
+            "BBB-prices-2019-01-01-2024-12-31.json",
+            "BBB-submissions.json",
+            "CCC-facts.json",
+            "CCC-prices-2019-01-01-2024-12-31.json",
+            "CCC-submissions.json",
+            "SPY-prices-2019-01-01-2024-12-31.json",
+            "company_tickers.json",
+        ]
+    );
+    let why = not_refreshed["company_tickers.json"].as_str().unwrap();
+    assert_eq!(
+        why,
+        format!("fetch_failed:404:{origin}/files/company_tickers.json")
+    );
+    // The run's own record says the same, for whoever reads the folder later.
+    let run = std::fs::read_to_string(root.join("run.json")).unwrap();
+    let run: Value = serde_json::from_str(&run).unwrap();
+    assert_eq!(run["not_refreshed"], summary["not_refreshed"]);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A folder's strategy is the repository's with the folder's dates and size, written again
+/// on every build. Built again untouched it is simply replaced; changed by hand in between,
+/// the changed file is kept beside the new one and the build says where.
+#[tokio::test]
+async fn a_strategy_changed_by_hand_is_kept_when_the_folder_is_built_again() {
+    let root = scratch("strategy");
+    let build = || async {
+        build_root(&kept_answers(&root, "2024-12-31"))
+            .await
+            .unwrap()
+    };
+    assert_eq!(build().await["edited_strategy_kept_as"], Value::Null);
+    let path = root.join("config/strategy.toml");
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.contains("written again every time the folder is built"));
+    assert_eq!(build().await["edited_strategy_kept_as"], Value::Null);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+
+    let mine = written.replace("top_n = 2", "top_n = 3");
+    assert_ne!(mine, written);
+    std::fs::write(&path, &mine).unwrap();
+    let rebuilt = build().await;
+    let kept = PathBuf::from(rebuilt["edited_strategy_kept_as"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), mine);
+    assert_eq!(kept.parent(), path.parent());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+    assert_eq!(
+        trade_server::Strategy::load(&path).unwrap().backtest.top_n,
+        2
+    );
+    // Nothing more to keep the next time.
+    assert_eq!(build().await["edited_strategy_kept_as"], Value::Null);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// Data that ends in the past holds no report filed after its last day, though the SEC's
 /// answer, asked for today, lists it; and nobody is asked for that report's text.
 #[tokio::test]
@@ -318,6 +497,7 @@ async fn data_that_ends_in_the_past_holds_no_later_report() {
         benchmark: "SPY".into(),
         sec_contact: None,
         refresh: false,
+        hosts: trade_adapters::Hosts::default(),
         until: Some(until.into()),
     })
     .await
@@ -382,6 +562,7 @@ async fn reports_filed_under_a_predecessor_registrant_are_kept() {
         benchmark: "SPY".into(),
         sec_contact: None,
         refresh: false,
+        hosts: trade_adapters::Hosts::default(),
         until: Some(until.into()),
     })
     .await

@@ -68,6 +68,14 @@
 //! day whose trading is over, or on `--as-of` when that is earlier. Prices are kept under
 //! the dates asked for, so they are asked for again only once another day has closed.
 //!
+//! A folder keeps what it was built with (`--tickers`, `--years`, `--text-years`,
+//! `--positions`) in its `run.json`. `data` and `forward` on a folder that is there build it
+//! with the same again, unless the command line names something else; only a new folder
+//! starts from the defaults. `--refresh` asks again for what changes over time: the SEC's
+//! list of tickers, each company's facts and filings, and the prices of the days asked
+//! for. Nothing kept is deleted for it. A new answer takes the old one's place, and an
+//! answer that could not be had again is used as it was and named under `not_refreshed`.
+//!
 //! `texts` builds a folder with only the text of the 10-Ks listed in FILE (one JSON object a
 //! line, with `cik` and `accession`), each with a report of the same company some years
 //! away. It is for `read-check` on reports of companies the strategy does not trade.
@@ -96,13 +104,15 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use serde_json::json;
-use trade_adapters::ChatModel;
+use trade_adapters::{ChatModel, Hosts};
 use trade_core::TaskState;
 use trade_quant::{pitfalls, quant_schedule, settle};
 use trade_server::agent::{ModelPrice, OBSERVATION, REPLY};
 use trade_server::api::step_view;
 use trade_server::changes::report_changes;
-use trade_server::data::{BENCHMARK, DEFAULT_TICKERS, DataArgs, TextArgs, build_root, build_texts};
+use trade_server::data::{
+    BENCHMARK, DataArgs, Named, TextArgs, build_root, build_texts, carried_on,
+};
 use trade_server::evaluate::{evaluate, record};
 use trade_server::forward::{self, latest_line, reads_more};
 use trade_server::labels::{self, Row, Texts};
@@ -229,11 +239,12 @@ struct Args {
     approve_as: Option<String>,
     /// `--root` as given; `data` writes there and nowhere by default.
     out: Option<PathBuf>,
-    tickers: String,
-    years: u32,
-    /// Years of 10-K text; `years` when not given.
+    /// `data`, `forward`: what the folder is built with, where the command line names it;
+    /// what it does not name is as the folder was built before.
+    tickers: Option<String>,
+    years: Option<u32>,
     text_years: Option<u32>,
-    positions: usize,
+    positions: Option<usize>,
     refresh: bool,
     /// `texts`: the list of reports to fetch.
     filings: Option<PathBuf>,
@@ -284,10 +295,10 @@ fn parse(
         reader_concurrency: 1,
         approve_as: None,
         out: None,
-        tickers: DEFAULT_TICKERS.into(),
-        years: 16,
+        tickers: None,
+        years: None,
         text_years: None,
-        positions: 10,
+        positions: None,
         refresh: false,
         filings: None,
         reports: None,
@@ -342,12 +353,12 @@ fn parse(
                         parsed.reader_concurrency =
                             replies.ok_or("--reader-concurrency needs a number from 1 to 64")?
                     }
-                    "--tickers" => parsed.tickers = value,
-                    "--years" => parsed.years = u32::try_from(number("--years")?)?,
+                    "--tickers" => parsed.tickers = Some(value),
+                    "--years" => parsed.years = Some(u32::try_from(number("--years")?)?),
                     "--text-years" => {
                         parsed.text_years = Some(u32::try_from(number("--text-years")?)?)
                     }
-                    "--positions" => parsed.positions = number("--positions")?,
+                    "--positions" => parsed.positions = Some(number("--positions")?),
                     "--filings" => parsed.filings = Some(PathBuf::from(value)),
                     "--reports" => parsed.reports = Some(number("--reports")?),
                     "--specialist" => parsed.specialist = Some(value),
@@ -387,22 +398,34 @@ fn ledger(args: &Args, kind: &str, headline: serde_json::Value) -> Result<serde_
     }
 }
 
-/// What `trade data` builds in `root`, as the command line asks.
-fn data_args(args: &Args, root: PathBuf) -> DataArgs {
-    let tickers = args.tickers.split(',').map(|t| t.trim().to_uppercase());
-    DataArgs {
+/// What `trade data` builds in `root`, as the command line asks: with what the folder was
+/// built with before, where the command line does not name it.
+fn data_args(args: &Args, root: PathBuf) -> Result<DataArgs> {
+    let tickers = |list: &String| -> Vec<String> {
+        let tickers = list.split(',').map(|t| t.trim().to_uppercase());
+        tickers.filter(|t| !t.is_empty()).collect()
+    };
+    let named = Named {
+        tickers: args.tickers.as_ref().map(tickers),
+        years: args.years,
+        text_years: args.text_years,
+        positions: args.positions,
+    };
+    let with = carried_on(&root, &named)?;
+    Ok(DataArgs {
         root,
         repo: repository(),
-        tickers: tickers.filter(|t| !t.is_empty()).collect(),
-        years: args.years,
-        text_years: args.text_years.unwrap_or(args.years),
-        positions: args.positions,
+        tickers: with.tickers,
+        years: with.years,
+        text_years: with.text_years,
+        positions: with.positions,
         section_chars: 6_000,
         benchmark: BENCHMARK.into(),
         sec_contact: std::env::var("SEC_CONTACT").ok(),
         refresh: args.refresh,
         until: args.as_of.clone(),
-    }
+        hosts: Hosts::default(),
+    })
 }
 
 /// `trade data`: build a folder of real data from the SEC and Yahoo.
@@ -411,7 +434,7 @@ async fn data(args: &Args) -> Result<()> {
         .out
         .clone()
         .ok_or("data needs --root: the folder to write")?;
-    let summary = build_root(&data_args(args, root)).await?;
+    let summary = build_root(&data_args(args, root)?).await?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
 }
@@ -674,20 +697,7 @@ async fn label(h: &Harness, args: &Args) -> Result<serde_json::Value> {
 /// once; and every record so far is settled against the prices kept since.
 async fn forward(args: &Args) -> Result<()> {
     let root = (args.out.clone()).ok_or("forward needs --root: the data folder to carry on")?;
-    let mut wanted = data_args(args, root.clone());
-    // The companies the folder was built with, unless others are named.
-    let kept = std::fs::read_to_string(root.join("run.json")).ok();
-    let kept = kept.and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-    if let (true, Some(run)) = (args.tickers == DEFAULT_TICKERS, &kept) {
-        let tickers = run["tickers"].as_array().into_iter().flatten();
-        let tickers: Vec<String> = tickers
-            .filter_map(|t| t.as_str().map(str::to_string))
-            .collect();
-        if !tickers.is_empty() {
-            wanted.tickers = tickers;
-        }
-    }
-    let built = build_root(&wanted).await?;
+    let built = build_root(&data_args(args, root.clone())?).await?;
     let h = open(args).await?;
     let day = (h.market.last_trade_date())
         .ok_or("the data has no prices")?
@@ -705,7 +715,10 @@ async fn forward(args: &Args) -> Result<()> {
     let tracked = track(&root, &s.track.horizons_days, cost, BENCHMARK)?;
     let out = json!({
         "data": {"to": built["to"], "securities": built["securities"],
-                 "annual_reports": built["annual_reports"], "notes": built["notes"]},
+                 "annual_reports": built["annual_reports"], "built_with": built["built_with"],
+                 "failed": built["failed"], "not_refreshed": built["not_refreshed"],
+                 "edited_strategy_kept_as": built["edited_strategy_kept_as"],
+                 "notes": built["notes"]},
         "research": researched,
         "track": tracked,
     });
