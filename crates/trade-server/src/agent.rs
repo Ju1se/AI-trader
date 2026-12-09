@@ -431,20 +431,30 @@ impl Harness {
         Ok(lines.join("\n"))
     }
 
+    /// What `read_filings` shows the model of one company: the opening of the texts the
+    /// specialists read, through their view. That is the latest report from an official
+    /// source. Where that report has no text, no earlier report is shown in its place, and
+    /// the model is told so: what a company said years ago is not what it says now.
     async fn filings(
         &self,
         task: &TaskRecord,
         contract: &TaskContract,
         ticker: &str,
     ) -> Result<String, GateError> {
-        let view = self.market.view(
-            task.authorized_markets.clone(),
-            self.store.calibrations().await?,
-        );
-        Ok(match view.get_pit_filings(ticker, &contract.as_of_date) {
+        let view = self.specialist_view(task).await?;
+        let as_of = &contract.as_of_date;
+        Ok(match view.get_pit_filings(ticker, as_of) {
             Err(e) => format!("read_filings {ticker}: {e}"),
             Ok(filings) if filings.is_empty() => {
-                format!("{ticker} has no filings before the date.")
+                // Every text on file for the company, whatever its source and its year.
+                let all = (self.market).view(task.authorized_markets.clone(), BTreeMap::new());
+                match all.get_pit_filings(ticker, as_of) {
+                    Ok(other) if !other.is_empty() => format!(
+                        "{ticker}: no text of its latest report from an official source is \
+                         on file. Earlier reports and other sources are not shown in its place."
+                    ),
+                    _ => format!("{ticker} has no filings before the date."),
+                }
             }
             Ok(filings) => {
                 let texts: Vec<String> = filings

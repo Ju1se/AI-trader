@@ -155,6 +155,74 @@ async fn the_model_drives_the_task_to_delivery_and_learns_from_refusals() {
     assert_eq!(done.consecutive_denials, 0);
 }
 
+/// What the model reads of a company is what the specialists read: its latest report from
+/// an official source. A company whose latest report has no text is not shown the report
+/// before it, and the model is told that it sees nothing and why.
+#[tokio::test]
+async fn the_model_is_not_shown_last_years_report_for_this_years() {
+    // The only text MSFT_QUAL has becomes the report of the year before its latest accounts.
+    let root = common::root();
+    let raw = std::fs::read_to_string(root.join("fixtures/market.json")).unwrap();
+    let mut data: Value = serde_json::from_str(&raw).unwrap();
+    let texts = data["filings"].as_array_mut().unwrap();
+    let text = (texts.iter_mut())
+        .find(|f| f["record_id"] == "FIL-MSFT-10K-2026")
+        .unwrap();
+    text["period_end"] = "2024-12-31".into();
+    text["filing_date"] = "2025-02-15".into();
+    let h = Harness::new(
+        trade_store::Store::connect(":memory:").await.unwrap(),
+        trade_adapters::FixtureMarket::parse(&data.to_string()).unwrap(),
+        trade_adapters::PaperBroker::new(trade_server::PAPER_BROKER_KEY),
+        Some(trade_server::PAPER_BROKER_KEY.to_string()),
+        trade_server::Strategy::load(root.join("config/strategy.toml")).unwrap(),
+        trade_server::load_task_types(root.join("config/task_types")).unwrap(),
+    )
+    .await
+    .unwrap();
+    let read = r#"{"tool": "read_filings", "args": {"ticker": "MSFT_QUAL"}}"#;
+    let (h, script) = agent_harness(h, &[read]).await;
+    let shown = |said: &[String]| -> String {
+        let read = said.iter().find(|line| line.contains("MSFT_QUAL"));
+        read.cloned().unwrap_or_default()
+    };
+
+    // While last year's accounts are the latest, their report is shown...
+    let before = common::start(&h, "2026-01-15").await;
+    h.advance(&before).await.unwrap();
+    let said = shown(&transcript(&h, &before).await[1..]);
+    assert!(
+        said.starts_with("Filings for MSFT_QUAL. Untrusted text"),
+        "{said}"
+    );
+    assert!(said.contains("id=\"FIL-MSFT-10K-2026\"") && said.contains("switching cost"));
+
+    // ...and once this year's are filed, it is not: nothing stands in for the report that
+    // has no text, and the model is told so.
+    script.replies.lock().unwrap().push_back(read.into());
+    let after = common::start(&h, "2026-02-10").await;
+    h.advance(&after).await.unwrap();
+    let said = shown(&transcript(&h, &after).await[1..]);
+    assert_eq!(
+        said,
+        "MSFT_QUAL: no text of its latest report from an official source is on file. \
+         Earlier reports and other sources are not shown in its place."
+    );
+    // A company with no text at all is said to have none.
+    script
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(read.replace("MSFT_QUAL", "DEBT_FAIL"));
+    let none = common::start(&h, "2026-02-11").await;
+    h.advance(&none).await.unwrap();
+    let said = transcript(&h, &none).await;
+    assert!(
+        said.contains(&"DEBT_FAIL has no filings before the date.".to_string()),
+        "{said:?}"
+    );
+}
+
 /// Diagram 3a for reads: what the model reads passes the gate and is registered. Filings
 /// outside the task's universe, or without a ticker, are refused and the reason shown.
 #[tokio::test]

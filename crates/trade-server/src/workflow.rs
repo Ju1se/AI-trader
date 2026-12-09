@@ -769,8 +769,9 @@ impl Harness {
     }
 
     /// The specialists' view: the task's markets, the current calibration, and the official
-    /// sources only.
-    async fn specialist_view(&self, task: &TaskRecord) -> Result<ScopedView, GateError> {
+    /// sources only. Whatever reads a company's filings for a task reads through this one:
+    /// the specialists, the model that reads for them, and the model's own `read_filings`.
+    pub(crate) async fn specialist_view(&self, task: &TaskRecord) -> Result<ScopedView, GateError> {
         let calibrations = self.store.calibrations().await?;
         let view = self
             .market
