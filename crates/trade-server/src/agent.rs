@@ -523,7 +523,8 @@ impl Harness {
         // it before this task began. Fixed for the task's life, so every turn is told the
         // same; and background only, like every document the model is shown.
         let began = events.first().map_or(i64::MAX, |e| e.created_epoch_s);
-        let lessons = self.store.lessons(&task.task_type, began).await?;
+        let as_of = contract.as_of_date.as_str();
+        let lessons = self.store.lessons(&task.task_type, began, as_of).await?;
         let brief = match lessons.is_empty() {
             true => brief,
             false => {
@@ -533,7 +534,7 @@ impl Harness {
                             .review_note
                             .as_deref()
                             .map_or(String::new(), |n| format!(" {n}"));
-                        format!("- {} ({}).{note}", l.summary, l.memory_id)
+                        format!("- {} ({}){note}", l.summary, l.memory_id)
                     })
                     .collect();
                 format!(

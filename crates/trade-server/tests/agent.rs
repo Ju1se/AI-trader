@@ -153,6 +153,26 @@ async fn the_model_drives_the_task_to_delivery_and_learns_from_refusals() {
     let done = h.task(&task).await.unwrap();
     assert_eq!(done.turns_used, 6 + 2);
     assert_eq!(done.consecutive_denials, 0);
+
+    // Diagram 6 ORGANIZE: the lesson the settled task leaves says how it went, what the gate
+    // refused by kind and how often, and names no company: CAT_IND was in both refusals.
+    h.confirm_settlement(&task, "pm_alice", 0.0).await.unwrap();
+    let lesson = h.store.memories(None).await.unwrap().remove(0);
+    let said = &lesson.summary;
+    assert!(
+        said.starts_with("Settled value_committee_rebalance v"),
+        "{said}"
+    );
+    assert!(
+        said.ends_with(
+            "in 8 turns, 0 reworks, $0.23 spent. Delivered COMPLETE. The gate refused: \
+             business_rule_violation:single_weight_exceeded x1; \
+             business_rule_violation:vetoed_ticker_in_portfolio x1."
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("CAT_IND"), "{said}");
+    assert_eq!(lesson.as_of_date.as_deref(), Some("2026-02-10"));
 }
 
 /// What the model reads of a company is what the specialists read: its latest report from

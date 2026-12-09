@@ -46,6 +46,8 @@ const HOLDINGS: &str = "no_vetoed_holdings";
 const CONSTRAINTS: &str = "portfolio_constraints_valid";
 const ACTIONS: &str = "executed_actions_readback_verified";
 const CRITERIA: [&str; 5] = [CITATIONS, OFFICIAL, HOLDINGS, CONSTRAINTS, ACTIONS];
+/// The most a reviewer adds to a lesson.
+const NOTE_CHARS: usize = 400;
 /// The tools a plan step may use: the fixed rules know how to run each.
 const PLAN_TOOLS: [&str; 4] = [READ_MARKET, READ_FILINGS, DRAFT_TOOL, ORDER_TOOL];
 
@@ -1199,22 +1201,20 @@ impl Harness {
             };
             self.store.record_cost(task_id, &cost).await?;
         }
-        // ORGANIZE: a lesson for a person to review before it is reused.
+        // ORGANIZE: a lesson for a person to review before it is reused, made of what the
+        // task's own records say (see `lesson`).
+        let log = self.store.events(task_id).await?;
+        let delivery = self.store.delivery(task_id).await?;
+        let contract = self.store.contract(task_id).await?;
         let lesson = MemoryItem {
             memory_id: format!("MEM-{task_id}-{}", task.reopened_count),
             source_task_id: task_id.to_string(),
-            summary: format!(
-                "Settled {} v{} in {} turns, {} reworks, ${:.2} spent",
-                task.task_type,
-                task.config_version,
-                task.turns_used,
-                task.reworks_used,
-                task.spend.to_dollars()
-            ),
+            summary: crate::lesson::summary(&task, &log, delivery.as_ref()),
             status: PENDING_REVIEW.into(),
             reviewed_by: None,
             reviewed_epoch_s: None,
             review_note: None,
+            as_of_date: contract.map(|c| c.as_of_date.as_str().to_string()),
         };
         self.store.add_memory(&lesson).await?;
         self.task(task_id).await
@@ -1246,6 +1246,11 @@ impl Harness {
         if note.is_some_and(detect_prompt_injection) {
             let why = "note_reads_as_instructions_to_a_model";
             return Err(PreDispatchError::InvalidArguments(why.into()).into());
+        }
+        // A note is shown to a model with every later task: a line or two, not a document.
+        if note.is_some_and(|note| note.chars().count() > NOTE_CHARS) {
+            let why = format!("note_longer_than_{NOTE_CHARS}_characters");
+            return Err(PreDispatchError::InvalidArguments(why).into());
         }
         let status = if approve { APPROVED } else { REJECTED };
         let reviewed = (self.store)

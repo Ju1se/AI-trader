@@ -11,6 +11,7 @@ pub mod evaluate;
 pub mod forward;
 mod jsonl;
 pub mod labels;
+mod lesson;
 pub mod readcheck;
 pub mod reader;
 pub mod tools;

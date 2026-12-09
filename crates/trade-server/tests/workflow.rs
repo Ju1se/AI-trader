@@ -867,6 +867,12 @@ async fn a_lesson_is_reviewed_by_someone_else_and_then_shown_to_later_tasks() {
         said.contains("note_reads_as_instructions_to_a_model"),
         "{said}"
     );
+    let long = "x".repeat(401);
+    let said = refused(
+        h.review_memory(&lesson, "approver_bob", true, Some(&long), 0.0)
+            .await,
+    );
+    assert!(said.contains("note_longer_than_400_characters"), "{said}");
     let said = refused(
         h.review_memory("MEM-none", "approver_bob", true, None, 0.0)
             .await,
@@ -882,7 +888,13 @@ async fn a_lesson_is_reviewed_by_someone_else_and_then_shown_to_later_tasks() {
             .len(),
         1
     );
-    assert!(h.store.lessons(RESEARCH, now).await.unwrap().is_empty());
+    assert!(
+        h.store
+            .lessons(RESEARCH, now, "2026-02-10")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let note = Some("  Read the gaps of the report before finishing.  ");
     let reviewed = (h
@@ -918,7 +930,19 @@ async fn a_lesson_is_reviewed_by_someone_else_and_then_shown_to_later_tasks() {
 
     // Shown to tasks of the same type that begin from the review on, and to no others.
     let now = h.store.now();
-    let shown = h.store.lessons(RESEARCH, now).await.unwrap();
+    let shown = h.store.lessons(RESEARCH, now, "2026-01-15").await.unwrap();
+    assert_eq!(shown[0].as_of_date.as_deref(), Some("2026-01-15"));
+    // What the lesson says is the task's own record: how it went, and no name of a company.
+    let said = &shown[0].summary;
+    assert!(said.starts_with("Settled equity_research v"), "{said}");
+    assert!(
+        said.contains("Delivered COMPLETE. Gaps it named: "),
+        "{said}"
+    );
+    assert!(
+        !said.contains("MSFT") && !said.contains("CAT_IND"),
+        "{said}"
+    );
     assert_eq!(
         shown
             .iter()
@@ -928,7 +952,7 @@ async fn a_lesson_is_reviewed_by_someone_else_and_then_shown_to_later_tasks() {
     );
     assert!(
         h.store
-            .lessons(RESEARCH, now - 60)
+            .lessons(RESEARCH, now - 60, "2026-02-10")
             .await
             .unwrap()
             .is_empty(),
@@ -936,7 +960,15 @@ async fn a_lesson_is_reviewed_by_someone_else_and_then_shown_to_later_tasks() {
     );
     assert!(
         h.store
-            .lessons(trade_server::REBALANCE, now)
+            .lessons(RESEARCH, now, "2026-01-14")
+            .await
+            .unwrap()
+            .is_empty(),
+        "a task that works as of an earlier day"
+    );
+    assert!(
+        h.store
+            .lessons(trade_server::REBALANCE, now, "2026-02-10")
             .await
             .unwrap()
             .is_empty(),
@@ -951,7 +983,7 @@ async fn a_lesson_is_reviewed_by_someone_else_and_then_shown_to_later_tasks() {
     assert_eq!(rejected.status, "rejected");
     assert_eq!(
         h.store
-            .lessons(RESEARCH, h.store.now())
+            .lessons(RESEARCH, h.store.now(), "2026-02-10")
             .await
             .unwrap()
             .len(),

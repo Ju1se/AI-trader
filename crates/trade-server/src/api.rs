@@ -624,6 +624,7 @@ fn memory_view(lesson: &trade_store::MemoryItem) -> Value {
     json!({
         "id": lesson.memory_id,
         "source_task_id": lesson.source_task_id,
+        "as_of_date": lesson.as_of_date,
         "summary": lesson.summary,
         "status": lesson.status,
         "reviewed_by": lesson.reviewed_by,

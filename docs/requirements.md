@@ -53,7 +53,7 @@
 | 模型当主 Agent,只提议;它读年报和专家走同一个视图 | `--model-url`、`--model` | `agent.rs` | 已做 |
 | 人做完决定后自动推进 | `serve --auto-advance` | `api.rs` | 已做,默认不开 |
 | 记分卡、实时事件流 | `/v1/metrics/scorecard`、`/v1/stream` | `api.rs`、store | 已做 |
-| 经验的审核和复用(图 6) | `GET /v1/memories`、`POST /v1/memories/{id}/review` | `workflow.rs` 的 `review_memory`;`agent.rs` 的 `conversation`;store 的 `lessons` | 已做第一版:别人审核,通过的给之后同类任务的模型当背景。经验内容还只有一行统计加审核人的话 |
+| 经验的审核和复用(图 6) | `GET /v1/memories`、`POST /v1/memories/{id}/review` | `workflow.rs` 的 `review_memory`;`agent.rs` 的 `conversation`;store 的 `lessons` | 已做:别人审核,通过的给之后同类任务的模型当背景(只给审核之后开始、研究日期不更早的任务)。经验内容按任务自己的记录生成:交付的缺口、闸门拒绝和验收打回的类别和次数,加审核人的话 |
 | 在业务系统里批准(图 3b)、真实登录和角色、OpenAPI、多实例 | 无 | 无 | 没做 |
 
 ### 3.2 研究
