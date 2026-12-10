@@ -511,11 +511,19 @@ async fn spend_limit_sees_every_cost_and_unit_economics_counts_ended_tasks_once(
         .await
         .unwrap();
 
-    let economics = store.unit_economics(6_000).await.unwrap();
+    let economics = store.unit_economics(6_000, None).await.unwrap();
     assert_eq!((economics.ended_tasks, economics.completed_tasks), (2, 1));
     assert_eq!(economics.api_and_tool_usd, 4.0);
     // $4 of spend plus 30 minutes at $60 an hour.
     assert_eq!(economics.cost_per_completed_task_usd, Some(34.0));
+    // Of one task type: these are all rebalances, and there is no other type's to count.
+    let rebalances = store
+        .unit_economics(6_000, Some("rebalance"))
+        .await
+        .unwrap();
+    assert_eq!(rebalances.all_in_cost_usd, economics.all_in_cost_usd);
+    let research = store.unit_economics(6_000, Some("research")).await.unwrap();
+    assert_eq!((research.ended_tasks, research.all_in_cost_usd), (0, 0.0));
 }
 
 #[tokio::test]
@@ -728,6 +736,19 @@ async fn a_lesson_is_reviewed_once_and_shown_only_where_it_may_be() {
     assert_eq!(shown("research", later, "2026-02-09").await, ["MEM-R1-1"]);
     assert_eq!(store.memories(Some(REJECTED)).await.unwrap().len(), 1);
     assert_eq!(store.memories(None).await.unwrap().len(), 4);
+
+    // The workbench lists and counts one task type at a time.
+    let (listed, total) = store
+        .task_page(None, None, Some("research"), 50, 0)
+        .await
+        .unwrap();
+    assert_eq!((total, listed[0].task_id.as_str()), (1, "R1"));
+    let (_, all) = store.task_page(None, None, None, 50, 0).await.unwrap();
+    assert_eq!(all, 2);
+    let (by_state, _) = store.status_counts(Some("research")).await.unwrap();
+    assert_eq!(by_state, BTreeMap::from([("QUEUED".to_string(), 1)]));
+    let (by_state, _) = store.status_counts(None).await.unwrap();
+    assert_eq!(by_state.values().sum::<i64>(), 2);
 }
 
 /// FRAME writes the task, its contract and its plan together or not at all: a copy of the

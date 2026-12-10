@@ -425,7 +425,7 @@ flowchart TB
 ```mermaid
 flowchart LR
   subgraph CLIENT["调用方"]
-    UI["前端、脚本或笔记本<br/>前端不在本仓库"]
+    UI["投研工作台 web/、脚本或笔记本<br/>serve --web 同源提供工作台"]
     CLI["命令行 trade<br/>serve、agent、backtest、research、data"]
   end
   subgraph SERVER["后端,Rust,一个进程"]

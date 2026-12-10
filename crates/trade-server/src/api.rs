@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -76,6 +77,11 @@ impl From<GateError> for ApiError {
             }
             GateError::PreDispatch(P::UnreconciledIntentExists(_)) => {
                 (S::CONFLICT, "unresolved_actions".into())
+            }
+            // What the caller sent cannot be taken, such as a reviewer's note that reads as
+            // orders to a model: a bad request, not a conflict with the task's state.
+            GateError::PreDispatch(P::InvalidArguments(_)) => {
+                (S::UNPROCESSABLE_ENTITY, "invalid_request".into())
             }
             GateError::PreDispatch(p) => {
                 let code = p.code();
@@ -176,6 +182,9 @@ struct Inner {
     harness: Harness,
     changes: broadcast::Sender<Change>,
     dev: bool,
+    /// Whether running tasks are advanced without being asked; see
+    /// [`App::advance_on_its_own`].
+    auto_advance: AtomicBool,
     /// When a task last failed to advance on its own; see [`App::advance_running`].
     failed: Mutex<BTreeMap<TaskId, Instant>>,
 }
@@ -191,6 +200,7 @@ impl App {
             harness,
             changes,
             dev,
+            auto_advance: AtomicBool::new(false),
             failed: Mutex::default(),
         }))
     }
@@ -263,7 +273,7 @@ impl App {
     /// for `RETRY_AFTER`. Returns the advances it started.
     pub async fn advance_running(&self) -> Result<Vec<tokio::task::JoinHandle<()>>, GateError> {
         let store = &self.0.harness.store;
-        let (running, _) = store.task_page(Some("RUNNING"), None, 100, 0).await?;
+        let (running, _) = store.task_page(Some("RUNNING"), None, None, 100, 0).await?;
         let mut started = Vec::new();
         for task in running {
             let id = task.task_id;
@@ -291,6 +301,7 @@ impl App {
 
     /// `advance_running` every `every`, for as long as the server runs.
     pub fn advance_on_its_own(&self, every: Duration) -> tokio::task::JoinHandle<()> {
+        self.0.auto_advance.store(true, Ordering::Relaxed);
         let app = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(every);
@@ -475,6 +486,8 @@ fn task_type_view(t: &TaskTypeConfig) -> Value {
         "shape_level": t.shape_level.as_str(),
         "shape_rationale": t.shape_rationale,
         "autonomy_level": t.autonomy_level.as_str(),
+        // Who may change this configuration, and so may not approve under it.
+        "config_admin_id": t.config_admin_id,
         "allowed_tools": tools,
         "budget_limits": t.budget_limits,
         "done_criteria": t.done_criteria,
@@ -551,6 +564,8 @@ where
 struct ListQuery {
     state: Option<String>,
     requester: Option<String>,
+    /// Tasks of this type only, such as `equity_research` for the research workbench.
+    task_type: Option<String>,
     status: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
@@ -638,7 +653,15 @@ fn memory_view(lesson: &trade_store::MemoryItem) -> Value {
 async fn health(State(app): State<App>) -> Json<Value> {
     let h = app.harness();
     let model = h.agent.as_ref().map(|a| a.model.name());
-    Json(json!({"status": "ok", "database": h.store.backend(), "model": model}))
+    Json(json!({
+        "status": "ok",
+        "database": h.store.backend(),
+        "model": model,
+        // What a client may rely on: the `/v1/dev` endpoints, and tasks that advance on
+        // their own (otherwise the client calls `advance`).
+        "dev_endpoints": app.0.dev,
+        "auto_advance": app.0.auto_advance.load(Ordering::Relaxed),
+    }))
 }
 
 async fn states() -> Json<Value> {
@@ -685,7 +708,13 @@ async fn list_tasks(
     let (tasks, total) = app
         .harness()
         .store
-        .task_page(q.state.as_deref(), q.requester.as_deref(), limit, offset)
+        .task_page(
+            q.state.as_deref(),
+            q.requester.as_deref(),
+            q.task_type.as_deref(),
+            limit,
+            offset,
+        )
         .await?;
     Ok(page(tasks.iter().map(task_view).collect(), total))
 }
@@ -1078,13 +1107,18 @@ async fn decide(
     Ok(Json(approval_view(h, &load_approval(h, &id).await?).await?))
 }
 
-async fn scorecard(State(app): State<App>, _: User) -> ApiResult<Json<Value>> {
+async fn scorecard(
+    State(app): State<App>,
+    _: User,
+    Query(q): Query<ListQuery>,
+) -> ApiResult<Json<Value>> {
     let store = &app.harness().store;
-    let (tasks_by_state, approvals_by_status) = store.status_counts().await?;
+    let task_type = q.task_type.as_deref();
+    let (tasks_by_state, approvals_by_status) = store.status_counts(task_type).await?;
     Ok(Json(json!({
         "tasks_by_state": tasks_by_state,
         "approvals_by_status": approvals_by_status,
-        "unit_economics": store.unit_economics(HUMAN_RATE_CENTS).await?,
+        "unit_economics": store.unit_economics(HUMAN_RATE_CENTS, task_type).await?,
         "human_hourly_rate_usd": HUMAN_RATE_CENTS as f64 / 100.0,
     })))
 }

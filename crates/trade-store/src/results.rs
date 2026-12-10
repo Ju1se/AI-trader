@@ -204,9 +204,11 @@ impl Store {
     /// Diagram 6 CALCULATE. Only ended tasks count: their whole cost goes in the
     /// numerator, and each completed task counts once in the denominator, however often it
     /// was reopened before. Tasks still in progress count in neither.
+    /// Unit economics of the ended tasks of one type, or of all of them.
     pub async fn unit_economics(
         &self,
         human_hourly_rate_cents: i64,
+        task_type: Option<&str>,
     ) -> Result<UnitEconomics, GateError> {
         let sql = format!(
             "SELECT CAST(COUNT(*) AS BIGINT),
@@ -218,10 +220,11 @@ impl Store {
              LEFT JOIN (SELECT task_id, SUM(amount_cents) AS cents,
                             SUM(human_minutes) AS minutes
                         FROM costs GROUP BY task_id) c ON c.task_id = t.task_id
-             WHERE t.state_code IN {ENDED}"
+             WHERE t.state_code IN {ENDED} AND ($1 IS NULL OR t.task_type = $1)"
         );
         let (ended, completed, api_cents, minutes) =
             sqlx::query_as::<_, (i64, i64, i64, f64)>(&sql)
+                .bind(task_type)
                 .fetch_one(&self.pool)
                 .await
                 .map_err(db)?;

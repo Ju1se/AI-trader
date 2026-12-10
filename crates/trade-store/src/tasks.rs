@@ -424,16 +424,19 @@ impl Store {
         &self,
         state: Option<&str>,
         requester: Option<&str>,
+        task_type: Option<&str>,
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<TaskRecord>, i64), GateError> {
-        let filter = "($1 IS NULL OR state_code = $1) AND ($2 IS NULL OR requester_id = $2)";
+        let filter = "($1 IS NULL OR state_code = $1) AND ($2 IS NULL OR requester_id = $2)
+             AND ($3 IS NULL OR task_type = $3)";
         let rows = sqlx::query_as::<_, TaskRow>(&format!(
             "SELECT * FROM tasks WHERE {filter}
-             ORDER BY created_epoch_s DESC, task_id LIMIT $3 OFFSET $4"
+             ORDER BY created_epoch_s DESC, task_id LIMIT $4 OFFSET $5"
         ))
         .bind(state)
         .bind(requester)
+        .bind(task_type)
         .bind(limit)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -444,21 +447,28 @@ impl Store {
         ))
         .bind(state)
         .bind(requester)
+        .bind(task_type)
         .fetch_one(&self.pool)
         .await
         .map_err(db)?;
         Ok((all(rows)?, total))
     }
 
-    /// How many tasks are in each state, and approvals in each status.
+    /// How many tasks are in each state, and approvals in each status: of one task type, or
+    /// of all of them.
     pub async fn status_counts(
         &self,
+        task_type: Option<&str>,
     ) -> Result<(BTreeMap<String, i64>, BTreeMap<String, i64>), GateError> {
         let mut counts = Vec::new();
         for (table, column) in [("tasks", "state_code"), ("approvals", "status")] {
-            let sql =
-                format!("SELECT {column}, CAST(COUNT(*) AS BIGINT) FROM {table} GROUP BY {column}");
+            let sql = format!(
+                "SELECT {column}, CAST(COUNT(*) AS BIGINT) FROM {table}
+                 WHERE $1 IS NULL OR task_id IN (SELECT task_id FROM tasks WHERE task_type = $1)
+                 GROUP BY {column}"
+            );
             let rows = sqlx::query_as::<_, (String, i64)>(&sql)
+                .bind(task_type)
                 .fetch_all(&self.pool)
                 .await
                 .map_err(db)?;

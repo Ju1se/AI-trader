@@ -6,6 +6,7 @@
 - 软件工程图:[`docs/diagrams.md`](docs/diagrams.md),11 张图,编号沿用导图。
 - Rust 后端的写法、改进清单和进度:[`docs/rust-architecture.md`](docs/rust-architecture.md)。
 - 前端联调:[`docs/api.md`](docs/api.md)。数据库:[`docs/database.md`](docs/database.md)。
+- 投研工作台(浏览器里用的前端):[`web/`](web/),用法见下面「投研工作台」。
 
 ## 目录
 
@@ -24,6 +25,7 @@
 | `prompts/` | 给模型的说明:可用的工具和规则,按任务类型各一份(`<任务类型>.md`,没有的用 `agent.md`)。改了不用重新编译 |
 | `migrations/` | 数据库结构 |
 | `notebooks/` | Colab 笔记本 `colab.ipynb`;`scenarios.py` 跑失败场景 |
+| `web/` | 投研工作台:Vite、React、TypeScript。只调 `/v1` 接口;构建后由 `trade serve --web web/dist` 和接口一起提供 |
 | `docs/requirements.md` | 需求清单:要做到什么、做在哪里、怎么验证、还差什么 |
 | `docs/rust-architecture.md` | 结构、写法约定,和每一轮的记录(第 8 节) |
 
@@ -135,6 +137,32 @@ cargo run -p trade-server --bin trade -- research --root /tmp/edgar --model-url 
 cargo run -p trade-server --bin trade -- serve --dev
 python3 notebooks/scenarios.py
 ```
+
+## 投研工作台
+
+在浏览器里发起研究、看研究报告和每家公司的证据、验收、审核经验,不用命令行。现在只做投研:调仓、批准下单这些交易相关的页面先不做(后端还在调)。代码在 `web/`,只调 `/v1` 接口,写法照 Modern Web Guidance(见 `docs/rust-architecture.md` 8.33)。要 Node.js 22.18 或更新的版本。
+
+先构建一次:
+
+```bash
+cd web && npm install && npm run build
+```
+
+然后由后端连同接口一起提供,一个地址就够:
+
+```bash
+cargo run -p trade-server --bin trade -- serve --dev --auto-advance --web web/dist --db trade.db
+```
+
+打开 <http://127.0.0.1:8000>。右上角选「我是谁」:开发期没有登录,服务按这里选的名字认人(发起人 `alice`,批准人 `bob`)。加 `--root` 指向真实数据目录(比如 `edgar-v5` 的一份副本)就研究真实的 50 家公司;不加时用仓库里的演示数据。
+
+改前端时用 Vite 的开发服务器,改了马上看到。它把 `/v1` 和 `/health` 转给 `trade serve`(默认 `127.0.0.1:8000`,用环境变量 `AITRADER_API` 改):
+
+```bash
+cd web && npm run dev
+```
+
+检查:`npm run check`(类型)、`npm test`(纯函数的单元测试,用 Node 自带的测试工具,不加依赖)、`npm run build`。
 
 ## 用 PostgreSQL
 
