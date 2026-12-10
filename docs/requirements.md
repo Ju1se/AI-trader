@@ -27,6 +27,7 @@
 | 模型和专家只提议,每次调用都过闸门 | `trade-gate` 的 `decide` 和 `run`;业务规则在 `server/src/tools.rs` | `refusals_follow_diagram_3a_in_order` 等四个表驱动测试 |
 | 写操作要别人批准确切内容,批准只用一次 | store 的批准表;`workflow.rs` 的 `decide_approval` | `approval_is_used_once_for_exactly_its_payload` |
 | 一个任务只下一次单;请求发出后出错,先对账再定 | `tools.rs`;`workflow.rs` 的 `reconcile`、`recover` | `orders_are_placed_once_per_task`、`a_lost_reply_after_a_fill_is_reconciled_without_a_second_order`、`a_restart_settles_what_a_crash_left_in_flight` |
+| 模型替专家读年报要有证据:读法在 `--gold` 的目录上量过、过了线,现在的权重答金题不比量的时候差;不够就由关键词读,台账写明为什么 | `server/src/gold.rs` 的 `gold_check`;`reader.rs` 的 `gated_by`;`main.rs` 的 `measured_on`、`cleared` | `a_model_reads_only_while_it_answers_the_gold_questions_as_it_was_measured`、`a_model_that_cannot_be_asked_is_used_for_what_it_read_before`、`a_model_nobody_measured_reads_for_nobody`、`a_reader_for_research_says_where_it_was_measured` |
 | 只研究的任务不能写;只有不写东西的任务类型可以让模型读年报 | 任务类型配置和它的校验(`core/src/contracts.rs`) | `only_a_task_type_that_writes_nothing_may_read_with_a_model` |
 | 年报原文是数据,不是指令;引用的记录必须存在、当时已公开、来自官方来源 | `UntrustedFiling`;`workflow.rs` 的 `verify` | `a_tampered_citation_stops_the_writes_and_goes_to_a_person` |
 | 读一家公司只读最新一份官方年报;它没有原文时,不拿更早的顶替。专家、替专家读的模型、模型主 Agent 都一样 | `adapters/src/market.rs` 的 `official`;`workflow.rs` 的 `specialist_view` | `an_older_report_is_not_read_in_place_of_the_latest`、`research_does_not_read_last_years_report_for_this_years`、`the_model_is_not_shown_last_years_report_for_this_years` |
@@ -62,7 +63,7 @@
 |---|---|---|---|
 | 量化筛选:因子打分和否决 | `trade backtest`、研究任务 | `trade-quant/src/factors.rs` | 已做 |
 | 三个专家按关键词读年报 | 研究任务 | `trade-research/src/lib.rs` | 已做 |
-| 按专家选读法,用模型读年报 | `--reader-model`;任务类型的 `reader_specialists` | `server/src/reader.rs` | 部分:只有附注排雷验证过(qwen3.8:27b,会否决事项的准确率 0.97,召回 60/63,关键词 52/63);另外两个专家还用关键词 |
+| 按专家选读法,用模型读年报 | `--reader-model` 加 `--gold`;任务类型的 `reader_specialists` | `server/src/reader.rs` | 部分:只有附注排雷验证过(qwen3.8:27b,会否决事项的准确率 0.97,召回 60/63,关键词 52/63);另外两个专家还用关键词 |
 | 读年报其余部分里搜到的段落 | `read-check --passages` | `adapters/src/sec.rs` 的 `passages`、`reader.rs` | 部分:研究里不计入,等第六张表 93 行标注和一次 L4 过线 |
 | 投资委员会和组合 | 研究任务 | `trade-research/src/committee.rs` | 已做 |
 | 研究报告:结论、引用、数据缺口、未决假设 | `trade research` | `workflow.rs`、`trade-research` | 已做 |
@@ -92,6 +93,7 @@
 | 需求 | 入口 | 代码 | 状态 |
 |---|---|---|---|
 | 关键词和模型对着标注比准确率和召回 | `trade read-check` | `server/src/readcheck.rs` | 已做 |
+| 抽查金题:模型替专家读之前先过两道关(图 7 PREPARE「只凭证据提高放权」) | `research`、`forward`、`serve` 的 `--gold DIR` | `server/src/gold.rs` | 已做(8.37);真的模型还没答过,等下一次 L4 |
 | 出盲表、写回答案、核对标注判过的文本 | `trade label-sheet`、`label-enter`、`label-check` | `server/src/labels.rs` | 已做;标注 243 行 |
 | 验证护城河、管理层两个专家 | 无 | 无 | 没做:要 100 到 150 行标注和约一小时 GPU |
 
@@ -137,7 +139,7 @@
 | `agent` | 命令行里跑一个调仓任务 | `main.rs`、`workflow.rs` | `tests/agent.rs`、`tests/workflow.rs` |
 | `backtest` | 时点回测 | `main.rs`、`trade-quant` | `backtest.rs` 的单元测试、`tests/parity.rs` |
 | `evaluate` | 量化筛选和委员会对比 | `evaluate.rs` | `tests/data.rs` |
-| `research` | 只研究的任务,写一行台账 | `forward.rs`、`workflow.rs` | 任务流程有测试;台账那一行的类型和读写有测试 |
+| `research` | 只研究的任务,写一行台账 | `forward.rs`、`workflow.rs` | 任务流程有测试;台账那一行的类型和读写有测试;金题有端到端测试(`tests/gold.rs`) |
 | `track` | 对账 | `track.rs` | `track.rs` 的单元测试 |
 | `read-check` | 量读法 | `readcheck.rs` | `tests/reader.rs` |
 | `data` | 建数据目录 | `data.rs` | `tests/data.rs`、`data.rs` 的单元测试 |
@@ -158,7 +160,8 @@
 
 数据和研究上:
 
-- 段落的读法没过线之前,研究不看附注和审计报告里的否决事项。
+- 段落的读法没过线之前,研究不看附注和审计报告里的否决事项。金题也只查小节的读法。
+- 服务不说自己用的是哪份权重时(Ollama 以外的接口),同名的模型换了也看不出来,只能按名字信。
 - 跨年对比只比最近两份,不判断哪段重要,不进研究报告。
 - 往前走的记录给不出「模型有没有避雷价值」的结论,至少要攒很久(8.15 第 4 条)。
 
@@ -181,3 +184,7 @@
 3. PR 3b 的其余部分:十年财务序列、证据汇总。
 4. PR 4:给前端的接口。
 5. 工作台第二版,候选:单股证据页(跟着第 3 条)、往前走的记录看板、把退回的理由交给任务(现在退回只会原样再交付一次)。
+
+下一次开 L4 时,`forward` 会先让模型答 16 道金题,再读还没读过的四家(CMCSA、COP、MSFT、VZ),一共 20 次回答,约 11 分钟(8.37)。
+
+放行的关口,现在不做:通缩夏普和 Fama-French 归因(考题 1.13 的风格归因也在这里)。它们只会把看起来好的结论往下调,而现在没有一个结论超出偶然,做了也不改变任何决定(用户 12 月 9 日按八张图问过)。等第一次有超出偶然的结果、又要据此加复杂度或放权时,先过这两道。
