@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use trade_core::{AsOfDate, Bps, PitMarketSource, UsdCents, round4};
+use trade_core::{AsOfDate, Bps, PitMarketSource, UsdCents, date_of_day, day_number, round4};
 
 use crate::factors::{FactorParams, QuantSecurityResult, score_pit_universe};
 
@@ -72,6 +72,10 @@ pub struct Period {
     pub rank_ic: Option<f64>,
     /// Securities in the universe on `start` and gone by `end`. Their last return counts.
     pub left_universe: Vec<String>,
+    /// The net return from the start of the period to each month end inside it, for the
+    /// drawdown: a fall and recovery between two rebalances is seen at the month ends. A
+    /// month without a price for what is held is not marked.
+    pub month_ends: Vec<f64>,
 }
 
 /// The whole run. Figures that need a longer sample are `None` when it is too short.
@@ -104,8 +108,8 @@ pub struct Summary {
     pub sortino_ratio: Option<f64>,
     /// Annualised return over the largest fall from a peak (Calmar).
     pub calmar_ratio: Option<f64>,
-    /// The largest fall from a peak, at the period ends: a fall and recovery inside a
-    /// period is not seen, so it may be deeper.
+    /// The largest fall from a peak, at month ends: one that recovers within a month is
+    /// not seen, so it may be deeper.
     pub max_drawdown: Option<f64>,
     /// The annualised spread of the return against the benchmark (tracking error).
     pub tracking_error: Option<f64>,
@@ -113,6 +117,43 @@ pub struct Summary {
     pub information_ratio: Option<f64>,
     /// The share of periods that beat the benchmark after costs.
     pub hit_rate: Option<f64>,
+    /// The first and the second half of the periods on their own: a result that holds in
+    /// one stretch only is not one to rely on.
+    pub halves: Vec<Stretch>,
+}
+
+/// Some consecutive periods on their own.
+#[derive(Debug, Clone, Serialize)]
+pub struct Stretch {
+    pub from: AsOfDate,
+    pub to: AsOfDate,
+    pub periods: usize,
+    pub annualized_return: f64,
+    pub benchmark_annualized_return: f64,
+    pub mean_excess_return: f64,
+    pub excess_interval_95: Option<[f64; 2]>,
+}
+
+/// The last day of every month that ends after `from` and before `to`.
+fn month_ends_between(from: &AsOfDate, to: &AsOfDate) -> Vec<AsOfDate> {
+    let (start, end) = (day_number(from.as_str()), day_number(to.as_str()));
+    let part = |range: std::ops::Range<usize>| from.as_str()[range].parse::<i64>().unwrap_or(1);
+    let (mut year, mut month) = (part(0..4), part(5..7));
+    let mut ends = Vec::new();
+    loop {
+        (year, month) = if month == 12 {
+            (year + 1, 1)
+        } else {
+            (year, month + 1)
+        };
+        let last = day_number(&format!("{year:04}-{month:02}-01")) - 1;
+        if last >= end {
+            return ends;
+        }
+        if last > start {
+            ends.extend(AsOfDate::new(date_of_day(last)).ok());
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -403,6 +444,15 @@ pub fn settle(
                 .filter(|t| !still_there.contains(*t))
                 .cloned()
                 .collect(),
+            month_ends: month_ends_between(&now.date, &next.date)
+                .iter()
+                .filter_map(|end| source.get_returns(&now.date, end, &config.markets).ok())
+                .filter(|so_far| now.weights.keys().all(|t| so_far.contains_key(t)))
+                .map(|so_far| {
+                    let grown: f64 = (now.weights.iter()).map(|(t, w)| w * so_far[t]).sum();
+                    round6(grown - traded * cost)
+                })
+                .collect(),
         });
     }
     Ok(BacktestResult {
@@ -419,6 +469,11 @@ fn summarize(periods: &[Period], config: &BacktestConfig) -> Summary {
     };
     let (mut nav, mut peak, mut drawdown, mut benchmark_nav) = (1.0_f64, 1.0_f64, 0.0_f64, 1.0);
     for p in periods {
+        for so_far in &p.month_ends {
+            let marked = nav * (1.0 + so_far);
+            peak = peak.max(marked);
+            drawdown = drawdown.min(marked / peak - 1.0);
+        }
         nav *= 1.0 + p.net_return;
         benchmark_nav *= 1.0 + p.benchmark_return;
         peak = peak.max(nav);
@@ -499,6 +554,39 @@ fn summarize(periods: &[Period], config: &BacktestConfig) -> Summary {
         hit_rate: enough.then(|| {
             let beat = excess.iter().filter(|x| **x > 0.0).count();
             round4(beat as f64 / n as f64)
+        }),
+        halves: if n >= 8 {
+            vec![stretch(&periods[..n / 2]), stretch(&periods[n / 2..])]
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+/// `periods` on their own: what they earned a year, against the benchmark.
+fn stretch(periods: &[Period]) -> Stretch {
+    let (first, last) = (&periods[0], &periods[periods.len() - 1]);
+    let years = (first.start.days_until(&last.end) as f64) / 365.25;
+    let yearly = |growth: f64| {
+        if years > 0.0 && growth > 0.0 {
+            round4(growth.powf(1.0 / years) - 1.0)
+        } else {
+            0.0
+        }
+    };
+    let grown = |of: fn(&Period) -> f64| periods.iter().map(|p| 1.0 + of(p)).product::<f64>();
+    let excess: Vec<f64> = periods.iter().map(|p| p.excess_return).collect();
+    let (mean, error) = mean_and_error(&excess);
+    Stretch {
+        from: first.start.clone(),
+        to: last.end.clone(),
+        periods: periods.len(),
+        annualized_return: yearly(grown(|p| p.net_return)),
+        benchmark_annualized_return: yearly(grown(|p| p.benchmark_return)),
+        mean_excess_return: round6(mean),
+        excess_interval_95: error.map(|se| {
+            let half = t_95(periods.len() - 1) * se;
+            [round6(mean - half), round6(mean + half)]
         }),
     }
 }
@@ -853,6 +941,93 @@ mod tests {
             &[("A".to_string(), 0.2)].into(),
         );
         assert!((half["A"] - 0.6 / 1.1).abs() < 1e-12);
+    }
+
+    /// A market that answers by both dates: `(from, to, ticker, return)`.
+    struct Path(Vec<(&'static str, &'static str, &'static str, f64)>);
+
+    impl PitMarketSource for Path {
+        fn get_pit_snapshot(
+            &self,
+            _: &AsOfDate,
+            _: &[String],
+        ) -> Result<Vec<PitSecuritySnapshot>, String> {
+            Ok(Vec::new())
+        }
+
+        fn get_returns(
+            &self,
+            from: &AsOfDate,
+            to: &AsOfDate,
+            _: &[String],
+        ) -> Result<BTreeMap<String, f64>, String> {
+            let rows = self.0.iter();
+            let on = rows.filter(|(f, t, _, _)| *f == from.as_str() && *t == to.as_str());
+            Ok(on
+                .map(|(_, _, ticker, r)| (ticker.to_string(), *r))
+                .collect())
+        }
+    }
+
+    /// A fall and recovery between two rebalances is seen at the month ends: down 30% at
+    /// the end of February, up 10% by the end of April, so the drawdown is 30%, not 0.
+    #[test]
+    fn the_drawdown_is_measured_at_month_ends() {
+        let market = Path(vec![
+            ("2024-01-31", "2024-04-30", "A", 0.10),
+            ("2024-01-31", "2024-02-29", "A", -0.30),
+            ("2024-01-31", "2024-03-31", "A", -0.10),
+            ("2024-04-30", "2024-07-31", "A", 0.0),
+        ]);
+        let schedule = [
+            hold("2024-01-31", &[("A", 1.0)]),
+            hold("2024-04-30", &[("A", 1.0)]),
+            hold("2024-07-31", &[]),
+        ];
+        let bt = settle(&market, &schedule, &config(0, 2)).unwrap();
+        assert_eq!(bt.periods[0].month_ends, [-0.3, -0.1]);
+        // The second period has no month-end prices: nothing is marked.
+        assert!(bt.periods[1].month_ends.is_empty());
+        assert_eq!(bt.summary.max_drawdown, Some(-0.3));
+        let ends: Vec<String> = month_ends_between(
+            &AsOfDate::new("2024-01-31").unwrap(),
+            &AsOfDate::new("2024-04-30").unwrap(),
+        )
+        .iter()
+        .map(|d| d.as_str().to_string())
+        .collect();
+        assert_eq!(ends, ["2024-02-29", "2024-03-31"]);
+    }
+
+    /// With eight periods or more, each half is reported on its own.
+    #[test]
+    fn each_half_is_reported_on_its_own() {
+        let dates = [
+            "2022-01-01",
+            "2022-04-01",
+            "2022-07-01",
+            "2022-10-01",
+            "2023-01-01",
+            "2023-04-01",
+            "2023-07-01",
+            "2023-10-01",
+            "2024-01-01",
+        ];
+        let early: Vec<_> = dates[..4].iter().map(|d| (*d, "A", 0.02)).collect();
+        let late: Vec<_> = dates[4..8].iter().map(|d| (*d, "A", -0.01)).collect();
+        let market = Returns(early.into_iter().chain(late).collect());
+        let schedule: Vec<Rebalance> = dates.iter().map(|d| hold(d, &[("A", 1.0)])).collect();
+        let s = settle(&market, &schedule, &config(0, 2)).unwrap().summary;
+        assert_eq!(s.halves.len(), 2);
+        let (first, second) = (&s.halves[0], &s.halves[1]);
+        assert_eq!(
+            (first.periods, first.from.as_str(), first.to.as_str()),
+            (4, "2022-01-01", "2023-01-01")
+        );
+        assert_eq!((second.periods, second.from.as_str()), (4, "2023-01-01"));
+        // 1.02 to the fourth over a year, and 0.99 to the fourth.
+        assert!((first.annualized_return - 0.0824).abs() < 1e-3, "{first:?}");
+        assert!(second.annualized_return < 0.0, "{second:?}");
     }
 
     #[test]

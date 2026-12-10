@@ -400,6 +400,37 @@ fn repository() -> PathBuf {
 
 /// Write the run to the data folder's ledger and return which trial it is. Runs on the
 /// repository's own demo data are not recorded, so the repository gains no files.
+/// How far the mean excess return can be trusted once every backtest run on this data is
+/// counted as a try (the trial number the ledger gave this run): the more tries, the more
+/// one of them beats the benchmark by luck. Each run counts, reruns of one strategy too, so
+/// the correction errs on the strict side. Without a ledger there is nothing to count.
+fn overfitting(summary: &trade_quant::Summary, trials: Option<u64>) -> serde_json::Value {
+    let t = (summary.excess_std_error)
+        .filter(|se| *se > 0.0)
+        .map(|se| summary.mean_excess_return / se);
+    let df = summary.periods.saturating_sub(1).max(1) as f64;
+    let p = t.map(|t| trade_quant::signals::t_two_sided_p(t, df));
+    let adjusted = p.zip(trials).map(|(p, n)| (p * n as f64).min(1.0));
+    let round = |x: f64| (x * 10_000.0).round() / 10_000.0;
+    let verdict = match (p, adjusted) {
+        (Some(p), _) if p >= 0.05 => "the excess return is within chance even as a first try",
+        (Some(_), Some(a)) if a < 0.05 => {
+            "the excess return stays beyond chance after every run is counted"
+        }
+        (Some(_), Some(_)) => {
+            "beyond chance as a first try, but not once every run on this data is counted"
+        }
+        _ => "no verdict: no error, or no ledger to count the runs",
+    };
+    json!({
+        "backtests_on_this_data": trials,
+        "excess_t": t.map(|t| (t * 100.0).round() / 100.0),
+        "excess_p_value": p.map(round),
+        "excess_p_adjusted": adjusted.map(round),
+        "verdict": verdict,
+    })
+}
+
 fn ledger(args: &Args, kind: &str, headline: serde_json::Value) -> Result<serde_json::Value> {
     match &args.out {
         Some(root) if !root.join("Cargo.toml").exists() => {
@@ -799,6 +830,7 @@ async fn run() -> Result<()> {
                 "periods": bt.periods,
             });
             out["trial"] = ledger(&args, "backtest", headline)?;
+            out["overfitting"] = overfitting(&bt.summary, out["trial"].as_u64());
             out
         }
         "evaluate" => {

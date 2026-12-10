@@ -8,6 +8,7 @@
       "gross_return": 0.103092,
       "left_universe": [],
       "max_adv_participation": 0.0133,
+      "month_ends": [],
       "net_return": 0.101592,
       "rank_ic": -0.2,
       "start": "2024-06-30",
@@ -30,6 +31,7 @@
       "gross_return": 0.07595,
       "left_universe": [],
       "max_adv_participation": 0.0003,
+      "month_ends": [],
       "net_return": 0.075918,
       "rank_ic": 0.6,
       "start": "2025-06-30",
@@ -54,6 +56,7 @@
         "DEBT_FAIL"
       ],
       "max_adv_participation": 0.0002,
+      "month_ends": [],
       "net_return": 0.063106,
       "rank_ic": -0.3714,
       "start": "2026-02-10",
@@ -120,6 +123,7 @@
       0.137535
     ],
     "excess_std_error": 0.002337,
+    "halves": [],
     "hit_rate": null,
     "information_ratio": null,
     "insufficient_sample": true,
