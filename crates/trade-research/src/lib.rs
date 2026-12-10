@@ -986,6 +986,7 @@ mod tests {
             revenue_3y_ago: 820.0,
             gross_profit: 610.0,
             ebit: 290.0,
+            depreciation: 0.0,
             net_income: 210.0,
             interest_expense: 15.0,
             cfo: 250.0,

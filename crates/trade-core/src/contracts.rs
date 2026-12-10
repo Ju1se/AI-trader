@@ -617,6 +617,10 @@ pub struct PitSecuritySnapshot {
     pub revenue_3y_ago: f64,
     pub gross_profit: f64,
     pub ebit: f64,
+    /// Depreciation and amortisation, as the cash-flow statement adds them back. Data built
+    /// before it was recorded gives 0, which leaves EBITDA at operating income.
+    #[serde(default)]
+    pub depreciation: f64,
     pub net_income: f64,
     pub interest_expense: f64,
     pub cfo: f64,

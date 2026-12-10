@@ -129,7 +129,7 @@ pub const FACTOR_NAMES: [&str; 15] = [
 /// ([`PitSecuritySnapshot::not_stated`]), they are unknown for the company: it ranks in the
 /// middle on them, and no penalty or veto is taken from them. A placeholder is not a figure:
 /// gross profit set to revenue, or interest set to zero, once ranked such companies first.
-const RESTS_ON: [(&str, &[&str]); 9] = [
+const RESTS_ON: [(&str, &[&str]); 10] = [
     ("gross_profit", &["gp_assets"]),
     (
         "operating_income",
@@ -142,6 +142,7 @@ const RESTS_ON: [(&str, &[&str]); 9] = [
         ],
     ),
     ("interest_expense", &["interest_cov"]),
+    ("depreciation", &["net_debt_ebitda_inv"]),
     (
         "total_debt",
         &["ebit_ev", "fcf_ev", "roic", "net_debt_ebitda_inv"],
@@ -311,11 +312,13 @@ pub fn compute_raw_factors(row: &PitSecuritySnapshot) -> (BTreeMap<String, f64>,
     } else {
         0.0
     };
-    // Years of operating profit it takes to repay net debt. Without a profit there is
-    // nothing to repay from: net debt is then the worst case, and net cash is no burden
-    // (zero), behind every profitable company that also holds net cash.
-    let years_to_repay = if row.ebit > 0.0 {
-        net_debt / row.ebit.max(0.01 * revenue)
+    // Years of EBITDA (operating profit with depreciation and amortisation added back) it
+    // takes to repay net debt. Without it there is nothing to repay from: net debt is then
+    // the worst case, and net cash is no burden (zero), behind every company with EBITDA
+    // that also holds net cash.
+    let ebitda = row.ebit + row.depreciation;
+    let years_to_repay = if ebitda > 0.0 {
+        net_debt / ebitda.max(0.01 * revenue)
     } else if net_debt > 0.0 {
         1e6
     } else {
@@ -593,6 +596,7 @@ mod tests {
             revenue_3y_ago: 700.0,
             gross_profit: 450.0,
             ebit: 260.0,
+            depreciation: 0.0,
             net_income: 150.0,
             interest_expense: 10.0,
             cfo: 220.0,
@@ -816,5 +820,24 @@ mod tests {
         assert_eq!(factor(&ordinary, "ebit_ev"), 260.0 / 950.0);
         assert_eq!(factor(&ordinary, "cfo_ni"), 220.0 / 150.0);
         assert_eq!(factor(&ordinary, "net_debt_ebitda_inv"), 50.0 / 260.0);
+    }
+
+    /// Net debt is set against EBITDA: depreciation and amortisation are added back to
+    /// operating income, so plant-heavy companies are not counted as more indebted than the
+    /// cash they earn says. A report without them leaves the factor unknown.
+    #[test]
+    fn net_debt_is_measured_in_years_of_ebitda() {
+        let plant = PitSecuritySnapshot {
+            total_debt: 600.0,
+            depreciation: 140.0,
+            ..company("PLANT")
+        };
+        // Net debt 600 - 200 = 400, over 260 + 140 = 400: one year.
+        assert_eq!(factor(&plant, "net_debt_ebitda_inv"), -1.0);
+        let silent = PitSecuritySnapshot {
+            not_stated: vec!["depreciation".into()],
+            ..plant
+        };
+        assert!(unknown_factors(&silent).contains("net_debt_ebitda_inv"));
     }
 }

@@ -498,6 +498,7 @@ fn record(
         None => or("interest_expense", 0.0),
     };
     let capex = this("capex").map_or_else(|| or("capex", 0.0), f64::abs);
+    let depreciation = this("depreciation").map_or_else(|| or("depreciation", 0.0), f64::abs);
     let current_assets = or("current_assets", total_assets * 0.4);
     let current_liabilities = or("current_liabilities", total_assets * 0.3);
     let retained_earnings = or("retained_earnings", 0.0);
@@ -622,6 +623,7 @@ fn record(
         "revenue_3y_ago": revenue_3y_ago,
         "gross_profit": gross_profit,
         "ebit": ebit,
+        "depreciation": depreciation,
         "net_income": net_income,
         "interest_expense": interest_expense,
         "cfo": cfo,
