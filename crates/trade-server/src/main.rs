@@ -32,6 +32,14 @@
 //! readings come out the same; a server asked for more than it answers together makes the
 //! rest wait.
 //!
+//! `--gold DIR` names the folder that model's reading was measured on with `read-check`.
+//! `serve`, `research` and `forward` need it with `--reader-model`, because a model reads for
+//! a specialist only on evidence: once it was measured there and cleared the bar, and while
+//! it answers the gold questions, a few of that folder's reports, no worse than it did then
+//! (see `trade_server::gold`). New weights are asked them once, a reply each; the same
+//! weights are not asked again. What it is not cleared for, the keywords read, and the
+//! line says why.
+//!
 //! `backtest` settles the quant screen on the strategy's dates and, beside it, tests every
 //! factor, bucket and the composite on its own (rank IC, fifths, the vetoes), as the
 //! research blueprint's single-signal layer asks.
@@ -59,8 +67,9 @@
 //! closed, `research` on that day unless the ledger has it already, then `track`. Prices
 //! need nobody's leave; new annual reports are only looked for with `--refresh`, which needs
 //! `SEC_CONTACT`. With `--reader-model`, readings the model made before come from the
-//! folder's cache whether or not the model can be reached; a report it has not read and
-//! cannot read now goes to the keywords and is counted in the line.
+//! folder's cache whether or not the model can be reached, once it was measured on the
+//! `--gold` folder; a report it has not read and cannot read now goes to the keywords and
+//! is counted in the line.
 //!
 //! `read-check --reports N` reads that many reports instead of 40, and `--specialist NAME`
 //! reads and scores for that specialist alone. `--passages` checks the reading of the
@@ -110,8 +119,8 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use serde_json::json;
-use trade_adapters::{ChatModel, Hosts};
-use trade_core::TaskState;
+use trade_adapters::{ChatModel, FixtureMarket, Hosts};
+use trade_core::{ReaderKind, TaskState};
 use trade_quant::{pitfalls, quant_schedule, settle, test_signals};
 use trade_server::agent::{ModelPrice, OBSERVATION, REPLY};
 use trade_server::api::step_view;
@@ -121,27 +130,28 @@ use trade_server::data::{
 };
 use trade_server::evaluate::{evaluate, ledger_reads, record};
 use trade_server::forward::{self, latest_line, reads_more};
+use trade_server::gold::gold_check;
 use trade_server::labels::{self, Row, Texts};
 use trade_server::readcheck::{Scope, read_check};
 use trade_server::reader::{ReaderModel, ReadingCache};
 use trade_server::track::track;
-use trade_server::{AgentModel, App, Harness, Step};
+use trade_server::{AgentModel, App, Harness, RESEARCH, Step};
 
 /// The demo data's day, for `agent` without `--as-of`.
 const DEMO_DAY: &str = "2026-02-10";
 
 const USAGE: &str = "usage: trade serve [--db URL] [--root DIR] [--addr HOST:PORT] [--dev] \
-    [--auto-advance] [--web DIR] [--model-url URL --model NAME] [READER]\n       \
+    [--auto-advance] [--web DIR] [--model-url URL --model NAME] [READER --gold DIR]\n       \
     trade agent [--db URL] [--root DIR] [--as-of DATE] [--model-url URL --model NAME] \
     [--approve-as NAME]\n       \
     trade backtest [--root DIR]\n       \
     trade evaluate [--root DIR]\n       \
-    trade research [--db URL] [--root DIR] [--as-of DATE] [READER]\n       \
+    trade research [--db URL] [--root DIR] [--as-of DATE] [READER --gold DIR]\n       \
     trade track --root DIR\n       \
     trade read-check [--root DIR] [READER] [--reports N] [--specialist NAME] [--passages]\n       \
     trade data --root DIR [--as-of DATE] [--tickers A,B,C] [--years N] [--text-years N] \
     [--positions N] [--refresh]\n       \
-    trade forward --root DIR [the flags of data] [--db URL] [READER]\n       \
+    trade forward --root DIR [the flags of data] [--db URL] [READER --gold DIR]\n       \
     trade texts --root DIR --filings FILE\n       \
     trade label-sheet --root DIR --sheet PATH [--first-row N] [the flags of read-check]\n       \
     trade label-enter --root DIR --sheet PATH --answers FILE --by NAME [--revise]\n       \
@@ -178,6 +188,7 @@ fn takes(command: &str) -> Option<Vec<&'static str>> {
         "--reader-replies",
         "--reader-concurrency",
     ];
+    const GOLD: &[&str] = &["--gold"];
     const SAMPLE: &[&str] = &["--reports", "--specialist", "--passages"];
     const DATA: &[&str] = &[
         "--root",
@@ -200,6 +211,7 @@ fn takes(command: &str) -> Option<Vec<&'static str>> {
                 "--model",
             ],
             READER,
+            GOLD,
         ],
         "agent" => &[&[
             "--db",
@@ -210,14 +222,14 @@ fn takes(command: &str) -> Option<Vec<&'static str>> {
             "--approve-as",
         ]],
         "backtest" | "evaluate" | "track" => &[&["--root"]],
-        "research" => &[&["--db", "--root", "--as-of"], READER],
+        "research" => &[&["--db", "--root", "--as-of"], READER, GOLD],
         "read-check" => &[&["--root"], READER, SAMPLE],
         "label-sheet" => &[&["--root", "--sheet", "--first-row"], READER, SAMPLE],
         "label-enter" => &[&["--root", "--sheet", "--answers", "--by", "--revise"]],
         "label-check" => &[&["--root", "--pin"]],
         "changes" => &[&["--root", "--ticker", "--as-of"]],
         "data" => &[DATA],
-        "forward" => &[DATA, &["--db"], READER],
+        "forward" => &[DATA, &["--db"], READER, GOLD],
         "texts" => &[&["--root", "--filings"]],
         _ => return None,
     };
@@ -245,6 +257,8 @@ struct Args {
     reader_replies: Option<PathBuf>,
     /// How many replies the reader is asked for at once.
     reader_concurrency: usize,
+    /// The folder that reader was measured on, for the commands it reads a task for.
+    gold: Option<PathBuf>,
     approve_as: Option<String>,
     /// `--root` as given; `data` writes there and nowhere by default.
     out: Option<PathBuf>,
@@ -303,6 +317,7 @@ fn parse(
         reader_model: None,
         reader_replies: None,
         reader_concurrency: 1,
+        gold: None,
         approve_as: None,
         out: None,
         tickers: None,
@@ -364,6 +379,7 @@ fn parse(
                         parsed.reader_concurrency =
                             replies.ok_or("--reader-concurrency needs a number from 1 to 64")?
                     }
+                    "--gold" => parsed.gold = Some(PathBuf::from(value)),
                     "--tickers" => parsed.tickers = Some(value),
                     "--years" => parsed.years = Some(u32::try_from(number("--years")?)?),
                     "--text-years" => {
@@ -614,8 +630,58 @@ async fn agent(h: &Harness, args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// The folder the reader was measured on, for a command that has it read for a task. A
+/// model reads for the specialists only on evidence (Diagram 7 PREPARE), so a reader
+/// without one is refused there; a folder without a reader would be ignored, and is refused
+/// too.
+fn measured_on(args: &Args) -> Result<Option<&Path>> {
+    let reads = matches!(args.command.as_str(), "research" | "forward" | "serve");
+    match (&args.reader_model, &args.gold) {
+        (Some(_), None) if reads => Err("--reader-model needs --gold DIR: the data folder \
+             the model's reading was measured on with `trade read-check`"
+            .into()),
+        (None, Some(_)) => Err(
+            "--gold says where a --reader-model was measured, and none is \
+             given"
+                .into(),
+        ),
+        (_, gold) => Ok(gold.as_deref()),
+    }
+}
+
+/// `reader`, cleared for each specialist the research task type has a model read for by the
+/// gold check on the folder `measured_on`.
+async fn cleared(h: &Harness, measured_on: &Path, reader: ReaderModel) -> Result<ReaderModel> {
+    let (config, s) = (&h.task_types[RESEARCH], &h.strategy);
+    // Keywords alone read for such a task type: there is nobody to clear.
+    if config.reader == ReaderKind::Keywords {
+        return Ok(reader);
+    }
+    let market = FixtureMarket::load(measured_on.join("fixtures/market.json"))?;
+    let kept = ReadingCache::file(measured_on.join("readings.jsonl"))?;
+    // Weights not asked before take a reply a question, some minutes in all.
+    eprintln!(
+        "gold check of {}: asking what these weights have not answered before",
+        reader.model.name()
+    );
+    let check = gold_check(
+        (&market, kept),
+        &repository().join(LABELS),
+        (&s.specialists, &s.research.official_sources),
+        (
+            &config.reader_specialists,
+            config.reader == ReaderKind::ModelNegatives,
+        ),
+        &reader,
+    )
+    .await?;
+    eprintln!("{}", check.summary());
+    Ok(reader.gated_by(check))
+}
+
 /// The harness on the command line's folder, with the models it names.
 async fn open(args: &Args) -> Result<Harness> {
+    let measured_on = measured_on(args)?;
     let mut h = Harness::open(&args.root, &args.db).await?;
     let uses_model = matches!(args.command.as_str(), "serve" | "agent");
     if let (true, Some(url), Some(model)) = (uses_model, &args.model_url, &args.model) {
@@ -645,8 +711,15 @@ async fn open(args: &Args) -> Result<Harness> {
         };
         let mut reader = ReaderModel::load(&args.root, model, model_price()?, cache)?
             .at_once(args.reader_concurrency);
-        if let Some(folder) = &args.reader_replies {
-            reader = reader.answered_from(folder.clone());
+        match &args.reader_replies {
+            Some(folder) => reader = reader.answered_from(folder.clone()),
+            None => {
+                let weights = reader.model.served_version().await;
+                reader = reader.with_version(weights);
+            }
+        }
+        if let Some(folder) = measured_on {
+            reader = cleared(&h, folder, reader).await?;
         }
         h = h.with_reader(reader);
     }
@@ -943,6 +1016,29 @@ mod tests {
         assert!(error("track --as-of").starts_with("track does not take"));
         assert!(error("research --nonsense 1").starts_with("unknown flag \"--nonsense\""));
         assert!(error("trace --root x").starts_with("unknown command \"trace\""));
+    }
+
+    /// Diagram 7 PREPARE: a model reads for a task's specialists only on evidence, so a
+    /// command that has it read for one must say where it was measured.
+    #[test]
+    fn a_reader_for_research_says_where_it_was_measured() {
+        let on = |line: &str| measured_on(&parsed(line).unwrap()).map(|dir| dir.map(PathBuf::from));
+        let reader = "--model-url u --reader-model m";
+        for command in ["research", "forward", "serve"] {
+            let missing = on(&format!("{command} {reader}")).unwrap_err().to_string();
+            assert!(
+                missing.starts_with("--reader-model needs --gold DIR"),
+                "{missing}"
+            );
+            let given = on(&format!("{command} {reader} --gold g")).unwrap();
+            assert_eq!(given, Some(PathBuf::from("g")));
+            let alone = on(&format!("{command} --gold g")).unwrap_err().to_string();
+            assert!(alone.starts_with("--gold says where"), "{alone}");
+            assert_eq!(on(command).unwrap(), None);
+        }
+        // Measuring needs no evidence: that is what it is for.
+        assert_eq!(on(&format!("read-check {reader}")).unwrap(), None);
+        assert!(parsed("read-check --gold g").is_err());
     }
 
     #[test]
