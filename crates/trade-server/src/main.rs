@@ -32,6 +32,9 @@
 //! readings come out the same; a server asked for more than it answers together makes the
 //! rest wait.
 //!
+//! `backtest` settles the quant screen on the strategy's dates and, beside it, tests every
+//! factor, bucket and the composite on its own (rank IC, fifths, the vetoes), as the
+//! research blueprint's single-signal layer asks.
 //! `evaluate` compares the quant screen alone with the committee on the strategy's dates
 //! and says what this sample can and cannot show; with `--root` it also writes the run to
 //! that folder's ledger (`experiments.jsonl`), as `backtest` does.
@@ -109,7 +112,7 @@ use std::process;
 use serde_json::json;
 use trade_adapters::{ChatModel, Hosts};
 use trade_core::TaskState;
-use trade_quant::{pitfalls, quant_schedule, settle};
+use trade_quant::{pitfalls, quant_schedule, settle, test_signals};
 use trade_server::agent::{ModelPrice, OBSERVATION, REPLY};
 use trade_server::api::step_view;
 use trade_server::changes::report_changes;
@@ -767,12 +770,30 @@ async fn run() -> Result<()> {
         "backtest" => {
             let schedule = quant_schedule(&h.market, &s.rebalance_dates, &s.backtest, &s.factors)?;
             let bt = settle(&h.market, &schedule, &s.backtest)?;
+            // The blueprint's single-signal layer: each factor, bucket and the composite on
+            // its own, on the same dates.
+            let markets = &s.backtest.markets;
+            let signals = test_signals(&h.market, &s.rebalance_dates, markets, &s.factors)?;
+            let mut headline = json!(bt.summary);
+            headline["signals"] = json!({
+                "tested": signals.tested,
+                "beyond_chance": (signals.signals.iter())
+                    .filter(|t| t.beyond_chance)
+                    .map(|t| (t.signal.clone(), t.mean_ic))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+                "suggestive": (signals.signals.iter())
+                    .filter(|t| t.suggestive)
+                    .map(|t| (t.signal.clone(), t.mean_ic))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+                "vetoes": signals.vetoes.verdict,
+            });
             let mut out = json!({
                 "summary": bt.summary,
+                "signals": signals,
                 "pitfalls": pitfalls(&bt, &s.backtest, &h.market.assumptions()),
                 "periods": bt.periods,
             });
-            out["trial"] = ledger(&args, "backtest", json!(bt.summary))?;
+            out["trial"] = ledger(&args, "backtest", headline)?;
             out
         }
         "evaluate" => {

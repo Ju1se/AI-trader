@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
-//! Deterministic 15-factor value/quality/health engine and point-in-time backtest accounting.
+//! Deterministic 15-factor value/quality/health engine, point-in-time backtest accounting,
+//! and the single-signal tests of every factor.
 
 pub mod backtest;
 pub mod factors;
+pub mod signals;
 
 pub use backtest::{
     BacktestConfig, BacktestResult, Candidate, Comparison, Period, Pitfall, Rebalance, Summary,
@@ -13,3 +15,4 @@ pub use factors::{
     BucketWeights, EARNINGS_FLOOR, EV_FLOOR, FACTOR_NAMES, FactorParams, MIN_GROUP, POOLED,
     PenaltyParams, QuantSecurityResult, VetoParams, score_pit_universe, unknown_factors,
 };
+pub use signals::{BUCKETS, MIN_NAMES, SignalReport, SignalTest, VetoTest, test_signals};
