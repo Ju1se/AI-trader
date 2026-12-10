@@ -1,9 +1,8 @@
-import { type FormEvent, type ReactNode, useEffect, useRef, useState } from 'react';
+import { type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import { api } from '../api/client.ts';
 import type { Step, TaskDetail } from '../api/types.ts';
 import { completenessName, gapText, questionText, timeoutName, toolName } from '../labels.ts';
 import { useServer } from '../state/server.tsx';
-import { ApprovalCard } from './Approval.tsx';
 import { RequestFields, readRequest, recallRequest, rememberRequest } from './RequestFields.tsx';
 import { ErrorNote, Field, Modal, Spinner, When, useFieldChecks } from './ui.tsx';
 
@@ -11,12 +10,12 @@ import { ErrorNote, Field, Modal, Spinner, When, useFieldChecks } from './ui.tsx
 export function stepText(step: Step, stateLabel: (code: string) => string): string {
   switch (step.kind) {
     case 'needs_approval':
-      return `停下等批准:${toolName(step.tool)}。批准人在收件箱里处理。`;
+      return `停下等批准:${toolName(step.tool)}。`;
     case 'denied':
       return `闸门拒绝了这个动作:${step.reason}`;
     case 'delivered': {
       const gaps = step.gaps.length ? `;缺口:${step.gaps.map(gapText).join(';')}` : '';
-      return `已验收并交付(${completenessName(step.completeness)})${gaps}。请发起人验收。`;
+      return `研究已验收并交付(${completenessName(step.completeness)})${gaps}。请发起人验收。`;
     }
     case 'handed_off':
       return `已转人工,接手人是 ${step.owner}。`;
@@ -25,25 +24,34 @@ export function stepText(step: Step, stateLabel: (code: string) => string): stri
   }
 }
 
-/** A form inside a modal dialog, mounted each time the dialog opens. */
+/**
+ * A form inside a modal dialog, mounted each time the dialog opens. Its cancel button closes
+ * the dialog the native way, `formmethod="dialog"` (Modern Web Guidance, dialog); the dialog
+ * then tells the page it closed.
+ */
 function DialogForm({
   submitLabel,
   danger = false,
-  onCancel,
   onSubmit,
   children,
 }: {
   submitLabel: string;
   danger?: boolean;
-  onCancel: () => void;
   onSubmit: (data: FormData) => Promise<void>;
   children: ReactNode;
 }) {
   const form = useRef<HTMLFormElement>(null);
   useFieldChecks(form);
+  // A page may hold several forms: this one takes the dialog's title as its name.
+  useEffect(() => {
+    const titled = form.current?.closest('dialog')?.getAttribute('aria-labelledby');
+    if (titled) form.current?.setAttribute('aria-labelledby', titled);
+  }, []);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>();
   const submit = async (event: FormEvent<HTMLFormElement>) => {
+    const submitter = (event.nativeEvent as SubmitEvent).submitter;
+    if (submitter?.getAttribute('formmethod') === 'dialog') return;
     event.preventDefault();
     setBusy(true);
     setError(undefined);
@@ -62,7 +70,7 @@ function DialogForm({
         <button type="submit" className={danger ? 'danger' : 'primary'} disabled={busy}>
           {busy ? '处理中…' : submitLabel}
         </button>
-        <button type="button" onClick={onCancel} data-autofocus={danger ? '' : undefined}>
+        <button type="submit" formMethod="dialog" formNoValidate value="cancel" data-autofocus={danger ? '' : undefined}>
           {danger ? '不了' : '取消'}
         </button>
       </div>
@@ -70,11 +78,11 @@ function DialogForm({
   );
 }
 
-type Dialog = 'accept' | 'return' | 'reopen' | 'cancel' | 'grant' | 'deliver' | null;
+type Dialog = 'accept' | 'return' | 'reopen' | 'cancel' | 'grant' | 'deliver';
 
 /**
- * The next step of a task for the person looking at it: what they may do now, and if it is
- * someone else's turn, whose and until when. The server checks every rule again.
+ * The next step of a research task for the person looking at it: what they may do now, and
+ * if it is someone else's turn, whose and until when. The server checks every rule again.
  */
 export function TaskActions({
   task,
@@ -85,8 +93,11 @@ export function TaskActions({
   user: string;
   onChanged: () => void;
 }) {
-  const { health, states, admins } = useServer();
-  const [dialog, setDialog] = useState<Dialog>(null);
+  const { health, states } = useServer();
+  // Which dialog is open, and the how-manyth opening it is: see Modal.
+  const [dialog, setDialog] = useState<{ name: Dialog | null; round: number }>({ name: null, round: 0 });
+  const show = (name: Dialog) => setDialog((d) => ({ name, round: d.round + 1 }));
+  const roundOf = (name: Dialog) => (dialog.name === name ? dialog.round : 0);
   const [advancing, setAdvancing] = useState(false);
   // What the last action did. It takes the focus: the control that started the action is
   // often gone once the task moves on, and focus would otherwise fall to the page's top.
@@ -99,11 +110,10 @@ export function TaskActions({
   const stateLabel = (code: string) => states.find((s) => s.state === code)?.state_label ?? code;
   const isRequester = user === task.requester;
   const waitsForUser = task.wait?.owner === user;
-  const close = () => setDialog(null);
 
-  /** Run an action, then say so and load the task again. */
+  /** Say what an action did and load the task again. */
   const done = (said: string) => {
-    setDialog(null);
+    setDialog((d) => ({ name: null, round: d.round }));
     setResult({ text: said, at: Date.now() });
     setError(undefined);
     onChanged();
@@ -143,21 +153,18 @@ export function TaskActions({
 
   switch (task.state) {
     case 'RUNNING':
-    case 'OUTCOME_UNKNOWN':
       blocks.push(
         <div key="advance" className="stack">
           {health?.auto_advance ? (
             <p className="note">
-              <Spinner label="任务在运行" /> 服务开着自动推进,任务会在几秒内自己往下走;也可以现在手动推进。
+              <Spinner label="研究在进行" /> 服务开着自动推进,研究会在几秒内自己往下走;也可以现在手动推进。
             </p>
           ) : (
-            <p className="note">
-              任务在运行,等有人推进。{task.state === 'OUTCOME_UNKNOWN' && '推进时会先向券商对账。'}
-            </p>
+            <p className="note">研究在运行,等有人推进。</p>
           )}
           <div className="buttons">
             <button type="button" className="primary" onClick={advance} disabled={advancing}>
-              {advancing ? '推进中…' : '推进'}
+              {advancing ? '推进中…' : '推进研究'}
             </button>
             {advancing && <Spinner label="推进中" />}
           </div>
@@ -174,42 +181,27 @@ export function TaskActions({
         ),
       );
       break;
-    case 'AWAITING_APPROVAL': {
-      const pending = task.approvals.filter((a) => a.status === 'PENDING');
-      const admin = admins[task.task_type];
-      for (const approval of pending) {
-        const why =
-          approval.requester === user
-            ? '你是这个任务的发起人'
-            : admin === user
-              ? '你是这类任务的配置管理员'
-              : undefined;
-        blocks.push(
-          <ApprovalCard
-            key={approval.id}
-            approval={approval}
-            canDecide={!why}
-            why={why}
-            showTask={false}
-            onDone={() => done('批准已处理。')}
-          />,
-        );
-      }
+    case 'AWAITING_APPROVAL':
+    case 'OUTCOME_UNKNOWN':
+      blocks.push(
+        <p key="trading" className="note">
+          这一步属于交易流程(批准写操作、和券商对账)。工作台现在只做投研,这一步请用接口或命令行处理。
+        </p>,
+      );
       break;
-    }
     case 'SETTLING':
       blocks.push(
         isRequester ? (
           <div key="settle" className="stack">
             <p>
-              任务已交付,请验收。验收窗口到 {task.wait && <When iso={task.wait.deadline} />}
+              研究已交付,请验收。验收窗口到 {task.wait && <When iso={task.wait.deadline} />}
               ,到期不处理按验收通过结案。
             </p>
             <div className="buttons">
-              <button type="button" className="primary" onClick={() => setDialog('accept')}>
+              <button type="button" className="primary" onClick={() => show('accept')}>
                 验收
               </button>
-              <button type="button" onClick={() => setDialog('return')}>
+              <button type="button" onClick={() => show('return')}>
                 退回
               </button>
             </div>
@@ -223,13 +215,17 @@ export function TaskActions({
       if (isRequester) {
         blocks.push(
           <div key="reopen" className="buttons">
-            <button type="button" onClick={() => setDialog('reopen')}>
+            <button type="button" onClick={() => show('reopen')}>
               重开
             </button>
           </div>,
         );
       } else {
-        blocks.push(<p key="done" className="muted">任务已完成。</p>);
+        blocks.push(
+          <p key="done" className="muted">
+            研究已完成。
+          </p>,
+        );
       }
       break;
     case 'LIMIT_REACHED': {
@@ -243,11 +239,11 @@ export function TaskActions({
         waitsForUser ? (
           <div key="limit" className="buttons">
             {!onlyDeliver && (
-              <button type="button" className="primary" onClick={() => setDialog('grant')}>
+              <button type="button" className="primary" onClick={() => show('grant')}>
                 加额度
               </button>
             )}
-            <button type="button" onClick={() => setDialog('deliver')}>
+            <button type="button" onClick={() => show('deliver')}>
               交付已完成的部分
             </button>
           </div>
@@ -267,7 +263,11 @@ export function TaskActions({
       );
       break;
     case 'VERIFYING':
-      blocks.push(<p key="verifying" className="note">系统在验收,不用操作。</p>);
+      blocks.push(
+        <p key="verifying" className="note">
+          系统在验收,不用操作。
+        </p>,
+      );
       break;
     default:
       blocks.push(
@@ -284,8 +284,8 @@ export function TaskActions({
       {blocks}
       {cancellable && (
         <div className="buttons">
-          <button type="button" className="quiet danger-text" onClick={() => setDialog('cancel')}>
-            取消任务
+          <button type="button" className="quiet danger-text" onClick={() => show('cancel')}>
+            取消研究
           </button>
         </div>
       )}
@@ -296,80 +296,81 @@ export function TaskActions({
       )}
       <ErrorNote error={error} />
 
-      <Modal open={dialog === 'accept'} title="验收这个任务" onClose={close}>
+      <Modal round={roundOf('accept')} title="验收这次研究">
         <DialogForm
           submitLabel="验收"
-          onCancel={close}
           onSubmit={async (data) => {
-            await api.settle(task.id, {
-              decision: 'accept',
-              review_minutes: Number(data.get('minutes') || 0),
-            });
-            done('已验收。任务结束,系统写下了一条经验,等别人审核。');
+            await api.settle(task.id, { decision: 'accept', review_minutes: Number(data.get('minutes') || 0) });
+            done('已验收。研究结束,系统写下了一条经验,等别人审核。');
           }}
         >
-          <p>验收后任务结束。系统会按这个任务的记录写下一条经验,等发起人以外的人审核。</p>
+          <p>验收后研究结束。系统会按这个任务的记录写下一条经验,等发起人以外的人审核。</p>
           <Field label="你看报告用了几分钟" error="填 0 或正数" hint="计入人工成本。">
             {(props) => (
-              <input {...props} name="minutes" type="number" min={0} step={0.5} defaultValue={3} data-autofocus="" />
+              <input
+                {...props}
+                name="minutes"
+                type="number"
+                min={0}
+                step={0.5}
+                enterKeyHint="done"
+                defaultValue={3}
+                data-autofocus=""
+              />
             )}
           </Field>
         </DialogForm>
       </Modal>
 
-      <Modal open={dialog === 'return'} title="退回这个任务" onClose={close}>
+      <Modal round={roundOf('return')} title="退回这次研究">
         <DialogForm
           submitLabel="退回"
-          onCancel={close}
           onSubmit={async (data) => {
             await api.settle(task.id, { decision: 'return', comment: String(data.get('comment')) });
-            done('已退回,任务重新运行,算一次返工。');
+            done('已退回,研究重新运行,算一次返工。');
           }}
         >
-          <p>退回会让任务重新运行,算一次返工。</p>
-          <Field label="为什么退回" error="请写下退回的原因">
-            {(props) => <textarea {...props} name="comment" required data-autofocus="" />}
+          <p>退回会让研究重新运行,算一次返工。现在系统还不会读退回的理由,重新运行后可能交出同样的报告。</p>
+          <Field label="为什么退回" required error="请写下退回的原因">
+            {(props) => <textarea {...props} name="comment" data-autofocus="" />}
           </Field>
         </DialogForm>
       </Modal>
 
-      <Modal open={dialog === 'reopen'} title="重开这个任务" onClose={close}>
+      <Modal round={roundOf('reopen')} title="重开这次研究">
         <DialogForm
           submitLabel="重开"
-          onCancel={close}
           onSubmit={async (data) => {
             await api.reopen(task.id, String(data.get('reason')));
-            done('已重开,任务重新运行,算一次返工。');
+            done('已重开,研究重新运行,算一次返工。');
           }}
         >
-          <p>重开会让已完成的任务重新运行,算一次返工。返工次数用完时不能重开。</p>
-          <Field label="为什么重开" error="请写下重开的原因">
-            {(props) => <textarea {...props} name="reason" required data-autofocus="" />}
+          <p>重开会让已完成的研究重新运行,算一次返工。返工次数用完时不能重开。</p>
+          <Field label="为什么重开" required error="请写下重开的原因">
+            {(props) => <textarea {...props} name="reason" data-autofocus="" />}
           </Field>
         </DialogForm>
       </Modal>
 
-      <Modal open={dialog === 'cancel'} title="取消这个任务?" onClose={close}>
+      <Modal round={roundOf('cancel')} title="取消这次研究?">
         <DialogForm
-          submitLabel="取消任务"
+          submitLabel="取消研究"
           danger
-          onCancel={close}
           onSubmit={async (data) => {
             await api.cancel(task.id, String(data.get('reason') ?? ''));
-            done('任务已取消。');
+            done('研究已取消。');
           }}
         >
-          <p>取消之后任务结束,它还没处理的批准会作废。还有已发出、结果未定的动作时不能取消。</p>
-          <Field label="原因(可以不写)" error="">
+          <p>取消之后任务结束,不能恢复。</p>
+          <Field label="原因" error="">
             {(props) => <textarea {...props} name="reason" />}
           </Field>
         </DialogForm>
       </Modal>
 
-      <Modal open={dialog === 'grant'} title="给这个任务加额度" onClose={close}>
+      <Modal round={roundOf('grant')} title="给这次研究加额度">
         <DialogForm
           submitLabel="加额度"
-          onCancel={close}
           onSubmit={async (data) => {
             await api.limit(task.id, {
               decision: 'grant',
@@ -377,26 +378,27 @@ export function TaskActions({
               extra_spend_usd: Number(data.get('spend') || 0),
               reason: String(data.get('reason') ?? ''),
             });
-            done('已加额度,任务重新运行。');
+            done('已加额度,研究重新运行。');
           }}
         >
           <p>额度只加在这个任务上。至少要加轮数或花费中的一项;连续被拒的次数清零,时间从现在重新算。</p>
           <Field label="多给几轮" error="填 0 或正整数">
-            {(props) => <input {...props} name="turns" type="number" min={0} step={1} defaultValue={10} data-autofocus="" />}
+            {(props) => (
+              <input {...props} name="turns" type="number" min={0} step={1} enterKeyHint="next" defaultValue={10} data-autofocus="" />
+            )}
           </Field>
           <Field label="多给多少美元" error="填 0 或正数">
-            {(props) => <input {...props} name="spend" type="number" min={0} step={0.01} defaultValue={1} />}
+            {(props) => <input {...props} name="spend" type="number" min={0} step={0.01} enterKeyHint="next" defaultValue={1} />}
           </Field>
-          <Field label="原因" error="请写下原因">
-            {(props) => <textarea {...props} name="reason" required />}
+          <Field label="原因" required error="请写下原因">
+            {(props) => <textarea {...props} name="reason" />}
           </Field>
         </DialogForm>
       </Modal>
 
-      <Modal open={dialog === 'deliver'} title="交付已完成的部分?" onClose={close}>
+      <Modal round={roundOf('deliver')} title="交付已完成的部分?">
         <DialogForm
           submitLabel="交付"
-          onCancel={close}
           onSubmit={async () => {
             await api.limit(task.id, { decision: 'deliver' });
             done('已交付已完成的部分,等发起人验收。');
@@ -416,6 +418,7 @@ export function TaskActions({
  */
 function AnswerForm({ task, onDone }: { task: TaskDetail; onDone: (said: string) => void }) {
   const form = useRef<HTMLFormElement>(null);
+  const headingId = useId();
   useFieldChecks(form);
   const [error, setError] = useState<unknown>();
   const [busy, setBusy] = useState(false);
@@ -423,7 +426,7 @@ function AnswerForm({ task, onDone }: { task: TaskDetail; onDone: (said: string)
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const body = readRequest(new FormData(event.currentTarget), task.task_type);
+    const body = readRequest(new FormData(event.currentTarget));
     setBusy(true);
     setError(undefined);
     try {
@@ -432,7 +435,7 @@ function AnswerForm({ task, onDone }: { task: TaskDetail; onDone: (said: string)
       onDone(
         answered.open_questions.length
           ? `还缺:${answered.open_questions.map(questionText).join(';')}`
-          : '已回答,合约定下来了,任务开始运行。',
+          : '已回答,合约定下来了,研究开始运行。',
       );
     } catch (failure) {
       setError(failure);
@@ -442,7 +445,8 @@ function AnswerForm({ task, onDone }: { task: TaskDetail; onDone: (said: string)
   };
 
   return (
-    <form ref={form} className="stack" onSubmit={submit}>
+    <form ref={form} className="stack" onSubmit={submit} aria-labelledby={headingId}>
+      <h3 id={headingId}>回答任务的问题</h3>
       <p>任务在定合约时停下来问你:</p>
       <ul>
         {task.open_questions.map((q) => (
@@ -451,12 +455,12 @@ function AnswerForm({ task, onDone }: { task: TaskDetail; onDone: (said: string)
       </ul>
       <p className="hint">
         回答时要把整份请求再交一次,补上缺的那项。
-        {initial ? '下面填的是你建任务时写的内容。' : '这个任务不是在这个浏览器里建的,请把目标也写上。'}
+        {initial ? '下面填的是你建任务时写的内容。' : '这个任务不是在这个浏览器里建的,请把研究目标也写上。'}
       </p>
-      <RequestFields type={task.task_type} initial={initial} questions={task.open_questions} />
+      <RequestFields initial={initial} questions={task.open_questions} />
       <div className="buttons">
         <button type="submit" className="primary" disabled={busy}>
-          {busy ? '提交中…' : '回答'}
+          {busy ? '提交中…' : '提交回答'}
         </button>
       </div>
       <ErrorNote error={error} />
@@ -464,7 +468,7 @@ function AnswerForm({ task, onDone }: { task: TaskDetail; onDone: (said: string)
   );
 }
 
-/** For the person a handed-off task waits for: settle what the system could not, then hand it back. */
+/** For the person a handed-off research task waits for: hand it back to the agent. */
 function HandBack({
   task,
   onDone,
@@ -474,81 +478,21 @@ function HandBack({
   onDone: (said: string) => void;
   onFailed: (failure: unknown) => void;
 }) {
-  const pending = task.handoff?.pending_actions ?? [];
   const [busy, setBusy] = useState(false);
-  const [outcome, setOutcome] = useState<'sent' | 'not_sent'>('sent');
-
   const handBack = async () => {
     setBusy(true);
     try {
       await api.handBack(task.id);
-      onDone('已交回,任务重新运行。');
+      onDone('已交回,研究重新运行。');
     } catch (failure) {
       onFailed(failure);
     } finally {
       setBusy(false);
     }
   };
-
-  const resolve = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const data = new FormData(event.currentTarget);
-    setBusy(true);
-    try {
-      await api.resolve(task.id, {
-        idempotency_key: String(data.get('key')),
-        outcome,
-        receipt_id: outcome === 'sent' ? String(data.get('receipt') || '') || undefined : undefined,
-      });
-      onDone('已记下这个动作的结果。');
-    } catch (failure) {
-      onFailed(failure);
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
     <div className="stack">
-      <p>任务转给了你。原因:{task.handoff?.trigger_reason ?? task.state_detail ?? '没有记下'}。</p>
-      {pending.length > 0 && (
-        <form className="stack card" onSubmit={resolve}>
-          <h3>记下一个系统查不清的动作</h3>
-          <p className="hint">动作发出去了,但券商那边的记录对不上。查明之后在这里记下;交付前系统仍会自己向券商核对。</p>
-          <label>
-            动作
-            <select name="key" required>
-              {pending.map((key) => (
-                <option key={key} value={key}>
-                  {key}
-                </option>
-              ))}
-            </select>
-          </label>
-          <fieldset>
-            <legend>实际怎样了</legend>
-            <label>
-              <input type="radio" name="outcome" checked={outcome === 'sent'} onChange={() => setOutcome('sent')} />
-              发出去了
-            </label>
-            <label>
-              <input type="radio" name="outcome" checked={outcome === 'not_sent'} onChange={() => setOutcome('not_sent')} />
-              没发出去(它用过的批准会退回,交回后用同一个幂等键重发)
-            </label>
-          </fieldset>
-          {outcome === 'sent' && (
-            <label>
-              券商回执号
-              <input name="receipt" />
-            </label>
-          )}
-          <div className="buttons">
-            <button type="submit" disabled={busy}>
-              记下
-            </button>
-          </div>
-        </form>
-      )}
+      <p>研究转给了你。原因:{task.handoff?.trigger_reason ?? task.state_detail ?? '没有记下'}。</p>
       <div className="buttons">
         <button type="button" className="primary" onClick={handBack} disabled={busy}>
           交回 Agent

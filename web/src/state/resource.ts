@@ -1,4 +1,7 @@
 import { type DependencyList, useCallback, useEffect, useRef, useState } from 'react';
+
+/** Changes heard within this long of each other load the data once. */
+const SETTLE_MS = 150;
 import { type Heard, useChanges } from './changes.ts';
 
 export interface Resource<T> {
@@ -47,8 +50,14 @@ export function useResource<T>(
     // The caller names in `deps` what makes it load anew.
   }, [...deps, round]);
 
+  // A task moving on announces several changes in a burst: load once after they settle
+  // (Modern Web Guidance, performance: debounce rapid events).
+  const settle = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(settle.current), []);
   useChanges((heard) => {
-    if (when && (heard.type === 'resync' || when(heard))) reload();
+    if (!when || !(heard.type === 'resync' || when(heard))) return;
+    window.clearTimeout(settle.current);
+    settle.current = window.setTimeout(reload, SETTLE_MS);
   });
 
   return { data, error, loading, reload };

@@ -1,10 +1,4 @@
-import {
-  type ReactNode,
-  type RefObject,
-  useEffect,
-  useId,
-  useRef,
-} from 'react';
+import { Fragment, type ReactNode, type RefObject, useEffect, useId, useRef } from 'react';
 import type { StateCode } from '../api/types.ts';
 import { fromNow, localTime } from '../format.ts';
 import { explain } from '../labels.ts';
@@ -75,35 +69,30 @@ export function TableRegion({ caption, children }: { caption: ReactNode; childre
  * A modal dialog: the native <dialog> opened with showModal(), so the browser gives it focus
  * containment, an inert page, Esc and the back gesture, and returns focus to whatever opened
  * it (Modern Web Guidance, dialog). Its title is the level-1 heading of the dialog.
+ *
+ * `round` opens it: each new number opens it again with fresh content, and 0 closes it. The
+ * browser closes it by itself too (Esc, a `formmethod="dialog"` button); that needs no word
+ * back, so opening never waits on the close event, which the browser sends later.
  */
-export function Modal({
-  open,
-  title,
-  onClose,
-  children,
-}: {
-  open: boolean;
-  title: string;
-  onClose: () => void;
-  children: ReactNode;
-}) {
+export function Modal({ round, title, children }: { round: number; title: string; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   useEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
-    if (open && !dialog.open) {
-      dialog.showModal();
+    if (round > 0) {
+      if (!dialog.open) dialog.showModal();
       // React does not write `autofocus` into the page, so the dialog's own focusing steps
       // cannot see it: the control marked `data-autofocus` is focused here instead.
       dialog.querySelector<HTMLElement>('[data-autofocus]')?.focus();
+    } else if (dialog.open) {
+      dialog.close();
     }
-    if (!open && dialog.open) dialog.close();
-  }, [open]);
+  }, [round]);
   return (
-    <dialog ref={ref} className="modal" aria-labelledby={titleId} onClose={onClose}>
+    <dialog ref={ref} className="modal" aria-labelledby={titleId}>
       <h1 id={titleId}>{title}</h1>
-      {open && children}
+      {round > 0 && <Fragment key={round}>{children}</Fragment>}
     </dialog>
   );
 }
@@ -113,21 +102,25 @@ export interface FieldProps {
   'data-error': string;
   'aria-describedby'?: string;
   'aria-invalid': 'false';
+  required: boolean;
 }
 
 /**
  * A labelled form control with an optional hint and the message shown once the control is
- * `:user-invalid`, that is after the person has interacted with it.
+ * `:user-invalid`, that is after the person has interacted with it. A required field says so
+ * in its label as well as with `required` (Modern Web Guidance, forms).
  */
 export function Field({
   label,
   hint,
   error,
+  required = false,
   children,
 }: {
   label: string;
   hint?: ReactNode;
   error: string;
+  required?: boolean;
   children: (props: FieldProps) => ReactNode;
 }) {
   const id = useId();
@@ -135,7 +128,10 @@ export function Field({
   const errorId = `${id}-error`;
   return (
     <div className="field">
-      <label htmlFor={id}>{label}</label>
+      <label htmlFor={id}>
+        {label}
+        {required && <span className="required">(必填)</span>}
+      </label>
       {hint && (
         <p id={hintId} className="hint">
           {hint}
@@ -146,6 +142,7 @@ export function Field({
         'data-error': errorId,
         'aria-describedby': hint ? hintId : undefined,
         'aria-invalid': 'false',
+        required,
       })}
       <p id={errorId} className="field-error">
         <span aria-hidden="true">⚠ </span>
@@ -175,6 +172,18 @@ export function useFieldChecks(form: RefObject<HTMLFormElement | null>): void {
   useEffect(() => {
     const element = form.current;
     if (!element) return;
+    // The browser's own message for an invalid field is in its language, not the page's:
+    // give it the field's message instead (ValidityState and setCustomValidity).
+    const explain = (control: Control) => {
+      control.setCustomValidity('');
+      if (control.validity.valid) return;
+      const errorId = control.dataset.error;
+      const message = errorId && document.getElementById(errorId)?.textContent?.replace('⚠', '').trim();
+      if (message) control.setCustomValidity(message);
+    };
+    for (const control of element.elements) {
+      if (isControl(control)) explain(control);
+    }
     const sync = (control: Control, speak: boolean) => {
       const shown = control.matches(':user-invalid');
       const was = control.getAttribute('aria-invalid') === 'true';
@@ -194,15 +203,22 @@ export function useFieldChecks(form: RefObject<HTMLFormElement | null>): void {
       }
     };
     const onLeave = (event: Event) => {
-      if (isControl(event.target)) sync(event.target, true);
+      if (!isControl(event.target)) return;
+      explain(event.target);
+      sync(event.target, true);
     };
     const onEdit = (event: Event) => {
-      if (isControl(event.target)) sync(event.target, false);
+      if (!isControl(event.target)) return;
+      explain(event.target);
+      sync(event.target, false);
     };
     // After a failed submit the browser marks the fields and moves focus to the first one,
     // which then reads its own message: no announcement on top.
     const onInvalid = (event: Event) => {
-      if (isControl(event.target)) queueMicrotask(() => sync(event.target as Control, false));
+      if (!isControl(event.target)) return;
+      explain(event.target);
+      const control = event.target;
+      queueMicrotask(() => sync(control, false));
     };
     element.addEventListener('blur', onLeave, true);
     element.addEventListener('change', onLeave);

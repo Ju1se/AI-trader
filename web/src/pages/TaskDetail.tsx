@@ -1,24 +1,22 @@
 import { api } from '../api/client.ts';
-import type { Heard } from '../state/changes.ts';
 import type { TaskDetail, TaskType } from '../api/types.ts';
-import { ApprovalCard } from '../components/Approval.tsx';
-import { Committee } from '../components/Committee.tsx';
-import { ReportView } from '../components/Report.tsx';
+import {
+  EvidencePart,
+  FunnelPart,
+  GapsPart,
+  PitfallsPart,
+  ScopePart,
+  SimplerPart,
+  SplitPart,
+  SynthesisPart,
+} from '../components/Research.tsx';
 import { TaskActions } from '../components/TaskActions.tsx';
 import { ErrorNote, Facts, Spinner, StateBadge, TableRegion, When } from '../components/ui.tsx';
-import { byWeight, duration, localTime, percentFromBps, usd, usdFromCents } from '../format.ts';
-import {
-  completenessName,
-  criterionName,
-  eventName,
-  gapText,
-  planStatusName,
-  roleName,
-  taskTypeName,
-  timeoutName,
-  toolName,
-} from '../labels.ts';
-import { PAGE_HEADING } from '../router.tsx';
+import { duration, localTime, usd, usdFromCents } from '../format.ts';
+import { completenessName, eventName, gapText, planStatusName, roleName, timeoutName, toolName } from '../labels.ts';
+import { RESEARCH, SPECIALISTS, specialistMatrix } from '../research.ts';
+import { Link, PAGE_HEADING, useTitle } from '../router.tsx';
+import type { Heard } from '../state/changes.ts';
 import { useUser } from '../state/identity.ts';
 import { useResource } from '../state/resource.ts';
 import { useServer } from '../state/server.tsx';
@@ -26,11 +24,10 @@ import { useServer } from '../state/server.tsx';
 function Usage({ task, type }: { task: TaskDetail; type: TaskType | undefined }) {
   const u = task.usage;
   const limits = type?.budget_limits;
-  const extra = (n: number, unit = '') => (n ? `(另加 ${n}${unit})` : '');
   return (
     <Facts
       items={[
-        ['轮数', `${u.turns}${limits ? ` / ${limits.max_turns}` : ''}${extra(u.granted_turns)}`],
+        ['轮数', `${u.turns}${limits ? ` / ${limits.max_turns}` : ''}${u.granted_turns ? `(另加 ${u.granted_turns})` : ''}`],
         [
           '花费',
           `${usd(u.spend_usd)}${limits ? ` / ${usdFromCents(limits.max_spend)}` : ''}${u.granted_spend_usd ? `(另加 ${usd(u.granted_spend_usd)})` : ''}`,
@@ -43,42 +40,56 @@ function Usage({ task, type }: { task: TaskDetail; type: TaskType | undefined })
   );
 }
 
-const SECTIONS: [string, string][] = [
-  ['next', '下一步'],
-  ['report', '研究报告'],
-  ['committee', '委员会'],
-  ['delivery', '交付'],
-  ['contract', '合约'],
-  ['plan', '计划'],
-  ['approvals', '批准'],
-  ['timeline', '时间线'],
-  ['actions', '动作'],
+/** The sections of a research task's page, for the in-page navigation. */
+const SECTIONS: [string, string, boolean][] = [
+  ['next', '下一步', false],
+  ['funnel', '漏斗', true],
+  ['scope', '① 范围', true],
+  ['split', '② 分工', true],
+  ['evidence', '③ 证据', true],
+  ['synthesis', '④ 综合', true],
+  ['gaps', '⑤ 缺口', true],
+  ['simpler', '检验', true],
+  ['pitfalls', '陷阱', true],
+  ['delivery', '交付', false],
+  ['plan', '计划', false],
+  ['timeline', '时间线', false],
 ];
 
 export function TaskDetailPage({ id }: { id: string }) {
   const user = useUser();
-  const { taskTypes, admins } = useServer();
+  const { taskTypes } = useServer();
   const mine = (heard: Heard) => heard.type !== 'resync' && heard.task_id === id;
   const task = useResource((signal) => api.task(id, signal), [id], mine);
   const events = useResource((signal) => api.events(id, signal), [id], mine);
   const evaluations = useResource((signal) => api.evaluations(id, signal), [id], mine);
-  const actions = useResource((signal) => api.actions(id, signal), [id], mine);
   const reload = () => {
     task.reload();
     events.reload();
     evaluations.reload();
-    actions.reload();
   };
 
   const t = task.data;
+  useTitle(`研究 ${id}`);
   const type = t && taskTypes.find((candidate) => candidate.task_type === t.task_type);
   const report = t?.delivery?.report;
+  const scored = evaluations.data ?? [];
+  const agents = report ? specialistMatrix(report, scored).agents : [...SPECIALISTS];
+  const research = t?.task_type === RESEARCH;
 
   return (
     <article className="page" aria-labelledby={PAGE_HEADING}>
       <header className="page-head">
+        <nav aria-label="位置" className="crumbs">
+          <ol>
+            <li>
+              <Link to="/">研究任务</Link>
+            </li>
+            <li aria-current="page">{id}</li>
+          </ol>
+        </nav>
         <h1 id={PAGE_HEADING} tabIndex={-1}>
-          {t ? `${taskTypeName(t.task_type)}任务` : '任务'} <code>{id}</code>
+          研究 <code>{id}</code>
         </h1>
         {t && (
           <div className="head-line">
@@ -94,27 +105,27 @@ export function TaskDetailPage({ id }: { id: string }) {
             {task.loading && <Spinner label="正在读取" />}
           </div>
         )}
-        {t?.state_detail && <p className="muted">状态说明:<code>{t.state_detail}</code></p>}
-        {t?.contract && (
-          <p className="goal">
-            <span className="muted">目标:</span>
-            {t.contract.goal}
-            <span className="muted"> · 研究日期 </span>
-            {t.contract.as_of_date}
-            <span className="muted"> · 发起人 </span>
-            {t.requester}
+        {t?.state_detail && (
+          <p className="muted">
+            状态说明:<code>{t.state_detail}</code>
           </p>
         )}
       </header>
 
       <ErrorNote error={task.error} />
-      {!t && !task.error && <Spinner label="正在读取任务" />}
+      {!t && !task.error && <Spinner label="正在读取研究" />}
 
-      {t && (
+      {t && !research && (
+        <p className="note">
+          这是一个{t.task_type === 'value_committee_rebalance' ? '调仓' : t.task_type}任务。工作台现在只做投研,交易相关的任务请用接口或命令行查看。
+        </p>
+      )}
+
+      {t && research && (
         <>
           <nav aria-label="本页" className="toc">
             <ul>
-              {SECTIONS.filter(([anchor]) => anchor !== 'report' || report).map(([anchor, name]) => (
+              {SECTIONS.filter(([, , needsReport]) => !needsReport || report).map(([anchor, name]) => (
                 <li key={anchor}>
                   <a href={`#${anchor}`}>{name}</a>
                 </li>
@@ -122,8 +133,8 @@ export function TaskDetailPage({ id }: { id: string }) {
             </ul>
           </nav>
 
-          <section id="next" aria-labelledby="next-heading" className="panel emphasis">
-            <h2 id="next-heading">下一步</h2>
+          <section id="next" className="panel emphasis">
+            <h2>下一步</h2>
             <TaskActions task={t} user={user} onChanged={reload} />
             <details>
               <summary>用量和上限</summary>
@@ -136,93 +147,45 @@ export function TaskDetailPage({ id }: { id: string }) {
             </details>
           </section>
 
-          {report && (
-            <section id="report" aria-labelledby="report-heading" className="panel">
-              <h2 id="report-heading">研究报告</h2>
-              <ReportView report={report} />
-            </section>
+          {!report && (
+            <p className="empty">研究报告在任务交付之后出现。{t.state === 'RUNNING' && '研究正在进行。'}</p>
           )}
 
-          <section id="committee" aria-labelledby="committee-heading" className="panel">
-            <h2 id="committee-heading">委员会和专家的证据</h2>
-            <ErrorNote error={evaluations.error} />
-            {evaluations.data && <Committee evaluations={evaluations.data} />}
-          </section>
+          {report && (
+            <>
+              <ErrorNote error={evaluations.error} />
+              <FunnelPart report={report} evaluations={scored} />
+              <ScopePart report={report} delivery={t.delivery} markets={t.markets} goal={t.contract?.goal} />
+              <SplitPart agents={agents} report={report} type={type} />
+              <EvidencePart task={id} report={report} evaluations={scored} />
+              <SynthesisPart report={report} delivery={t.delivery} />
+              <GapsPart task={id} report={report} evaluations={scored} />
+              <SimplerPart report={report} evaluations={scored} />
+              <PitfallsPart assumptions={t.contract?.assumptions ?? t.delivery?.assumptions ?? []} delivery={t.delivery} />
+            </>
+          )}
 
-          <section id="delivery" aria-labelledby="delivery-heading" className="panel">
-            <h2 id="delivery-heading">交付</h2>
+          <section id="delivery" className="panel">
+            <h2>交付</h2>
             {!t.delivery ? (
               <p className="muted">还没有交付。</p>
-            ) : (
-              <div className="stack">
-                <Facts
-                  items={[
-                    ['完整程度', completenessName(t.delivery.completeness)],
-                    ['总花费', usdFromCents(t.delivery.total_spend)],
-                    ['之后交给', t.delivery.next_owner],
-                    ...(t.delivery.draft_id ? ([['草稿', t.delivery.draft_id]] as [string, string][]) : []),
-                  ]}
-                />
-                <h3>验收标准</h3>
-                <ul className="checks">
-                  {Object.entries(t.delivery.criteria_results).map(([criterion, passed]) => (
-                    <li key={criterion} className={passed ? 'ok' : 'bad'}>
-                      <span aria-hidden="true">{passed ? '✓ ' : '✕ '}</span>
-                      {criterionName(criterion)}
-                      <span className="visually-hidden">{passed ? ':通过' : ':没通过'}</span>
-                    </li>
-                  ))}
-                </ul>
-                {t.delivery.gaps.length > 0 && (
-                  <>
-                    <h3>缺口</h3>
-                    <ul>
-                      {t.delivery.gaps.map((gap) => (
-                        <li key={gap}>{gapText(gap)}</li>
-                      ))}
-                    </ul>
-                  </>
-                )}
-                {Object.keys(t.delivery.weights).length > 0 && (
-                  <Weights weights={t.delivery.weights} caption="交付的权重" />
-                )}
-                {t.delivery.assumptions.length > 0 && (
-                  <>
-                    <h3>假设</h3>
-                    <ul>
-                      {t.delivery.assumptions.map((text) => (
-                        <li key={text}>{text}</li>
-                      ))}
-                    </ul>
-                  </>
-                )}
-              </div>
-            )}
-            {t.draft && !t.delivery && <Weights weights={t.draft.weights} caption={`草稿 ${t.draft.draft_id} 的权重`} />}
-          </section>
-
-          <section id="contract" aria-labelledby="contract-heading" className="panel">
-            <h2 id="contract-heading">合约</h2>
-            {!t.contract ? (
-              <p className="muted">合约还没定下来。</p>
             ) : (
               <>
                 <Facts
                   items={[
-                    ['目标', t.contract.goal],
-                    ['研究日期', t.contract.as_of_date],
-                    ['市场', t.contract.universe_markets.join('、')],
-                    ['资金', usdFromCents(t.contract.portfolio_capital)],
-                    ['最多几只', String(t.contract.max_positions)],
-                    ['验收标准', t.contract.done_checks.map(criterionName).join(';')],
+                    ['完整程度', completenessName(t.delivery.completeness)],
+                    ['这次研究的花费', usdFromCents(t.delivery.total_spend)],
+                    ['之后交给', t.delivery.next_owner],
+                    ['最多选几只', t.contract ? String(t.contract.max_positions) : '—'],
+                    ['资金', t.contract ? usdFromCents(t.contract.portfolio_capital) : '—'],
                   ]}
                 />
-                {t.contract.assumptions.length > 0 && (
+                {t.delivery.gaps.length > 0 && (
                   <>
-                    <h3>数据声明的假设</h3>
+                    <h3>交付清单里的缺口</h3>
                     <ul>
-                      {t.contract.assumptions.map((text) => (
-                        <li key={text}>{text}</li>
+                      {t.delivery.gaps.map((gap) => (
+                        <li key={gap}>{gapText(gap)}</li>
                       ))}
                     </ul>
                   </>
@@ -231,10 +194,10 @@ export function TaskDetailPage({ id }: { id: string }) {
             )}
           </section>
 
-          <section id="plan" aria-labelledby="plan-heading" className="panel">
-            <h2 id="plan-heading">计划{t.plan && <span className="muted">(第 {t.plan.version} 版)</span>}</h2>
+          <section id="plan" className="panel">
+            <h2>计划{t.plan && <span className="muted">(第 {t.plan.version} 版)</span>}</h2>
             {!t.plan ? (
-              <p className="muted">还没有计划。</p>
+              <p className="muted">还没有计划:合约定下来之后才有。</p>
             ) : (
               <ol className="plan">
                 {t.plan.steps.map((step) => (
@@ -242,48 +205,14 @@ export function TaskDetailPage({ id }: { id: string }) {
                     <strong>{toolName(step.tool)}</strong>
                     <span className="tag">{planStatusName(step.status)}</span>
                     {step.depends_on.length > 0 && <span className="muted">在 {step.depends_on.join('、')} 之后</span>}
-                    {step.skippable && <span className="muted">可以跳过</span>}
                   </li>
                 ))}
               </ol>
             )}
           </section>
 
-          <section id="approvals" aria-labelledby="approvals-heading" className="panel">
-            <h2 id="approvals-heading">批准</h2>
-            {t.approvals.length === 0 ? (
-              <p className="muted">这个任务没有要批准的动作。</p>
-            ) : (
-              <div className="cards">
-                {t.approvals.map((approval) => (
-                  <ApprovalCard
-                    key={approval.id}
-                    approval={approval}
-                    canDecide={approval.requester !== user && admins[t.task_type] !== user}
-                    showTask={false}
-                    onDone={reload}
-                  />
-                ))}
-              </div>
-            )}
-          </section>
-
-          {t.handoff && (
-            <section aria-labelledby="handoff-heading" className="panel">
-              <h2 id="handoff-heading">交接包</h2>
-              <Facts
-                items={[
-                  ['原因', t.handoff.trigger_reason],
-                  ['原始请求', t.handoff.original_request],
-                  ['已完成的动作', t.handoff.completed_actions.join(';') || '无'],
-                  ['未完成的动作', t.handoff.pending_actions.join(';') || '无'],
-                ]}
-              />
-            </section>
-          )}
-
-          <section id="timeline" aria-labelledby="timeline-heading" className="panel">
-            <h2 id="timeline-heading">时间线</h2>
+          <section id="timeline" className="panel deferred">
+            <h2>时间线</h2>
             <ErrorNote error={events.error} />
             {events.data && (
               <TableRegion caption={`审计记录,共 ${events.data.length} 条,只追加`}>
@@ -298,59 +227,35 @@ export function TaskDetailPage({ id }: { id: string }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {events.data.map((e) => (
-                    <tr key={e.seq}>
-                      <th scope="row" className="num">{e.seq}</th>
-                      <td data-label="时间">
-                        <time dateTime={e.at}>{localTime(e.at)}</time>
-                      </td>
-                      <td data-label="事件">{eventName(e.kind)}</td>
-                      <td data-label="谁">{e.actor}</td>
-                      <td data-label="状态">
-                        {e.from_state && e.from_state !== e.to_state ? `${e.from_state} → ${e.to_state}` : (e.to_state ?? '')}
-                      </td>
-                      <td data-label="详情" className="detail">
-                        {e.detail.length > 160 ? (
-                          <details>
-                            <summary>{e.detail.slice(0, 120)}…</summary>
-                            <p className="pre">{e.detail}</p>
-                          </details>
-                        ) : (
-                          e.detail
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </TableRegion>
-            )}
-          </section>
-
-          <section id="actions" aria-labelledby="actions-heading" className="panel">
-            <h2 id="actions-heading">动作</h2>
-            <ErrorNote error={actions.error} />
-            {actions.data && actions.data.length === 0 && <p className="muted">还没有发出的动作。</p>}
-            {actions.data && actions.data.length > 0 && (
-              <TableRegion caption="过闸门的动作(读也算)">
-                <thead>
-                  <tr>
-                    <th scope="col">工具</th>
-                    <th scope="col">对象</th>
-                    <th scope="col">状态</th>
-                    <th scope="col">回执</th>
-                    <th scope="col">回读核对</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {actions.data.map((a) => (
-                    <tr key={a.idempotency_key}>
-                      <th scope="row">{toolName(a.tool_name)}</th>
-                      <td data-label="对象">{a.target}</td>
-                      <td data-label="状态">{a.status}</td>
-                      <td data-label="回执">{a.backend_receipt_id ?? '—'}</td>
-                      <td data-label="回读核对">{a.readback_verified ? '通过' : '没有'}</td>
-                    </tr>
-                  ))}
+                  {events.data.map((e) => {
+                    // A model's words and what it was told are English; codes are too.
+                    const english = e.kind.startsWith('agent.') || /^[\x20-\x7e]*$/.test(e.detail);
+                    return (
+                      <tr key={e.seq}>
+                        <th scope="row" className="num">
+                          {e.seq}
+                        </th>
+                        <td data-label="时间">
+                          <time dateTime={e.at}>{localTime(e.at)}</time>
+                        </td>
+                        <td data-label="事件">{eventName(e.kind)}</td>
+                        <td data-label="谁">{e.actor}</td>
+                        <td data-label="状态">
+                          {e.from_state && e.from_state !== e.to_state ? `${e.from_state} → ${e.to_state}` : (e.to_state ?? '')}
+                        </td>
+                        <td data-label="详情" className="detail" lang={english ? 'en' : undefined}>
+                          {e.detail.length > 160 ? (
+                            <details>
+                              <summary>{e.detail.slice(0, 120)}…</summary>
+                              <p className="pre">{e.detail}</p>
+                            </details>
+                          ) : (
+                            e.detail
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </TableRegion>
             )}
@@ -358,28 +263,5 @@ export function TaskDetailPage({ id }: { id: string }) {
         </>
       )}
     </article>
-  );
-}
-
-function Weights({ weights, caption }: { weights: Record<string, number>; caption: string }) {
-  return (
-    <TableRegion caption={caption}>
-      <thead>
-        <tr>
-          <th scope="col">股票</th>
-          <th scope="col">权重</th>
-        </tr>
-      </thead>
-      <tbody>
-        {byWeight(weights).map(([ticker, bps]) => (
-          <tr key={ticker}>
-            <th scope="row">{ticker}</th>
-            <td data-label="权重" className="num">
-              {percentFromBps(bps)}
-            </td>
-          </tr>
-        ))}
-      </tbody>
-    </TableRegion>
   );
 }

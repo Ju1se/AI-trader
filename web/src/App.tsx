@@ -1,15 +1,21 @@
-import { useId } from 'react';
+import { Suspense, lazy, useId } from 'react';
 import { attachAnnouncer } from './components/announcer.ts';
+import { Spinner } from './components/ui.tsx';
 import { inboxOf, waiting } from './inbox.ts';
-import { Link, PAGE_HEADING, useRoute } from './router.tsx';
+import { explain } from './labels.ts';
+import { InboxPage, useInboxData } from './pages/Inbox.tsx';
+import { Link, PAGE_HEADING, useRoute, useTitle } from './router.tsx';
 import { useLive } from './state/changes.ts';
 import { PEOPLE, setUser, useUser } from './state/identity.ts';
 import { ServerProvider, useServer } from './state/server.tsx';
-import { InboxPage, useInboxData } from './pages/Inbox.tsx';
-import { NewTaskPage } from './pages/NewTask.tsx';
-import { TaskDetailPage } from './pages/TaskDetail.tsx';
-import { TaskListPage } from './pages/TaskList.tsx';
-import { explain } from './labels.ts';
+
+// Each page is its own chunk, loaded when first shown (Modern Web Guidance, performance:
+// split routes with dynamic imports). The inbox stays in the main chunk: the header counts
+// what waits in it on every page.
+const TaskListPage = lazy(() => import('./pages/TaskList.tsx').then((m) => ({ default: m.TaskListPage })));
+const NewTaskPage = lazy(() => import('./pages/NewTask.tsx').then((m) => ({ default: m.NewTaskPage })));
+const TaskDetailPage = lazy(() => import('./pages/TaskDetail.tsx').then((m) => ({ default: m.TaskDetailPage })));
+const CompanyPage = lazy(() => import('./pages/Company.tsx').then((m) => ({ default: m.CompanyPage })));
 
 /** Who the workbench acts as. There is no sign-in yet: the server believes what this says. */
 function Identity() {
@@ -19,12 +25,7 @@ function Identity() {
   return (
     <div className="identity">
       <label htmlFor={id}>我是</label>
-      <select
-        id={id}
-        value={user}
-        onChange={(event) => setUser(event.target.value)}
-        aria-describedby={`${id}-hint`}
-      >
+      <select id={id} value={user} onChange={(event) => setUser(event.target.value)} aria-describedby={`${id}-hint`}>
         {people.map((p) => (
           <option key={p.id} value={p.id}>
             {p.role ? `${p.id}(${p.role})` : p.id}
@@ -56,7 +57,7 @@ function ServerLine() {
         {live ? '实时更新' : '实时更新断开,正在重连'}
       </span>
       <span>数据库 {health.database}</span>
-      <span>{health.model ? `模型 ${health.model}` : '没接模型:按固定规则推进'}</span>
+      <span>{health.model ? `模型 ${health.model}` : '没接模型:按固定规则研究'}</span>
       <span>{health.auto_advance ? '自动推进' : '手动推进'}</span>
     </p>
   );
@@ -68,14 +69,14 @@ function Navigation() {
   const { admins } = useServer();
   const data = useInboxData();
   const d = data.data;
-  const count = d ? waiting(inboxOf(user, d.tasks.items, d.approvals.items, d.memories.items, admins)) : 0;
-  const here = (page: string) => (route.page === page ? 'page' : undefined);
+  const count = d ? waiting(inboxOf(user, d.tasks.items, d.memories.items, admins)) : 0;
+  const here = (...pages: string[]) => (pages.includes(route.page) ? 'page' : undefined);
   return (
-    <nav aria-label="主导航" className="main-nav">
+    <nav aria-label="工作台" className="main-nav">
       <ul>
         <li>
-          <Link to="/" aria-current={here('tasks')}>
-            任务
+          <Link to="/" aria-current={here('tasks', 'task', 'company')}>
+            研究任务
           </Link>
         </li>
         <li>
@@ -91,11 +92,25 @@ function Navigation() {
         </li>
         <li>
           <Link to="/new" aria-current={here('new')}>
-            新建
+            新建研究
           </Link>
         </li>
       </ul>
     </nav>
+  );
+}
+
+function Missing() {
+  useTitle('没有这个页面');
+  return (
+    <article className="page" aria-labelledby={PAGE_HEADING}>
+      <h1 id={PAGE_HEADING} tabIndex={-1}>
+        没有这个页面
+      </h1>
+      <p>
+        <Link to="/">回到研究任务</Link>
+      </p>
+    </article>
   );
 }
 
@@ -108,19 +123,12 @@ function Page() {
       return <NewTaskPage />;
     case 'task':
       return <TaskDetailPage key={route.id} id={route.id} />;
+    case 'company':
+      return <CompanyPage key={`${route.id}/${route.ticker}`} id={route.id} ticker={route.ticker} />;
     case 'inbox':
       return <InboxPage />;
     case 'missing':
-      return (
-        <article className="page" aria-labelledby={PAGE_HEADING}>
-          <h1 id={PAGE_HEADING} tabIndex={-1}>
-            没有这个页面
-          </h1>
-          <p>
-            <Link to="/">回到任务列表</Link>
-          </p>
-        </article>
-      );
+      return <Missing />;
   }
 }
 
@@ -131,15 +139,19 @@ export function App() {
         跳到正文
       </a>
       <header className="topbar">
-        <Link to="/" className="brand">
-          AI 投研工作台
-        </Link>
-        <Navigation />
-        <Identity />
+        <div className="bar">
+          <Link to="/" className="brand">
+            AI 投研工作台
+          </Link>
+          <Navigation />
+          <Identity />
+        </div>
+        <ServerLine />
       </header>
-      <ServerLine />
       <main id="main" tabIndex={-1}>
-        <Page />
+        <Suspense fallback={<Spinner label="正在打开页面" />}>
+          <Page />
+        </Suspense>
       </main>
       <div ref={attachAnnouncer} className="visually-hidden" aria-live="polite" />
     </ServerProvider>

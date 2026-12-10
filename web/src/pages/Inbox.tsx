@@ -1,12 +1,11 @@
 import type { ReactNode } from 'react';
 import { api } from '../api/client.ts';
-import type { Approval, Memory, Page, Task } from '../api/types.ts';
-import { ApprovalCard } from '../components/Approval.tsx';
+import type { Memory, Page, Task } from '../api/types.ts';
 import { LessonCard } from '../components/Lesson.tsx';
 import { ErrorNote, Spinner, StateBadge, When } from '../components/ui.tsx';
 import { inboxOf } from '../inbox.ts';
-import { taskTypeName } from '../labels.ts';
-import { Link, PAGE_HEADING } from '../router.tsx';
+import { RESEARCH } from '../research.ts';
+import { Link, PAGE_HEADING, useTitle } from '../router.tsx';
 import { taskPath } from '../routes.ts';
 import { useUser } from '../state/identity.ts';
 import { type Resource, useResource } from '../state/resource.ts';
@@ -14,7 +13,6 @@ import { useServer } from '../state/server.tsx';
 
 export interface InboxData {
   tasks: Page<Task>;
-  approvals: Page<Approval>;
   memories: Page<Memory>;
 }
 
@@ -22,12 +20,11 @@ export interface InboxData {
 export function useInboxData(): Resource<InboxData> {
   return useResource(
     async (signal) => {
-      const [tasks, approvals, memories] = await Promise.all([
-        api.tasks({ limit: 200 }, signal),
-        api.approvals('PENDING', signal),
+      const [tasks, memories] = await Promise.all([
+        api.tasks({ task_type: RESEARCH, limit: 200 }, signal),
         api.memories('pending_review', signal),
       ]);
-      return { tasks, approvals, memories };
+      return { tasks, memories };
     },
     [],
     () => true,
@@ -36,7 +33,7 @@ export function useInboxData(): Resource<InboxData> {
 
 function Group({ id, title, count, children }: { id: string; title: string; count: number; children: ReactNode }) {
   return (
-    <section aria-labelledby={id} className="panel">
+    <section className="panel">
       <h2 id={id} tabIndex={-1}>
         {title} <span className="count">{count}</span>
       </h2>
@@ -48,8 +45,8 @@ function Group({ id, title, count, children }: { id: string; title: string; coun
 function TaskLine({ task, children }: { task: Task; children: ReactNode }) {
   return (
     <li>
-      <Link to={taskPath(task.id)}>{task.id}</Link> <span>{taskTypeName(task.task_type)}</span>{' '}
-      <StateBadge state={task.state} label={task.state_label} /> {children}
+      <Link to={taskPath(task.id)}>研究 {task.id}</Link> <StateBadge state={task.state} label={task.state_label} />{' '}
+      {children}
     </li>
   );
 }
@@ -58,8 +55,9 @@ export function InboxPage() {
   const user = useUser();
   const { admins } = useServer();
   const data = useInboxData();
+  useTitle('收件箱');
   const d = data.data;
-  const inbox = d && inboxOf(user, d.tasks.items, d.approvals.items, d.memories.items, admins);
+  const inbox = d && inboxOf(user, d.tasks.items, d.memories.items, admins);
   // A decided card leaves its group: the group's heading takes the focus it held.
   const decided = (heading: string) => () => {
     data.reload();
@@ -73,26 +71,18 @@ export function InboxPage() {
           收件箱
         </h1>
         <p className="muted">
-          以 <strong>{user}</strong> 的身份看:等你批准、回答、验收、处理和审核的事。换人在页面右上角。
+          以 <strong>{user}</strong> 的身份看:等你回答、验收、处理和审核的研究。换人在页面右上角。
         </p>
       </header>
       <ErrorNote error={data.error} />
       {!inbox && !data.error && <Spinner label="正在读取收件箱" />}
       {inbox && (
         <>
-          <Group id="approve-heading" title="等你批准" count={inbox.toApprove.length}>
-            <div className="cards">
-              {inbox.toApprove.map((approval) => (
-                <ApprovalCard key={approval.id} approval={approval} canDecide onDone={decided('approve-heading')} />
-              ))}
-            </div>
-          </Group>
-
           <Group id="answer-heading" title="等你回答或验收" count={inbox.toAnswer.length + inbox.toSettle.length}>
             <ul className="lines">
               {inbox.toAnswer.map((task) => (
                 <TaskLine key={task.id} task={task}>
-                  任务在问你问题
+                  研究在问你问题
                   {task.wait && (
                     <>
                       ,期限 <When iso={task.wait.deadline} />
@@ -102,7 +92,7 @@ export function InboxPage() {
               ))}
               {inbox.toSettle.map((task) => (
                 <TaskLine key={task.id} task={task}>
-                  已交付,等你验收
+                  报告已交付,等你验收
                   {task.wait && (
                     <>
                       ,到 <When iso={task.wait.deadline} /> 不处理按验收通过结案
@@ -130,7 +120,7 @@ export function InboxPage() {
 
           <Group id="review-heading" title="等你审核的经验" count={inbox.toReview.length}>
             <p className="hint">
-              任务验收完成时,系统按它自己的记录写下一条经验:用了几轮、交付的缺口、被闸门拒绝和被验收打回的类别和次数,不写公司名。通过的经验会作为背景给之后同类任务的模型看。
+              研究验收完成时,系统按任务自己的记录写下一条经验:用了几轮、交付的缺口、被闸门拒绝和被验收打回的类别和次数,不写公司名。通过的经验会作为背景给之后的研究任务的模型看。
             </p>
             <div className="cards">
               {inbox.toReview.map((memory) => (
@@ -139,21 +129,14 @@ export function InboxPage() {
             </div>
           </Group>
 
-          {(inbox.notTheirs.length > 0 || inbox.reviewedByOthers.length > 0) && (
+          {inbox.reviewedByOthers.length > 0 && (
             <details className="panel">
-              <summary>
-                要别人处理的({inbox.notTheirs.length + inbox.reviewedByOthers.length})
-              </summary>
+              <summary>要别人审核的({inbox.reviewedByOthers.length})</summary>
               <ul className="lines">
-                {inbox.notTheirs.map(({ approval, why }) => (
-                  <li key={approval.id}>
-                    <Link to={taskPath(approval.task_id)}>{approval.task_id}</Link> 的批准:{why},要别人批。
-                  </li>
-                ))}
                 {inbox.reviewedByOthers.map((memory) => (
                   <li key={memory.id}>
-                    经验 {memory.id}(来自 <Link to={taskPath(memory.source_task_id)}>{memory.source_task_id}</Link>
-                    ):来自你发起的任务,要别人审核。
+                    经验 {memory.id}(来自 <Link to={taskPath(memory.source_task_id)}>研究 {memory.source_task_id}</Link>
+                    ):来自你发起的研究,要别人审核。
                   </li>
                 ))}
               </ul>
@@ -161,9 +144,7 @@ export function InboxPage() {
           )}
         </>
       )}
-      {d && d.tasks.total > d.tasks.items.length && (
-        <p className="hint">只看了最新的 {d.tasks.items.length} 个任务。</p>
-      )}
+      {d && d.tasks.total > d.tasks.items.length && <p className="hint">只看了最新的 {d.tasks.items.length} 个研究。</p>}
     </article>
   );
 }

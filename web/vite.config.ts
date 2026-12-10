@@ -13,5 +13,15 @@ export default defineConfig({
     strictPort: true,
     proxy: { '/v1': api, '/health': api },
   },
-  build: { outDir: 'dist', emptyOutDir: true },
+  build: {
+    outDir: 'dist',
+    emptyOutDir: true,
+    rolldownOptions: {
+      output: {
+        // React and its DOM change far less often than the workbench: their own chunk keeps
+        // its cached copy across builds (Modern Web Guidance, performance: split vendors).
+        codeSplitting: { groups: [{ name: 'vendor', test: /node_modules/ }] },
+      },
+    },
+  },
 });

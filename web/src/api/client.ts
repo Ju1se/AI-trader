@@ -1,8 +1,6 @@
 import { currentUser } from '../state/identity.ts';
 import type {
   ActionRecord,
-  Approval,
-  ApprovalStatus,
   Evaluation,
   Health,
   Memory,
@@ -24,8 +22,8 @@ export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
 
-  constructor(status: number, code: string, message: string) {
-    super(message);
+  constructor(status: number, code: string, message: string, cause?: unknown) {
+    super(message, { cause });
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
@@ -61,15 +59,15 @@ async function request<T>(
     });
   } catch (error) {
     if (signal?.aborted) throw error;
-    throw new ApiError(0, 'network', String(error));
+    throw new ApiError(0, 'network', String(error), error);
   }
   const text = await response.text();
   let data: unknown = null;
   if (text) {
     try {
       data = JSON.parse(text);
-    } catch {
-      throw new ApiError(response.status, 'not_json', text.slice(0, 200));
+    } catch (error) {
+      throw new ApiError(response.status, 'not_json', text.slice(0, 200), error);
     }
   }
   if (!response.ok) {
@@ -90,11 +88,13 @@ export const api = {
   states: (signal?: AbortSignal) => request<StateRow[]>('GET', '/v1/meta/states', undefined, signal),
   taskTypes: (signal?: AbortSignal) =>
     request<TaskType[]>('GET', '/v1/task-types', undefined, signal),
-  scorecard: (signal?: AbortSignal) =>
-    request<Scorecard>('GET', '/v1/metrics/scorecard', undefined, signal),
+  /** The scorecard of one task type. */
+  scorecard: (taskType: string, signal?: AbortSignal) =>
+    request<Scorecard>('GET', withQuery('/v1/metrics/scorecard', { task_type: taskType }), undefined, signal),
 
+  /** Tasks of one type, newest first. */
   tasks: (
-    query: { state?: StateCode; requester?: string; limit?: number; offset?: number },
+    query: { task_type: string; state?: StateCode; requester?: string; limit?: number; offset?: number },
     signal?: AbortSignal,
   ) => request<Page<Task>>('GET', withQuery('/v1/tasks', query), undefined, signal),
   task: (id: string, signal?: AbortSignal) =>
@@ -127,24 +127,6 @@ export const api = {
       | { decision: 'grant'; extra_turns: number; extra_spend_usd: number; reason: string }
       | { decision: 'deliver' },
   ) => request<TaskDetail>('POST', `${task(id)}/limit`, body),
-  resolve: (
-    id: string,
-    body: { idempotency_key: string; outcome: 'sent' | 'not_sent'; receipt_id?: string },
-  ) => request<TaskDetail>('POST', `${task(id)}/resolve`, body),
-
-  approvals: (status: ApprovalStatus | undefined, signal?: AbortSignal) =>
-    request<Page<Approval>>(
-      'GET',
-      withQuery('/v1/approvals', { status, limit: 200 }),
-      undefined,
-      signal,
-    ),
-  decide: (id: string, decision: 'approve' | 'reject', reason: string) =>
-    request<Approval>('POST', `/v1/approvals/${encodeURIComponent(id)}/decision`, {
-      decision,
-      reason: reason || undefined,
-    }),
-
   memories: (status: MemoryStatus | undefined, signal?: AbortSignal) =>
     request<Page<Memory>>(
       'GET',
@@ -157,6 +139,4 @@ export const api = {
     body: { decision: 'approve' | 'reject'; note?: string; review_minutes: number },
   ) => request<Memory>('POST', `/v1/memories/${encodeURIComponent(id)}/review`, body),
 
-  /** Only with `trade serve --dev`. */
-  seed: () => request<unknown>('POST', '/v1/dev/seed'),
 };
