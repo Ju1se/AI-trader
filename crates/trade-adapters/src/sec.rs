@@ -465,8 +465,10 @@ pub struct Statement {
 /// Each item and the XBRL tags that may carry it, best first.
 #[rustfmt::skip]
 const TAGS: &[(&str, &[&str])] = &[
+    // The last is a utility's, all that Duke's FY2017 report tags its revenue under.
     ("revenue", &["RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet",
-                  "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueGoodsNet"]),
+                  "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueGoodsNet",
+                  "RegulatedAndUnregulatedOperatingRevenue"]),
     // Target, for one, tags its net earnings only as what is available to common holders.
     ("net_income", &["NetIncomeLoss", "ProfitLoss", "NetIncomeLossAvailableToCommonStockholdersBasic"]),
     ("cost_of_revenue", &["CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfGoodsSold",
@@ -484,7 +486,8 @@ const TAGS: &[(&str, &[&str])] = &[
                            "InterestPaidNet", "InterestPaid"]),
     ("sga", &["SellingGeneralAndAdministrativeExpense"]),
     ("income_tax", &["IncomeTaxExpenseBenefit"]),
-    ("total_assets", &["Assets"]),
+    // The two sides of a balance sheet are equal; Honeywell's 10-Qs of 2011 tag only this one.
+    ("total_assets", &["Assets", "LiabilitiesAndStockholdersEquity"]),
     ("equity", &["StockholdersEquity",
                  "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"]),
     ("cash", &["CashAndCashEquivalentsAtCarryingValue",
@@ -2588,6 +2591,43 @@ pub(crate) mod tests {
         );
         // The year the whole tag says nothing about still adds up its parts.
         assert_eq!(statement(&facts, &filings[0]).this["total_debt"], 5.0);
+    }
+
+    /// A balance sheet that tags only its other side gives the same total; a utility may tag
+    /// its revenue as a utility's alone. Neither is taken over a better tag.
+    #[test]
+    fn assets_and_revenue_have_a_last_resort() {
+        let mut facts = facts();
+        let tags = facts
+            .pointer_mut("/facts/us-gaap")
+            .and_then(Value::as_object_mut)
+            .unwrap();
+        let usd = |rows: Vec<Value>| json!({"units": {"USD": rows}});
+        tags.insert(
+            "LiabilitiesAndStockholdersEquity".into(),
+            usd(vec![fact("2023-12-31", 221.0, "A23", None)]),
+        );
+        tags.insert(
+            "RegulatedAndUnregulatedOperatingRevenue".into(),
+            usd(vec![year("2023-12-31", 119.0, "A23")]),
+        );
+        let filings = annual_filings(&[submissions()]);
+        let stated = statement(&facts, &filings[1]);
+        assert_eq!(
+            (stated.this["total_assets"], stated.this["revenue"]),
+            (220.0, 120.0)
+        );
+        let tags = facts
+            .pointer_mut("/facts/us-gaap")
+            .and_then(Value::as_object_mut)
+            .unwrap();
+        tags.remove("Assets");
+        tags.remove("Revenues");
+        let stated = statement(&facts, &filings[1]);
+        assert_eq!(
+            (stated.this["total_assets"], stated.this["revenue"]),
+            (221.0, 119.0)
+        );
     }
 
     /// Debt due within a year may have one tag for all of it, and `LongTermDebt` counts its
