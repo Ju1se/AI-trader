@@ -23,7 +23,7 @@
 
 | 规则 | 在哪里保证 | 怎么验证 |
 |---|---|---|
-| 研究和回测只看当天已经公开的数据 | `adapters/src/market.rs` 按提交日取年报、按日期取财务和价格;`trade data --as-of` 切掉那天之后的 | `snapshots_show_only_what_was_public_on_the_day`、`nothing_changes_when_the_future_is_cut_off`、`data_that_ends_in_the_past_holds_no_later_report` |
+| 研究和回测只看当天已经公开的数据 | `adapters/src/market.rs` 从 SEC 受理后的第一个收盘起取年报(`public_from`,见 8.35),按日期取财务和价格;`trade data --as-of` 切掉那天之后的 | `snapshots_show_only_what_was_public_on_the_day`、`a_report_counts_from_its_first_close`、`a_filing_counts_from_the_first_close_after_it_was_accepted`、`nothing_changes_when_the_future_is_cut_off`、`data_that_ends_in_the_past_holds_no_later_report` |
 | 模型和专家只提议,每次调用都过闸门 | `trade-gate` 的 `decide` 和 `run`;业务规则在 `server/src/tools.rs` | `refusals_follow_diagram_3a_in_order` 等四个表驱动测试 |
 | 写操作要别人批准确切内容,批准只用一次 | store 的批准表;`workflow.rs` 的 `decide_approval` | `approval_is_used_once_for_exactly_its_payload` |
 | 一个任务只下一次单;请求发出后出错,先对账再定 | `tools.rs`;`workflow.rs` 的 `reconcile`、`recover` | `orders_are_placed_once_per_task`、`a_lost_reply_after_a_fill_is_reconciled_without_a_second_order`、`a_restart_settles_what_a_crash_left_in_flight` |
@@ -164,8 +164,16 @@
 
 整理中发现、会改变结果、等用户定的(见 8.28):
 
-- Beneish M-score 用到了没标注项目的占位数,却能触发否决。
 - 关键词的否定规则在 "U.S." 这类缩写处断句,前面的否定词看不到。
+
+同一批里的 Beneish M-score 用占位数的问题,已经在方法考题里按标准答案改了,也量过(8.35)。
+
+方法考题里判为「缺」的(见 `docs/method-exam.md`):
+
+- 算信号和成交用同一个收盘价;回撤只按季末量;只和同池等权比,没有市场指数。
+- 股票池是今天的 50 家大公司;没有样本外;回测收益没按试验次数打折。
+- 单因子检验没有 Fama-MacBeth 和 IC 衰减。
+- 不查 NT 10-K 和更换审计师;ROIC 用统一的 21% 税率,`wacc` 只是股权成本。
 
 同一批里已经修了的三个:`trade data --refresh` 先删后取;`trade forward` 不沿用数据目录的构建参数、悄悄覆盖手改过的 `strategy.toml`(都见 8.29);模型主 Agent 的 `read_filings` 没走"只读最新一份官方年报"的规则(见 8.30)。
 
