@@ -7,7 +7,9 @@
       "excess_return": 0.126096,
       "gross_return": 0.103092,
       "left_universe": [],
+      "market_return": null,
       "max_adv_participation": 0.0133,
+      "month_ends": [],
       "net_return": 0.101592,
       "rank_ic": -0.2,
       "start": "2024-06-30",
@@ -24,16 +26,18 @@
     },
     {
       "benchmark_return": -0.056117,
-      "cost_drag": 0.0,
+      "cost_drag": 0.000032,
       "end": "2026-02-10",
-      "excess_return": 0.132067,
+      "excess_return": 0.132035,
       "gross_return": 0.07595,
       "left_universe": [],
-      "max_adv_participation": 0.0,
-      "net_return": 0.07595,
+      "market_return": null,
+      "max_adv_participation": 0.0003,
+      "month_ends": [],
+      "net_return": 0.075918,
       "rank_ic": 0.6,
       "start": "2025-06-30",
-      "turnover": 0.0,
+      "turnover": 0.0108,
       "vetoed_tickers": [
         "TRAP_CO",
         "DEBT_FAIL"
@@ -46,18 +50,20 @@
     },
     {
       "benchmark_return": -0.061193,
-      "cost_drag": 0.0,
+      "cost_drag": 0.00002,
       "end": "2026-05-01",
-      "excess_return": 0.124319,
+      "excess_return": 0.124299,
       "gross_return": 0.063126,
       "left_universe": [
         "DEBT_FAIL"
       ],
-      "max_adv_participation": 0.0,
-      "net_return": 0.063126,
+      "market_return": null,
+      "max_adv_participation": 0.0002,
+      "month_ends": [],
+      "net_return": 0.063106,
       "rank_ic": -0.3714,
       "start": "2026-02-10",
-      "turnover": 0.0,
+      "turnover": 0.0067,
       "vetoed_tickers": [
         "TRAP_CO",
         "DEBT_FAIL"
@@ -95,7 +101,7 @@
       "data": [
         "not_stated"
       ],
-      "engine": "15 bps one way on every trade; the mean excess return is zero at 3839.8 bps",
+      "engine": "15 bps one way on every trade; the mean excess return is zero at 3710 bps",
       "pitfall": "costs"
     },
     {
@@ -110,23 +116,30 @@
     "annualized_return": 0.1343,
     "annualized_volatility": null,
     "avg_rank_ic": 0.0095,
-    "avg_turnover": 0.1667,
+    "avg_turnover": 0.1725,
     "benchmark_cumulative_return": -0.1356,
-    "break_even_cost_bps": 3839.8,
-    "cumulative_return": 0.2601,
+    "break_even_cost_bps": 3710.0,
+    "calmar_ratio": null,
+    "cumulative_return": 0.26,
     "excess_interval_95": [
-      0.117411,
-      0.137577
+      0.117419,
+      0.137535
     ],
-    "excess_std_error": 0.002343,
+    "excess_std_error": 0.002337,
+    "halves": [],
+    "hit_rate": null,
+    "information_ratio": null,
     "insufficient_sample": true,
     "left_universe": 1,
+    "market": null,
     "max_adv_participation": 0.0133,
     "max_drawdown": null,
-    "mean_excess_return": 0.127494,
+    "mean_excess_return": 0.127477,
     "periods": 3,
     "rank_ic_std_error": 0.2994,
-    "sharpe_ratio": null,
+    "return_to_volatility": null,
+    "sortino_ratio": null,
+    "tracking_error": null,
     "years": 1.8344
   }
 }

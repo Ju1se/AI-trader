@@ -617,6 +617,10 @@ pub struct PitSecuritySnapshot {
     pub revenue_3y_ago: f64,
     pub gross_profit: f64,
     pub ebit: f64,
+    /// Depreciation and amortisation, as the cash-flow statement adds them back. Data built
+    /// before it was recorded gives 0, which leaves EBITDA at operating income.
+    #[serde(default)]
+    pub depreciation: f64,
     pub net_income: f64,
     pub interest_expense: f64,
     pub cfo: f64,
@@ -645,6 +649,14 @@ pub struct PitSecuritySnapshot {
     pub momentum_12_1: f64,
     pub is_halted: bool,
     pub is_st: bool,
+    /// The SEC's four-digit industry code, when the data has it: some measures hold only
+    /// for the industries they were estimated on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sic: Option<u32>,
+    /// Filings of the year before the date that say something went wrong with the
+    /// accounts, as `kind:date`: `late_filing`, `auditor_change` or `non_reliance`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filing_events: Vec<String>,
     /// Statement items the report does not state, by name ("gross_profit", "total_debt").
     /// The figure given for such an item is a placeholder: whatever rests on it is unknown
     /// for this security, to be left neutral and never ranked or vetoed on.

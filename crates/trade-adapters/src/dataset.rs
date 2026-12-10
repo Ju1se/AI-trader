@@ -2,13 +2,14 @@
 //! they were filed and from daily prices.
 //!
 //! The rules that keep anything from reaching a date before it was public:
-//! - a report counts from the day it was filed, and holds what that filing said: this
-//!   year's figures and last year's side by side, never a later restatement;
+//! - a report counts from the first close after the SEC accepted it (`public_from`), and
+//!   holds what that filing said: this year's figures and last year's side by side, never
+//!   a later restatement;
 //! - market value is on every price row: that day's close times the shares in the latest
 //!   report filed by then, both on today's share basis, so valuation moves with the price;
 //! - returns and momentum use the dividend-adjusted close, and nothing else does, because
 //!   that adjustment lowers old prices by dividends paid later;
-//! - a text counts from its report's filing day.
+//! - a text counts from its report's first close, as its figures do.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -17,7 +18,8 @@ use std::sync::{Mutex, PoisonError};
 use serde_json::{Value, json};
 
 use crate::sec::{
-    AnnualFiling, Hosts, Kept, SOURCE_10K, SecClient, Statement, annual_filings, statement,
+    AnnualFiling, FilingEvent, Hosts, Items, Kept, SOURCE_10K, SecClient, Statement,
+    annual_filings, filing_events, statement,
 };
 use crate::yahoo::{PriceHistory, fetch_prices};
 
@@ -58,6 +60,8 @@ pub struct Company {
     pub reports: Vec<Report>,
     /// What could not be fetched, such as a report's text.
     pub notes: Vec<String>,
+    /// Late-filing notices and 8-Ks about the auditor or restated accounts, oldest first.
+    pub events: Vec<FilingEvent>,
 }
 
 /// `market` is the market file; `run` says which dates to rebalance on and what every
@@ -273,6 +277,11 @@ impl Sources {
             prices,
             reports: Vec::new(),
             notes: Vec::new(),
+            // Nothing filed after the last day of data, as for the reports.
+            events: (filing_events(&pages).into_iter())
+                .chain(earlier.iter().flat_map(|(_, (_, old))| filing_events(old)))
+                .filter(|e| e.filed.as_str() <= until)
+                .collect(),
         };
         // A predecessor's reports count only for years before this registrant's first: after
         // a reorganization the old company may go on filing as a subsidiary, with other
@@ -419,7 +428,8 @@ fn beta(stock: &PriceHistory, benchmark: &PriceHistory, date: &str) -> f64 {
 /// One annual record, and what the price rows need from it.
 struct Record {
     row: Value,
-    filed: String,
+    /// The first day whose close may use it: see [`AnnualFiling::public_from`].
+    public: String,
     period: String,
     shares: f64,
     debt: f64,
@@ -496,6 +506,7 @@ fn record(
         None => or("interest_expense", 0.0),
     };
     let capex = this("capex").map_or_else(|| or("capex", 0.0), f64::abs);
+    let depreciation = this("depreciation").map_or_else(|| or("depreciation", 0.0), f64::abs);
     let current_assets = or("current_assets", total_assets * 0.4);
     let current_liabilities = or("current_liabilities", total_assets * 0.3);
     let retained_earnings = or("retained_earnings", 0.0);
@@ -520,59 +531,100 @@ fn record(
         ));
     }
     let market_cap = prices.close_on(&filing.filed) * shares;
-    let invested = equity + total_debt - cash;
-    let roic = ebit * (1.0 - TAX_RATE)
-        / (if invested > 0.0 {
-            invested
-        } else {
-            total_assets
-        });
-
-    // Beneish M-score, eight ratios; each is 1 (no change) when an item is not tagged.
-    let prev_revenue = last("revenue").unwrap_or(revenue);
-    let margin = (revenue != 0.0).then(|| gross_profit / revenue);
-    let prev_margin = last("gross_profit").map(|g| g / prev_revenue).or(margin);
-    let (ppe, prev_ppe) = (this("ppe"), last("ppe"));
-    let prev_assets = last("total_assets");
-    let wear = |dep: Option<f64>, ppe: Option<f64>| {
-        let (dep, ppe) = (dep?, ppe?);
-        (dep + ppe != 0.0).then(|| dep / (dep + ppe))
+    // The tax on operating profit: the rate the report shows (tax over income before it),
+    // else the federal rate of its year, 35% until 2017 and 21% after.
+    let tax_rate = match (this("income_tax"), this("pretax_income")) {
+        (Some(tax), Some(pretax)) if pretax > 0.0 => (tax / pretax).clamp(0.0, 0.5),
+        _ if filing.period.as_str() < "2018-01-01" => 0.35,
+        _ => TAX_RATE,
     };
+    // Return on the capital invested over the year: the mean of its two ends, where the
+    // report states last year's.
+    let invested = equity + total_debt - cash;
+    let invested_before = match (last("equity"), last("total_debt"), last("cash")) {
+        (Some(e), Some(d), Some(c)) if e + d - c > 0.0 => Some(e + d - c),
+        _ => None,
+    };
+    let capital = match (invested > 0.0, invested_before) {
+        (true, Some(before)) => 0.5 * (invested + before),
+        (true, None) => invested,
+        _ => total_assets,
+    };
+    let roic = ebit * (1.0 - tax_rate) / capital;
+    // The cost of capital: equity at its CAPM cost and debt at its interest after tax,
+    // weighted by market value and debt.
+    let cost_of_equity = (0.04 + 0.055 * beta(prices, benchmark, &filing.filed)).clamp(0.06, 0.12);
+    let cost_of_debt = interest
+        .filter(|_| total_debt > 0.0)
+        .map(|paid| (paid / total_debt).clamp(0.01, 0.12));
+    let wacc = match cost_of_debt {
+        Some(kd) if market_cap + total_debt > 0.0 => {
+            (market_cap * cost_of_equity + total_debt * kd * (1.0 - tax_rate))
+                / (market_cap + total_debt)
+        }
+        _ => cost_of_equity,
+    };
+
+    // Beneish M-score, eight ratios. Each compares this year with last year as the same
+    // report prints them, and is 1 (no change) when either year does not state what it
+    // needs: a placeholder is never put in, so a gross profit taken as all of revenue, or
+    // current assets taken as 40% of the total, moves no ratio.
+    let year_of = |items: &'_ Items| {
+        let get = |item: &str| items.get(item).copied();
+        let per_sale = move |item: &str| Some(get(item)? / get("revenue").filter(|r| *r != 0.0)?);
+        let gross = get("gross_profit").or_else(|| Some(get("revenue")? - get("cost_of_revenue")?));
+        let margin = gross
+            .zip(get("revenue").filter(|r| *r != 0.0))
+            .map(|(g, r)| g / r);
+        // The share of assets that is neither current nor plant: what may be capitalised.
+        let soft = match (get("current_assets"), get("ppe"), get("total_assets")) {
+            (Some(current), Some(plant), Some(all)) if all != 0.0 => {
+                Some(1.0 - (current + plant) / all)
+            }
+            _ => None,
+        };
+        let wear = match (get("depreciation"), get("ppe")) {
+            (Some(dep), Some(plant)) if dep + plant != 0.0 => Some(dep / (dep + plant)),
+            _ => None,
+        };
+        let owed = match (get("total_liabilities"), get("total_assets")) {
+            (Some(owed), Some(all)) if all != 0.0 => Some(owed / all),
+            _ => None,
+        };
+        (
+            per_sale("receivables"),
+            margin,
+            soft,
+            get("revenue"),
+            wear,
+            per_sale("sga"),
+            owed,
+        )
+    };
+    // Liabilities derived from assets less equity are a figure, not a placeholder, and are
+    // derived the same way for both years.
+    let mut this_year = stated.this.clone();
+    this_year.insert("total_liabilities", total_liabilities);
+    let mut last_year = stated.last.clone();
+    if let (None, Some(all), Some(equity)) = (
+        last("total_liabilities"),
+        last("total_assets"),
+        last("equity"),
+    ) {
+        last_year.insert("total_liabilities", all - equity);
+    }
+    let (dsr, gm, aq, sales, dep, sga, lev) = year_of(&this_year);
+    let (dsr0, gm0, aq0, sales0, dep0, sga0, lev0) = year_of(&last_year);
     let m_score = -4.84
-        + 0.92
-            * ratio(
-                this("receivables").map(|r| r / revenue),
-                last("receivables").map(|r| r / prev_revenue),
-            )
-        + 0.528 * ratio(prev_margin, margin)
-        + 0.404
-            * ratio(
-                Some(1.0 - (current_assets + ppe.unwrap_or(0.0)) / total_assets),
-                Some(
-                    1.0 - (last("current_assets").unwrap_or(current_assets)
-                        + prev_ppe.or(ppe).unwrap_or(0.0))
-                        / prev_assets.unwrap_or(total_assets),
-                ),
-            )
-        + 0.892 * ratio(Some(revenue), Some(prev_revenue))
-        + 0.115
-            * ratio(
-                wear(last("depreciation"), prev_ppe),
-                wear(this("depreciation"), ppe),
-            )
-        - 0.172
-            * ratio(
-                this("sga").map(|s| s / revenue),
-                last("sga").map(|s| s / prev_revenue),
-            )
+        + 0.92 * ratio(dsr, dsr0)
+        + 0.528 * ratio(gm0, gm)
+        + 0.404 * ratio(aq, aq0)
+        + 0.892 * ratio(sales, sales0)
+        + 0.115 * ratio(dep0, dep)
+        - 0.172 * ratio(sga, sga0)
         + 4.679 * (net_income - cfo) / total_assets
-        - 0.327
-            * ratio(
-                Some(total_liabilities / total_assets),
-                last("total_liabilities")
-                    .zip(prev_assets)
-                    .map(|(owed, assets)| owed / assets),
-            );
+        - 0.327 * ratio(lev, lev0);
+    let prev_assets = last("total_assets");
 
     let three_back = (fiscal_year.parse::<i32>().unwrap_or(0) - 3).to_string();
     let revenue_3y_ago = company
@@ -597,6 +649,7 @@ fn record(
         "industry": company.industry,
         "period_end": filing.period,
         "filing_date": filing.filed,
+        "public_from": filing.public_from(),
         "book_value": equity,
         "market_cap": market_cap,
         "enterprise_value": market_cap + total_debt - cash,
@@ -604,6 +657,7 @@ fn record(
         "revenue_3y_ago": revenue_3y_ago,
         "gross_profit": gross_profit,
         "ebit": ebit,
+        "depreciation": depreciation,
         "net_income": net_income,
         "interest_expense": interest_expense,
         "cfo": cfo,
@@ -624,12 +678,14 @@ fn record(
         "insider_net_buy_usd": 0.0,
         "beneish_m": m_score.clamp(-10.0, 10.0),
         "roic": roic.clamp(-1.0, 2.0),
-        "wacc": (0.04 + 0.055 * beta(prices, benchmark, &filing.filed)).clamp(0.06, 0.12),
+        "tax_rate": tax_rate,
+        "cost_of_equity": cost_of_equity,
+        "wacc": wacc,
         "not_stated": not_stated,
     });
     Some(Record {
         row,
-        filed: filing.filed.clone(),
+        public: filing.public_from(),
         period: filing.period.clone(),
         shares,
         debt: total_debt,
@@ -647,7 +703,7 @@ fn text_row(ticker: &str, filing: &AnnualFiling, section: &str, content: &str) -
         "record_id": format!("{}:{section}", filing.accession),
         "ticker": ticker, "market": "US", "source": SOURCE_10K,
         "section": section, "period_end": filing.period,
-        "filing_date": filing.filed, "content": content,
+        "filing_date": filing.filed, "public_from": filing.public_from(), "content": content,
     })
 }
 
@@ -675,8 +731,8 @@ pub fn build(
     calibration: &Value,
     quarters: usize,
 ) -> Dataset {
-    let (mut securities, mut financials, mut prices, mut filings) =
-        (vec![], vec![], vec![], vec![]);
+    let (mut securities, mut financials, mut prices, mut filings, mut events) =
+        (vec![], vec![], vec![], vec![], vec![]);
     let mut notes_of: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     // For each quarter end, the companies with a year of prices and a report on file, by
     // industry group.
@@ -694,10 +750,14 @@ pub fn build(
             notes.insert("left out: under a year of prices, or no usable annual report".into());
             continue;
         }
-        securities.push(json!({
+        let mut security = json!({
             "ticker": company.ticker, "name": company.name, "market": "US",
             "industry": company.industry, "list_date": days[0].date,
-        }));
+        });
+        if company.sic > 0 {
+            security["sic"] = json!(company.sic);
+        }
+        securities.push(security);
         let traded: Vec<f64> = days.iter().map(|d| d.close * d.volume).collect();
         for (i, day) in days.iter().enumerate() {
             if days
@@ -725,10 +785,15 @@ pub fn build(
                 "is_halted": false,
                 "is_st": false,
             });
+            // A decision at this close trades at the next one.
+            if let Some(next) = days.get(i + 1) {
+                row["next_trade_date"] = json!(next.date);
+                row["next_adj_close"] = json!(next.adj_close);
+            }
             let on_file = records
                 .iter()
-                .filter(|r| r.filed <= day.date)
-                .max_by(|a, b| (&a.filed, &a.period).cmp(&(&b.filed, &b.period)));
+                .filter(|r| r.public <= day.date)
+                .max_by(|a, b| (&a.public, &a.period).cmp(&(&b.public, &b.period)));
             if let Some(on_file) = on_file {
                 let market_cap = day.close * on_file.shares;
                 row["market_cap"] = json!(market_cap);
@@ -746,6 +811,12 @@ pub fn build(
                 filings.push(text_row(&company.ticker, &report.filing, section, content));
             }
         }
+        events.extend(company.events.iter().map(|e| {
+            json!({
+                "ticker": company.ticker, "kind": e.kind, "form": e.form,
+                "accession": e.accession, "filing_date": e.filed, "public_from": e.public_from,
+            })
+        }));
         financials.extend(records.into_iter().map(|r| r.row));
     }
 
@@ -785,33 +856,59 @@ pub fn build(
         "notes": notes_of,
         "assumptions": {
             "statements": "each 10-K as first filed; the year before is the one printed in the same filing",
+            "public_from": "the first day whose close may use a 10-K: the day the SEC accepted it if before 4 p.m. New York time, else the next day; the day after the filing date when no acceptance time is listed",
             "market_cap": "each day's close times the shares in the latest report filed by then, both on today's share basis",
             "shares": "the count on the report's cover, multiplied by later stock splits",
             "insider_net_buy_usd": "not in the reports; 0",
             "not_stated": "an item a report does not tag gets a placeholder and is listed in the row's not_stated; the factors that need it rank in the middle for that company and no veto is taken from them",
             "operating_income": "as tagged, or income before taxes plus interest expense",
-            "wacc": "4% plus 5.5% times the stock's three-year monthly beta to the benchmark before the filing, kept between 6% and 12%",
-            "roic": format!("EBIT after a {:.0}% tax rate, over equity plus debt minus cash", TAX_RATE * 100.0),
+            "trading": "a rebalance decided at a month-end close buys and sells at the next trading day's close (next_adj_close on each price row); the last day fetched has no next day and trades at its own close",
+            "index": "the benchmark's month-end prices, traded the same way, for comparing with the market",
+            "events": "late-filing notices (NT 10-K, NT 10-Q) and 8-Ks reporting a change of auditor (item 4.01) or that earlier statements should not be relied on (item 4.02), from the SEC's lists of filings, each counting from the first close after it was accepted",
+            "sic": "each security's SEC industry code: Altman's Z is ranked, penalised and vetoed on for manufacturing (SIC 2000-3999) only, the firms it was estimated on, and left neutral elsewhere",
+            "wacc": "equity at 4% plus 5.5% times the stock's three-year monthly beta to the benchmark before the filing (kept between 6% and 12%), and debt at its interest over its amount (between 1% and 12%) after tax, weighted by market value and debt; the cost of equity alone without debt or interest",
+            "roic": format!("EBIT after tax, over the mean of this year's and last year's equity plus debt minus cash (this year's alone when last year's is not stated); the tax rate is the report's own (income tax over income before it, between 0 and 50%), else 35% for years before 2018 and {:.0}% after", TAX_RATE * 100.0),
             "texts": "the business, risk-factor, legal-proceedings, management-discussion and controls sections of each 10-K, cut to a fixed length; and as section `passages`, what a search of the rest of the report (the auditor's report, the notes, what lies beyond a section's cut) finds around the words a vetoing item is stated in",
         },
     });
-    let market = json!({
+    // The market index as month-end rows, traded like the securities: for the backtest's
+    // comparison with the market, which a universe of today's companies flatters.
+    let index_days = &benchmark.days;
+    let index: Vec<Value> = (0..index_days.len())
+        .filter(|&i| {
+            (index_days.get(i + 1)).is_none_or(|next| next.date[..7] != index_days[i].date[..7])
+        })
+        .map(|i| {
+            let mut row =
+                json!({"trade_date": index_days[i].date, "adj_close": index_days[i].adj_close});
+            if let Some(next) = index_days.get(i + 1) {
+                row["next_adj_close"] = json!(next.adj_close);
+            }
+            row
+        })
+        .collect();
+    let mut market = json!({
         "securities": securities,
         "financials": financials,
         "prices": prices,
         "filings": filings,
+        "events": events,
         "agent_calibration": calibration,
         // Stated to whoever reads a result made from this data: these go into every task
         // contract, delivery and backtest.
         "assumptions": [
-            "look_ahead:financials_count_from_their_real_filing_date_and_are_as_first_filed",
+            "look_ahead:financials_count_from_the_first_close_after_the_sec_accepted_them_and_are_as_first_filed",
             "look_ahead:market_value_is_each_days_close_times_the_shares_on_file",
             "survivorship:universe_is_stocks_listed_today",
             "costs:prices_are_daily_closes_without_spreads",
             "liquidity:adv_is_the_20_day_average_dollar_volume",
             "data:items_a_report_does_not_tag_are_left_neutral_not_guessed",
+            "look_ahead:trades_are_at_the_close_of_the_trading_day_after_the_decision",
         ],
     });
+    if !index.is_empty() {
+        market["index"] = json!({ "prices": index });
+    }
     Dataset { market, run }
 }
 
@@ -912,6 +1009,7 @@ mod tests {
                 .map(|year| AnnualFiling {
                     accession: format!("A{year}"),
                     filed: format!("{}-02-20", year.parse::<i32>().unwrap() + 1),
+                    accepted: String::new(),
                     period: format!("{year}-12-31"),
                     document: "a.htm".into(),
                 })
@@ -969,7 +1067,84 @@ mod tests {
             prices,
             reports,
             notes: vec![],
+            events: vec![],
         }
+    }
+
+    /// The M-score is made of what the report states. This year states no gross profit and
+    /// no current assets, last year both: the margin and asset-quality ratios stay at 1,
+    /// where the placeholders (gross profit as all of revenue, current assets as 40% of the
+    /// total) once made the margin look 60% higher and assets softer.
+    #[test]
+    fn the_m_score_is_made_of_stated_figures() {
+        let items = |pairs: &[(&'static str, f64)]| -> Items { pairs.iter().copied().collect() };
+        let mut company = acme(flat_prices(10.0, &[]));
+        company.reports.truncate(1);
+        company.reports[0].stated = Statement {
+            this: items(&[
+                ("revenue", 100.0),
+                ("net_income", 10.0),
+                ("total_assets", 200.0),
+                ("equity", 100.0),
+                ("cfo", 12.0),
+            ]),
+            last: items(&[
+                ("revenue", 100.0),
+                ("total_assets", 200.0),
+                ("gross_profit", 40.0),
+                ("current_assets", 80.0),
+                ("ppe", 50.0),
+            ]),
+            shares: Some(10.0),
+            share_date: "2023-01-31".into(),
+            ..Default::default()
+        };
+        let built = build(&[company], &PriceHistory::default(), &json!({}), 4);
+        let m = built.market["financials"][0]["beneish_m"].as_f64().unwrap();
+        // Every ratio is 1 but accruals, (10 - 12) / 200, and leverage, which this year
+        // derives as assets less equity and last year cannot state: 1 as well.
+        let expected = -4.84 + 0.92 + 0.528 + 0.404 + 0.892 + 0.115 - 0.172 - 0.327
+            + 4.679 * (10.0 - 12.0) / 200.0;
+        assert!((m - expected).abs() < 1e-9, "{m} against {expected}");
+    }
+
+    /// Return on capital uses the report's own tax rate and the mean capital of the year;
+    /// the cost of capital weighs equity at its CAPM cost and debt at its interest after tax.
+    #[test]
+    fn return_and_cost_of_capital_are_the_reports_own() {
+        let items = |pairs: &[(&'static str, f64)]| -> Items { pairs.iter().copied().collect() };
+        let mut company = acme(flat_prices(10.0, &[]));
+        company.reports.truncate(1);
+        company.reports[0].stated = Statement {
+            this: items(&[
+                ("revenue", 100.0),
+                ("net_income", 10.0),
+                ("total_assets", 200.0),
+                ("equity", 100.0),
+                ("cfo", 12.0),
+                ("operating_income", 20.0),
+                ("pretax_income", 16.0),
+                ("income_tax", 4.0),
+                ("interest_expense", 4.0),
+                ("total_debt", 80.0),
+                ("cash", 20.0),
+            ]),
+            last: items(&[("equity", 90.0), ("total_debt", 70.0), ("cash", 20.0)]),
+            shares: Some(10.0),
+            share_date: "2023-01-31".into(),
+            ..Default::default()
+        };
+        let built = build(&[company], &PriceHistory::default(), &json!({}), 4);
+        let row = &built.market["financials"][0];
+        let number = |key: &str| row[key].as_f64().unwrap();
+        // Tax is 4 of 16, 25%; capital 160 at the end and 140 at the start, 150 on average.
+        assert_eq!(number("tax_rate"), 0.25);
+        assert!((number("roic") - 20.0 * 0.75 / 150.0).abs() < 1e-9);
+        // Equity worth 100 (10 shares at 10) at 9.5% (a beta of 1 without a benchmark),
+        // debt of 80 at 5% before tax.
+        let wacc = (100.0 * 0.095 + 80.0 * 0.05 * 0.75) / 180.0;
+        assert!((number("wacc") - wacc).abs() < 1e-9, "{row}");
+        assert!((number("cost_of_equity") - 0.095).abs() < 1e-12);
     }
 
     #[test]
@@ -1231,13 +1406,42 @@ mod tests {
         let mut then = with_texts(acme(known(moving(10.0))));
         then.reports.retain(|r| r.filing.filed.as_str() <= cut);
         let then = build(&[then], &known(moving(100.0)), &json!({}), 4);
+        // The next day's close is the one thing a row holds about its future, for trading
+        // on: the last row known on the day cannot have it, and nothing else may differ.
+        let without_next = |rows: &Value| -> Vec<Value> {
+            let mut rows = rows.as_array().unwrap().clone();
+            for row in &mut rows {
+                let row = row.as_object_mut().unwrap();
+                row.remove("next_trade_date");
+                row.remove("next_adj_close");
+            }
+            rows
+        };
+        let last = then.market["prices"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(last["trade_date"], cut);
+        assert!(last.get("next_adj_close").is_none());
+        let earlier = &then.market["prices"].as_array().unwrap()[0];
+        assert!(earlier["next_adj_close"].is_number(), "{earlier}");
         for table in ["prices", "financials", "filings"] {
-            let (rows, all) = (&then.market[table], &full.market[table]);
-            let (rows, all) = (rows.as_array().unwrap(), all.as_array().unwrap());
+            let (rows, all) = (
+                without_next(&then.market[table]),
+                without_next(&full.market[table]),
+            );
             assert!(!rows.is_empty() && rows.len() < all.len(), "{table}");
-            for row in rows {
+            for row in &rows {
                 assert!(all.contains(row), "{table} changed: {row}");
             }
         }
+        // The index is cut the same way.
+        let (index, all) = (
+            without_next(&then.market["index"]["prices"]),
+            without_next(&full.market["index"]["prices"]),
+        );
+        assert!(!index.is_empty() && index.iter().all(|row| all.contains(row)));
     }
 }

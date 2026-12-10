@@ -84,6 +84,17 @@ pub struct SignalTest {
     pub p_adjusted: Option<f64>,
     /// The smallest mean IC this sample would reliably show, allowing for every signal tested.
     pub min_detectable_ic: Option<f64>,
+    /// The mean rank IC with what was earned 1, 2, 3 and 4 periods ahead: how fast what the
+    /// signal knows is priced in.
+    pub ic_by_lag: Vec<Option<f64>>,
+    /// The mean rank correlation of the signal with itself one period later. Near 1, the
+    /// ranking barely changes and costs little to follow; near 0, it is new every period.
+    pub persistence: Option<f64>,
+    /// Whether the signal adds to size, value and momentum: see [`FamaMacBeth`].
+    pub fama_macbeth: Option<FamaMacBeth>,
+    /// For a signal chosen on the first half of the periods, the one-sided p of its mean IC
+    /// on the second half, in the direction it was chosen in: see [`Holdout`].
+    pub holdout_p: Option<f64>,
     pub beyond_chance: bool,
     /// Passes a 5% test on its own, but not once every signal tested is allowed for.
     pub suggestive: bool,
@@ -114,12 +125,47 @@ pub struct SignalReport {
     /// that allowance (Student's t with one degree of freedom fewer than the periods).
     pub critical_t: f64,
     pub signals: Vec<SignalTest>,
+    pub holdout: Holdout,
     pub vetoes: VetoTest,
+}
+
+/// A Fama-MacBeth test: in each period, what was earned is regressed on the signal together
+/// with size (the log of market value, ranked across the market), value (book-to-market)
+/// and momentum, the characteristics a new signal must add to; the signal's coefficients
+/// are then averaged over the periods. A control that is the signal itself is left out.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FamaMacBeth {
+    pub periods: usize,
+    pub controls: Vec<&'static str>,
+    /// The return per period of one unit of the signal (its range is -1 to 1), the controls
+    /// held fixed.
+    pub mean_coefficient: f64,
+    pub std_error: Option<f64>,
+    pub t: Option<f64>,
+    pub p_value: Option<f64>,
+    /// Allowing for every signal tested.
+    pub p_adjusted: Option<f64>,
+    pub adds: bool,
+}
+
+/// Chosen on one sample, tested on another. The signals whose IC passes on the first half of
+/// the periods alone (p < 0.05) are chosen; each is then tested on the second half, in the
+/// direction it was chosen in, allowing for how many were chosen. Nothing about the second
+/// half was looked at in choosing.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Holdout {
+    /// The first date of the second half.
+    pub split: Option<AsOfDate>,
+    pub chosen: Vec<String>,
+    pub confirmed: Vec<String>,
+    pub verdict: String,
 }
 
 /// One signal in one period.
 #[derive(Debug, Clone, PartialEq)]
 struct Measure {
+    /// Which period, counted from the first.
+    at: usize,
     ic: f64,
     fifths: [f64; 5],
 }
@@ -175,7 +221,7 @@ fn measure(pairs: &[(f64, f64)], mean: f64) -> Option<Measure> {
             0.0
         }
     });
-    Some(Measure { ic, fifths })
+    Some(Measure { at: 0, ic, fifths })
 }
 
 /// The natural log of the gamma function (Lanczos, g = 7, nine terms; error under 1e-13 for
@@ -372,10 +418,177 @@ fn summarize(signal: &Signal, measures: &[Measure], coverage: &[f64], tested: us
         p_value: p_value.map(|p| (p * 10_000.0).round() / 10_000.0),
         p_adjusted: p_adjusted.map(|p| (p * 10_000.0).round() / 10_000.0),
         min_detectable_ic: detectable,
+        ic_by_lag: Vec::new(),
+        persistence: None,
+        fama_macbeth: None,
+        holdout_p: None,
         beyond_chance: beyond,
         suggestive,
         verdict,
     }
+}
+
+/// How many periods ahead the IC is followed: a year of quarters.
+const HORIZON: usize = 4;
+/// What a Fama-MacBeth regression holds fixed, by the names the signals have; `size` is
+/// not a signal.
+pub const CONTROLS: [&str; 3] = ["size", "bm", "momentum_12_1"];
+
+/// One period's cross-section, kept for the tests that look across periods: each signal's
+/// known values, what each security earned until the next date, and its controls.
+#[derive(Default)]
+struct Section {
+    values: Vec<BTreeMap<String, f64>>,
+    returns: BTreeMap<String, f64>,
+    controls: BTreeMap<String, [f64; 3]>,
+}
+
+/// The mean, and the larger of the plain and the Newey-West error of it: periods that move
+/// together widen the error, never narrow it.
+fn mean_and_safe_error(xs: &[f64]) -> (f64, Option<f64>) {
+    let (mean, plain) = mean_and_error(xs);
+    let error = match (plain, newey_west_std_error(xs, LAGS)) {
+        (Some(p), Some(w)) => Some(p.max(w)),
+        (p, w) => p.or(w),
+    };
+    (mean, error)
+}
+
+/// The rank correlation of `a` with `b` over the securities in both; `None` with fewer than
+/// `MIN_NAMES` of them.
+fn rank_correlation(a: &BTreeMap<String, f64>, b: &BTreeMap<String, f64>) -> Option<f64> {
+    let (x, y): (Vec<f64>, Vec<f64>) = (a.iter())
+        .filter_map(|(ticker, v)| Some((*v, *b.get(ticker)?)))
+        .unzip();
+    if x.len() < MIN_NAMES {
+        return None;
+    }
+    spearman_ic(&x, &y)
+}
+
+/// Least squares with an intercept: the coefficients of `y` on the columns of `x`, the
+/// intercept first. `None` when the columns do not determine them.
+fn least_squares(x: &[Vec<f64>], y: &[f64]) -> Option<Vec<f64>> {
+    let k = x.first()?.len() + 1;
+    if y.len() <= k {
+        return None;
+    }
+    // The normal equations, as an augmented matrix.
+    let mut a = vec![vec![0.0; k + 1]; k];
+    for (row, target) in x.iter().zip(y) {
+        let full: Vec<f64> = std::iter::once(1.0).chain(row.iter().copied()).collect();
+        for (line, fi) in a.iter_mut().zip(&full) {
+            for (cell, fj) in line.iter_mut().zip(&full) {
+                *cell += fi * fj;
+            }
+            line[k] += fi * target;
+        }
+    }
+    // Gauss-Jordan elimination with partial pivoting.
+    for col in 0..k {
+        let pivot = (col..k).max_by(|p, q| a[*p][col].abs().total_cmp(&a[*q][col].abs()))?;
+        if a[pivot][col].abs() < 1e-9 {
+            return None;
+        }
+        a.swap(col, pivot);
+        let lead = a[col].clone();
+        for (r, line) in a.iter_mut().enumerate() {
+            if r != col {
+                let factor = line[col] / lead[col];
+                for (cell, l) in line.iter_mut().zip(&lead).skip(col) {
+                    *cell -= factor * l;
+                }
+            }
+        }
+    }
+    Some(
+        a.iter()
+            .enumerate()
+            .map(|(i, line)| line[k] / line[i])
+            .collect(),
+    )
+}
+
+/// One security in one regression: the signal, what was earned, the controls.
+type Row = (f64, f64, [f64; 3]);
+
+/// Signal `k`'s coefficient in one period's regression of what was earned on it and on the
+/// controls in `used` that vary that period. `None` when the signal itself does not vary or
+/// too few securities have all of them.
+fn fama_macbeth_coefficient(section: &Section, k: usize, used: &[usize]) -> Option<f64> {
+    let rows: Vec<Row> = (section.values.get(k)?.iter())
+        .filter_map(|(t, v)| Some((*v, *section.returns.get(t)?, *section.controls.get(t)?)))
+        .collect();
+    if rows.len() < MIN_NAMES {
+        return None;
+    }
+    let varies = |column: &dyn Fn(&Row) -> f64| {
+        let first = column(&rows[0]);
+        rows.iter().any(|r| (column(r) - first).abs() > 1e-12)
+    };
+    if !varies(&|r| r.0) {
+        return None;
+    }
+    let kept: Vec<usize> = (used.iter().copied())
+        .filter(|c| varies(&|r| r.2[*c]))
+        .collect();
+    let x: Vec<Vec<f64>> = (rows.iter())
+        .map(|r| {
+            std::iter::once(r.0)
+                .chain(kept.iter().map(|c| r.2[*c]))
+                .collect()
+        })
+        .collect();
+    let y: Vec<f64> = rows.iter().map(|r| r.1).collect();
+    least_squares(&x, &y).map(|b| b[1])
+}
+
+/// The coefficients averaged over the periods, tested as the ICs are.
+fn fama_macbeth(
+    coefficients: &[f64],
+    controls: Vec<&'static str>,
+    tested: usize,
+) -> Option<FamaMacBeth> {
+    if coefficients.len() < 8 {
+        return None;
+    }
+    let (mean, error) = mean_and_safe_error(coefficients);
+    let df = (coefficients.len() - 1) as f64;
+    let t = error.filter(|se| *se > 1e-12).map(|se| mean / se);
+    let p_value = t.map(|t| t_two_sided_p(t, df));
+    let p_adjusted = p_value.map(|p| (p * tested as f64).min(1.0));
+    Some(FamaMacBeth {
+        periods: coefficients.len(),
+        controls,
+        mean_coefficient: round6(mean),
+        std_error: error.map(round6),
+        t: t.map(|t| (t * 100.0).round() / 100.0),
+        p_value: p_value.map(round4),
+        p_adjusted: p_adjusted.map(round4),
+        adds: p_adjusted.is_some_and(|p| p < ALPHA),
+    })
+}
+
+/// The one-sided p of the mean of `second` in the direction of `first`'s mean, and whether
+/// `first` passes on its own: `None` when either half is too short to say.
+fn holdout_p(first: &[f64], second: &[f64]) -> Option<(bool, f64)> {
+    if first.len() < 8 || second.len() < 8 {
+        return None;
+    }
+    let (m1, e1) = mean_and_safe_error(first);
+    let chosen = e1
+        .filter(|e| *e > 1e-12)
+        .is_some_and(|e| t_two_sided_p(m1 / e, (first.len() - 1) as f64) < ALPHA);
+    let (m2, e2) = mean_and_safe_error(second);
+    let p = e2.filter(|e| *e > 1e-12).map_or(1.0, |e| {
+        let two = t_two_sided_p(m2 / e, (second.len() - 1) as f64);
+        if m1 * m2 > 0.0 {
+            two / 2.0
+        } else {
+            1.0 - two / 2.0
+        }
+    });
+    Some((chosen, p))
 }
 
 /// Test every signal over `dates`: each date's securities, scored as the strategy scores
@@ -391,8 +604,11 @@ pub fn test_signals(
     let mut coverage: Vec<Vec<f64>> = vec![Vec::new(); all.len()];
     let mut veto_differences = Vec::new();
     let mut vetoed_counts = Vec::new();
+    // One per period, empty where nothing was earned, so that a period's position is its
+    // number.
+    let mut sections: Vec<Section> = Vec::new();
 
-    for pair in dates.windows(2) {
+    for (at, pair) in dates.windows(2).enumerate() {
         let (now, next) = (&pair[0], &pair[1]);
         let snapshot = source.get_pit_snapshot(now, markets)?;
         let returns = source.get_returns(now, next, markets)?;
@@ -406,12 +622,32 @@ pub fn test_signals(
             .filter_map(|r| returns.get(&r.ticker).map(|earned| (r, *earned)))
             .collect();
         if earning.is_empty() {
+            sections.push(Section::default());
             continue;
         }
         let mean = earning.iter().map(|(_, e)| e).sum::<f64>() / earning.len() as f64;
+        // Size is ranked across the whole market, -1 the smallest and 1 the largest.
+        let value_of: BTreeMap<&str, f64> = (snapshot.iter())
+            .map(|s| (s.ticker.as_str(), s.market_cap.max(1.0).ln()))
+            .collect();
+        let sizes: Vec<f64> = (earning.iter())
+            .map(|(r, _)| value_of.get(r.ticker.as_str()).copied().unwrap_or(0.0))
+            .collect();
+        let last = (earning.len().max(2) - 1) as f64;
+        let mut section = Section {
+            values: vec![BTreeMap::new(); all.len()],
+            returns: returns.clone(),
+            controls: BTreeMap::new(),
+        };
+        for ((r, _), rank) in earning.iter().zip(rankdata(&sizes)) {
+            let std = |name: &str| r.std_factors.get(name).copied().unwrap_or(0.0);
+            let size = 2.0 * (rank - 1.0) / last - 1.0;
+            let controls = [size, std("bm"), std("momentum_12_1")];
+            section.controls.insert(r.ticker.clone(), controls);
+        }
 
         for (k, signal) in all.iter().enumerate() {
-            let pairs: Vec<(f64, f64)> = earning
+            let known: Vec<(&str, f64, f64)> = earning
                 .iter()
                 .filter_map(|(r, earned)| {
                     let value = match signal.kind {
@@ -426,14 +662,18 @@ pub fn test_signals(
                                 .flatten()
                         }
                     };
-                    value.map(|v| (v, *earned))
+                    value.map(|v| (r.ticker.as_str(), v, *earned))
                 })
                 .collect();
+            let pairs: Vec<(f64, f64)> = known.iter().map(|(_, v, e)| (*v, *e)).collect();
             coverage[k].push(pairs.len() as f64 / earning.len() as f64);
-            if let Some(m) = measure(&pairs, mean) {
+            if let Some(mut m) = measure(&pairs, mean) {
+                m.at = at;
                 measures[k].push(m);
             }
+            section.values[k] = known.iter().map(|(t, v, _)| (t.to_string(), *v)).collect();
         }
+        sections.push(section);
 
         let (vetoed, kept): (Vec<_>, Vec<_>) = earning.iter().partition(|(r, _)| r.hard_veto);
         if !vetoed.is_empty() && !kept.is_empty() {
@@ -448,11 +688,89 @@ pub fn test_signals(
     let tested = all.len();
     let periods = dates.len().saturating_sub(1);
     let critical = bonferroni_critical(tested, periods.saturating_sub(1).max(1) as f64);
-    let tests = all
+    let mut tests: Vec<SignalTest> = all
         .iter()
         .enumerate()
         .map(|(k, signal)| summarize(signal, &measures[k], &coverage[k], tested))
         .collect();
+    let mean_of =
+        |xs: &[f64]| (!xs.is_empty()).then(|| round4(xs.iter().sum::<f64>() / xs.len() as f64));
+    let split = periods / 2;
+    let mut chosen: Vec<(usize, f64)> = Vec::new();
+    for (k, test) in tests.iter_mut().enumerate() {
+        test.ic_by_lag = (1..=HORIZON)
+            .map(|lag| {
+                let ics: Vec<f64> = (0..sections.len().saturating_sub(lag - 1))
+                    .filter_map(|t| {
+                        rank_correlation(sections[t].values.get(k)?, &sections[t + lag - 1].returns)
+                    })
+                    .collect();
+                mean_of(&ics)
+            })
+            .collect();
+        let alike: Vec<f64> = (sections.windows(2))
+            .filter_map(|w| rank_correlation(w[0].values.get(k)?, w[1].values.get(k)?))
+            .collect();
+        test.persistence = mean_of(&alike);
+        // A control that is the signal itself is left out.
+        let name = all[k].name;
+        let same = |control: &str| {
+            control == name || (control, name) == ("momentum_12_1", "momentum_tiebreak")
+        };
+        let used: Vec<usize> = (0..CONTROLS.len())
+            .filter(|c| !same(CONTROLS[*c]))
+            .collect();
+        let coefficients: Vec<f64> = (sections.iter())
+            .filter_map(|s| fama_macbeth_coefficient(s, k, &used))
+            .collect();
+        test.fama_macbeth = fama_macbeth(
+            &coefficients,
+            used.iter().map(|c| CONTROLS[*c]).collect(),
+            tested,
+        );
+        let (first, second): (Vec<&Measure>, Vec<&Measure>) =
+            measures[k].iter().partition(|m| m.at < split);
+        let ics = |ms: &[&Measure]| ms.iter().map(|m| m.ic).collect::<Vec<f64>>();
+        if let Some((true, p)) = holdout_p(&ics(&first), &ics(&second)) {
+            chosen.push((k, p));
+        }
+    }
+    let mut confirmed = Vec::new();
+    for (k, p) in &chosen {
+        tests[*k].holdout_p = Some(round4(*p));
+        if (p * chosen.len() as f64).min(1.0) < ALPHA {
+            confirmed.push(all[*k].name.to_string());
+        }
+    }
+    let chosen: Vec<String> = chosen
+        .iter()
+        .map(|(k, _)| all[*k].name.to_string())
+        .collect();
+    let holdout = Holdout {
+        split: dates.get(split).cloned(),
+        verdict: match () {
+            _ if periods < 16 => format!("no verdict: {periods} periods are too few to split"),
+            _ if chosen.is_empty() => {
+                "no signal passes on the first half alone, so none is carried to the second"
+                    .to_string()
+            }
+            _ => format!(
+                "{} chosen on the first half ({}); {} confirmed on the second, allowing for {} \
+                 chosen{}",
+                chosen.len(),
+                chosen.join(", "),
+                confirmed.len(),
+                chosen.len(),
+                if confirmed.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", confirmed.join(", "))
+                }
+            ),
+        },
+        chosen,
+        confirmed,
+    };
     let (difference, interval) = mean_interval(&veto_differences);
     let veto_verdict = match interval {
         _ if veto_differences.len() < 8 => format!(
@@ -474,6 +792,7 @@ pub fn test_signals(
         tested,
         critical_t: round4(critical),
         signals: tests,
+        holdout,
         vetoes: VetoTest {
             periods: veto_differences.len(),
             mean_vetoed: round4(
@@ -511,6 +830,7 @@ mod tests {
     fn periods(mean: f64, swing: f64) -> Vec<Measure> {
         (0..60)
             .map(|k| Measure {
+                at: k,
                 ic: mean + if k % 2 == 0 { swing } else { -swing },
                 fifths: [0.0; 5],
             })
@@ -581,6 +901,7 @@ mod tests {
                 revenue_3y_ago: 700.0,
                 gross_profit: 450.0,
                 ebit: 260.0,
+                depreciation: 0.0,
                 net_income: 150.0,
                 interest_expense: 10.0,
                 cfo: 220.0,
@@ -609,6 +930,8 @@ mod tests {
                 momentum_12_1: 0.10,
                 is_halted: false,
                 is_st: false,
+                sic: None,
+                filing_events: Vec::new(),
                 not_stated: Vec::new(),
             })
             .collect()
@@ -713,6 +1036,28 @@ mod tests {
         assert_eq!(of("gp_assets").coverage, 0.8);
         assert_eq!(of("bm").coverage, 1.0);
 
+        // What book-to-market ranks keeps being earned: a year later as much as at once, and
+        // the ranking never changes.
+        assert!(
+            bm.ic_by_lag.iter().all(|ic| ic.is_some_and(|ic| ic > 0.8)),
+            "{bm:?}"
+        );
+        assert_eq!(bm.ic_by_lag.len(), 4);
+        assert_eq!(bm.persistence, Some(1.0));
+        // It adds to size and momentum (which do not vary here, so they drop out); value is
+        // the signal itself and is not a control of it.
+        let fm = bm.fama_macbeth.clone().unwrap();
+        assert_eq!(fm.controls, ["size", "momentum_12_1"]);
+        assert!(fm.adds && fm.mean_coefficient > 0.0, "{fm:?}");
+        // A signal that is the same for everyone has no coefficient.
+        assert_eq!(ep.fama_macbeth, None);
+        // Eleven periods are too few to choose on one half and test on the other.
+        assert!(
+            report.holdout.verdict.starts_with("no verdict"),
+            "{:?}",
+            report.holdout
+        );
+
         // The two vetoed for interest coverage earned least, every period.
         assert_eq!(report.vetoes.periods, 11);
         assert_eq!(report.vetoes.mean_vetoed, 2.0);
@@ -722,6 +1067,41 @@ mod tests {
             "{:?}",
             report.vetoes
         );
+    }
+
+    /// Least squares recovers an exact plane, and refuses columns that repeat each other.
+    #[test]
+    fn least_squares_recovers_what_made_the_data() {
+        let x: Vec<Vec<f64>> = (0..12)
+            .map(|i| vec![f64::from(i), f64::from((i * 5) % 7)])
+            .collect();
+        let y: Vec<f64> = x.iter().map(|r| 1.0 + 2.0 * r[0] + 3.0 * r[1]).collect();
+        let b = least_squares(&x, &y).unwrap();
+        for (got, want) in b.iter().zip([1.0, 2.0, 3.0]) {
+            assert!((got - want).abs() < 1e-9, "{b:?}");
+        }
+        let twice: Vec<Vec<f64>> = x.iter().map(|r| vec![r[0], 2.0 * r[0]]).collect();
+        assert_eq!(least_squares(&twice, &y), None);
+        assert_eq!(least_squares(&x[..3], &y[..3]), None);
+    }
+
+    /// A signal is chosen on the first half when it passes there on its own, and confirmed
+    /// when the second half agrees in the same direction.
+    #[test]
+    fn a_signal_chosen_on_one_half_is_tested_on_the_other() {
+        let swing = |mean: f64| -> Vec<f64> {
+            (0..20)
+                .map(|k| mean + if k % 2 == 0 { 0.03 } else { -0.03 })
+                .collect()
+        };
+        let (chosen, p) = holdout_p(&swing(0.05), &swing(0.05)).unwrap();
+        assert!(chosen && p < 1e-6, "{p}");
+        // Chosen, then reversed: the second half says no.
+        let (_, p) = holdout_p(&swing(0.05), &swing(-0.05)).unwrap();
+        assert!(p > 0.99, "{p}");
+        // Not passing on the first half: not chosen.
+        assert!(!holdout_p(&swing(0.001), &swing(0.05)).unwrap().0);
+        assert_eq!(holdout_p(&swing(0.05)[..5], &swing(0.05)), None);
     }
 
     #[test]

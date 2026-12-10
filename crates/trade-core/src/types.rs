@@ -326,8 +326,9 @@ impl UntrustedFiling {
     /// sentence. "No material weakness was identified" states none, and nor does the
     /// auditor's standard "assessing the risk that a material weakness exists"; "we
     /// identified a material weakness" does. Words after the term, or in another sentence,
-    /// do not count. This is a word rule, not understanding: a sentence it misreads is
-    /// possible.
+    /// do not count; the full stop of an abbreviation ("U.S.", "Inc.") or inside a number
+    /// does not end a sentence (see [`ends_sentence`]). This is a word rule, not
+    /// understanding: a sentence it misreads is possible.
     pub fn states_term_ci(&self, term: &str) -> bool {
         self.sentence_stating(term).is_some()
     }
@@ -376,18 +377,56 @@ impl UntrustedFiling {
         ];
         // Lower-casing ASCII keeps every byte where it was, so positions carry over.
         let (text, term) = (self.content.to_ascii_lowercase(), term.to_ascii_lowercase());
+        let end_at = |(i, c): (usize, char)| ENDS.contains(&c) && ends_sentence(&self.content, i);
         text.match_indices(&term).find_map(|(at, _)| {
             let before = &text[..at];
-            let start = before.rfind(ENDS).map_or(0, |end| end + 1);
+            let start = (before.char_indices().rev())
+                .find(|&mark| end_at(mark))
+                .map_or(0, |(end, _)| end + 1);
             let negated = before[start..]
                 .split(|c: char| !c.is_alphanumeric() && c != '\'')
                 .filter(|word| !word.is_empty())
                 .rev()
                 .take(5)
                 .any(|word| NEGATIONS.contains(&word) || word.ends_with("n't"));
-            let end = text[at..].find(ENDS).map_or(text.len(), |end| at + end + 1);
+            let end = (text[at..].char_indices())
+                .find(|&(i, c)| end_at((at + i, c)))
+                .map_or(text.len(), |(end, _)| at + end + 1);
             (!negated).then(|| self.content[start..end].trim())
         })
+    }
+}
+
+/// Abbreviations a full stop closes without ending the sentence, in lower case.
+const ABBREVIATIONS: [&str; 26] = [
+    "inc", "corp", "co", "ltd", "llc", "no", "nos", "vs", "mr", "mrs", "ms", "dr", "st", "jr",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+];
+
+/// Whether the mark at byte `at` of `text` ends a sentence. A semicolon, an exclamation or
+/// question mark and a line break always do. A full stop does only when a space or the end
+/// follows it, the next word does not begin in lower case or with a digit, and it does not
+/// close an abbreviation: one with stops inside ("U.S.", "e.g."), a single letter, or a
+/// common one ("Inc.", "No."). A stop that merges two sentences only lets a negation reach
+/// five words into the next; one that splits a sentence lost the negation altogether.
+fn ends_sentence(text: &str, at: usize) -> bool {
+    match text[at..].chars().next() {
+        Some(';' | '!' | '?' | '\n') => true,
+        Some('.') => {
+            let after = &text[at + 1..];
+            let spaced = after.is_empty() || after.starts_with(char::is_whitespace);
+            let next = after.trim_start().chars().next();
+            let continues = next.is_some_and(|c| c.is_lowercase() || c.is_ascii_digit());
+            let word = (text[..at].rsplit(|c: char| c.is_whitespace() || c == '(' || c == '"'))
+                .next()
+                .unwrap_or("");
+            let single = word.chars().count() == 1 && word.chars().all(char::is_alphabetic);
+            let abbreviation = word.contains('.')
+                || single
+                || ABBREVIATIONS.contains(&word.to_ascii_lowercase().as_str());
+            spaced && !continues && !abbreviation
+        }
+        _ => false,
     }
 }
 
@@ -467,6 +506,49 @@ mod tests {
         assert_eq!(
             filing("No material weakness was found.").sentence_stating("material weakness"),
             None
+        );
+    }
+
+    /// The full stop of an abbreviation or inside a number does not end a sentence, so a
+    /// negation before it still counts; a real sentence end still does.
+    #[test]
+    fn an_abbreviation_does_not_cut_a_sentence() {
+        let states = |text: &str| {
+            filing(text)
+                .sentence_stating("material weakness")
+                .map(str::to_string)
+        };
+        // "U.S." once cut the negation off.
+        assert_eq!(
+            states("No U.S. material weakness was found.").as_deref(),
+            None
+        );
+        assert_eq!(
+            states("There was no U.S. GAAP material weakness.").as_deref(),
+            None
+        );
+        assert_eq!(states("No. Inc. no material weakness.").as_deref(), None);
+        // A company's name with "Inc." is not a sentence end, nor a stop inside a number.
+        assert_eq!(
+            states("Acme Inc. identified a material weakness in 2.5 percent of entities.")
+                .as_deref(),
+            Some("Acme Inc. identified a material weakness in 2.5 percent of entities.")
+        );
+        // A real sentence end keeps the negation of the sentence before out.
+        assert_eq!(
+            states("The plan was not adopted. Management identified a material weakness.")
+                .as_deref(),
+            Some("Management identified a material weakness.")
+        );
+        // A full stop before a lower-case word does not end the sentence either: the whole
+        // sentence is the one returned.
+        assert_eq!(
+            states("Sales fell 3 pct. in the year and we found a material weakness.").as_deref(),
+            Some("Sales fell 3 pct. in the year and we found a material weakness.")
+        );
+        assert_eq!(
+            states("See Note 5. The auditor reported a material weakness.").as_deref(),
+            Some("The auditor reported a material weakness.")
         );
     }
 }

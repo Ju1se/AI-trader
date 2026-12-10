@@ -129,7 +129,7 @@ pub const FACTOR_NAMES: [&str; 15] = [
 /// ([`PitSecuritySnapshot::not_stated`]), they are unknown for the company: it ranks in the
 /// middle on them, and no penalty or veto is taken from them. A placeholder is not a figure:
 /// gross profit set to revenue, or interest set to zero, once ranked such companies first.
-const RESTS_ON: [(&str, &[&str]); 9] = [
+const RESTS_ON: [(&str, &[&str]); 10] = [
     ("gross_profit", &["gp_assets"]),
     (
         "operating_income",
@@ -142,6 +142,7 @@ const RESTS_ON: [(&str, &[&str]); 9] = [
         ],
     ),
     ("interest_expense", &["interest_cov"]),
+    ("depreciation", &["net_debt_ebitda_inv"]),
     (
         "total_debt",
         &["ebit_ev", "fcf_ev", "roic", "net_debt_ebitda_inv"],
@@ -156,12 +157,34 @@ const RESTS_ON: [(&str, &[&str]); 9] = [
     ("retained_earnings", &["altman_z"]),
 ];
 
-/// The factors unknown for `row`, because its report does not state what they rest on.
+/// The SEC industry codes of manufacturing, the only firms Altman's Z was estimated on. Its
+/// weights and its cut-offs (1.8 and 2.99) do not hold elsewhere: an electric utility or a
+/// telephone company, with plant worth many years of sales, scores in "distress" while
+/// rated investment grade. Altman's own version for other firms (Z'') rests on book equity,
+/// which buybacks have taken below zero at some of the soundest companies, so it is no
+/// better here.
+pub const ALTMAN_Z_SIC: std::ops::RangeInclusive<u32> = 2000..=3999;
+/// What a company outside manufacturing says among its assumptions.
+pub const ALTMAN_NOT_APPLICABLE: &str = "altman_z_not_applicable_outside_manufacturing";
+
+/// Whether Altman's Z applies to `row`: to manufacturing, and to any company whose industry
+/// the data does not give, as before the data gave it.
+pub fn altman_z_applies(row: &PitSecuritySnapshot) -> bool {
+    row.sic.is_none_or(|sic| ALTMAN_Z_SIC.contains(&sic))
+}
+
+/// The factors unknown for `row`: those its report does not state what they rest on, and
+/// Altman's Z outside the industries it holds for.
 pub fn unknown_factors(row: &PitSecuritySnapshot) -> BTreeSet<&'static str> {
     let missing = |item: &str| row.not_stated.iter().any(|n| n == item);
     let rest = RESTS_ON.iter().filter(|(item, _)| missing(item));
-    rest.flat_map(|(_, factors)| factors.iter().copied())
-        .collect()
+    let mut unknown: BTreeSet<&'static str> = rest
+        .flat_map(|(_, factors)| factors.iter().copied())
+        .collect();
+    if !altman_z_applies(row) {
+        unknown.insert("altman_z");
+    }
+    unknown
 }
 
 #[derive(Debug, Clone)]
@@ -289,11 +312,13 @@ pub fn compute_raw_factors(row: &PitSecuritySnapshot) -> (BTreeMap<String, f64>,
     } else {
         0.0
     };
-    // Years of operating profit it takes to repay net debt. Without a profit there is
-    // nothing to repay from: net debt is then the worst case, and net cash is no burden
-    // (zero), behind every profitable company that also holds net cash.
-    let years_to_repay = if row.ebit > 0.0 {
-        net_debt / row.ebit.max(0.01 * revenue)
+    // Years of EBITDA (operating profit with depreciation and amortisation added back) it
+    // takes to repay net debt. Without it there is nothing to repay from: net debt is then
+    // the worst case, and net cash is no burden (zero), behind every company with EBITDA
+    // that also holds net cash.
+    let ebitda = row.ebit + row.depreciation;
+    let years_to_repay = if ebitda > 0.0 {
+        net_debt / ebitda.max(0.01 * revenue)
     } else if net_debt > 0.0 {
         1e6
     } else {
@@ -399,6 +424,9 @@ pub fn score_pit_universe(
             .iter()
             .map(|item| format!("not_stated:{item}"));
         assumptions[idx].extend(notes);
+        if !altman_z_applies(row) {
+            assumptions[idx].push(ALTMAN_NOT_APPLICABLE.into());
+        }
     }
     let mut std_rows: Vec<BTreeMap<String, f64>> = vec![BTreeMap::new(); n];
     for idxs in effective_groups.values() {
@@ -425,13 +453,27 @@ pub fn score_pit_universe(
         let sf = &std_rows[idx];
         let raw_acc = accruals_vec[idx];
 
-        let val_b = (sf["bm"] + sf["ep"] + sf["ebit_ev"] + sf["fcf_ev"]) / 4.0;
-        let qual_b = (sf["gp_assets"] + sf["roic"]) / 2.0;
-        let health_b = (sf["altman_z"] + sf["interest_cov"] + sf["net_debt_ebitda_inv"]) / 3.0;
-        let eq_b = (sf["accruals_inv"] + sf["cfo_ni"] + sf["beneish_m_inv"]) / 3.0;
-        let cf_b = (sf["fcf_ev"] + sf["cfo_ni"]) / 2.0;
-        let growth_b = (sf["sales_cagr_3y"] + sf["asset_growth_inv"]) / 2.0;
-        let cap_b = sf["net_share_issuance_inv"];
+        // A bucket is the mean of the factors in it that are known for the company: one it
+        // cannot support is left out, not counted as the middle, so a company missing one
+        // item is not pulled toward the middle of every bucket that item feeds.
+        let bucket = |names: &[&str]| -> f64 {
+            let known: Vec<f64> = (names.iter())
+                .filter(|name| !unknown[idx].contains(*name))
+                .map(|name| sf[*name])
+                .collect();
+            if known.is_empty() {
+                0.0
+            } else {
+                known.iter().sum::<f64>() / known.len() as f64
+            }
+        };
+        let val_b = bucket(&["bm", "ep", "ebit_ev", "fcf_ev"]);
+        let qual_b = bucket(&["gp_assets", "roic"]);
+        let health_b = bucket(&["altman_z", "interest_cov", "net_debt_ebitda_inv"]);
+        let eq_b = bucket(&["accruals_inv", "cfo_ni", "beneish_m_inv"]);
+        let cf_b = bucket(&["fcf_ev", "cfo_ni"]);
+        let growth_b = bucket(&["sales_cagr_3y", "asset_growth_inv"]);
+        let cap_b = bucket(&["net_share_issuance_inv"]);
         let mom_b = sf["momentum_12_1"];
 
         let alpha_score = w.valuation * val_b
@@ -467,6 +509,13 @@ pub fn score_pit_universe(
         if raw_acc > pen.accruals_above {
             m_pen += 0.5;
         }
+        // A change of auditor is often routine, but it is also how trouble with the
+        // accounts first shows: a half point, and said so for a person to look at.
+        let event =
+            |kind: &str| (row.filing_events.iter()).any(|e| e.split(':').next() == Some(kind));
+        if event("auditor_change") {
+            m_pen += 0.5;
+        }
         let l_pen = sf["amihud_illiq"].max(0.0);
         let risk_penalty = pen.distress_weight * d_pen
             + pen.manipulation_weight * m_pen
@@ -496,10 +545,24 @@ pub fn score_pit_universe(
         if row.cfo < 0.0 && row.net_income > 0.0 {
             veto_reasons.push("negative_cfo_positive_ni".into());
         }
+        // Within the year: the company said its earlier statements cannot be relied on, or
+        // could not file a 10-K or 10-Q on time.
+        if event("non_reliance") {
+            veto_reasons.push("non_reliance_on_past_statements".into());
+        }
+        if event("late_filing") {
+            veto_reasons.push("late_filing_notice".into());
+        }
         if row.adv_usd < params.min_adv_usd || row.is_halted || row.is_st {
             veto_reasons.push("illiquidity_or_restricted".into());
         }
 
+        let mut assumptions = assumptions[idx].clone();
+        assumptions.extend(
+            row.filing_events
+                .iter()
+                .map(|e| format!("filing_event:{e}")),
+        );
         results.push(QuantSecurityResult {
             ticker: row.ticker.clone(),
             name: row.name.clone(),
@@ -519,7 +582,7 @@ pub fn score_pit_universe(
             hard_veto: !veto_reasons.is_empty(),
             veto_reasons,
             adv_usd: row.adv_usd,
-            assumptions: assumptions[idx].clone(),
+            assumptions,
         });
     }
 
@@ -554,6 +617,7 @@ mod tests {
             revenue_3y_ago: 700.0,
             gross_profit: 450.0,
             ebit: 260.0,
+            depreciation: 0.0,
             net_income: 150.0,
             interest_expense: 10.0,
             cfo: 220.0,
@@ -582,6 +646,8 @@ mod tests {
             momentum_12_1: 0.10,
             is_halted: false,
             is_st: false,
+            sic: None,
+            filing_events: Vec::new(),
             not_stated: Vec::new(),
         }
     }
@@ -636,6 +702,112 @@ mod tests {
         );
         // What rests on stated items is untouched.
         assert_eq!(rank(&rows, "GAP", "bm").0, rank(&believed, "GAP", "bm").0);
+    }
+
+    /// A bucket is the mean of the factors known for the company: one it cannot support is
+    /// left out, not counted as the middle.
+    #[test]
+    fn a_bucket_is_the_mean_of_what_is_known() {
+        let as_of = AsOfDate::new("2026-02-10").unwrap();
+        let no_gross_profit = PitSecuritySnapshot {
+            not_stated: vec!["gross_profit".into()],
+            roic: 0.40, // the best return on capital of the three
+            ..company("NOGP")
+        };
+        let weaker = PitSecuritySnapshot {
+            roic: 0.10,
+            ..company("B")
+        };
+        let rows = [company("A"), weaker, no_gross_profit];
+        let scored = score_pit_universe(&rows, &as_of, &FactorParams::default());
+        let row = scored.iter().find(|r| r.ticker == "NOGP").unwrap();
+        assert_eq!(
+            (row.std_factors["gp_assets"], row.std_factors["roic"]),
+            (0.0, 1.0)
+        );
+        // Its quality is its return on capital, the best: not halved by a middle.
+        assert_eq!(row.bucket_scores["quality_profitability"], 1.0);
+    }
+
+    /// Altman's Z holds for manufacturing only. An electric utility with a "distress" score
+    /// is neither vetoed nor penalised on it and ranks in the middle on it; a manufacturer
+    /// with the same figures is vetoed, and so is a company whose industry is not given,
+    /// as before the data gave it.
+    #[test]
+    fn altman_z_holds_for_manufacturing_only() {
+        let as_of = AsOfDate::new("2026-02-10").unwrap();
+        // Plant worth ten years of sales and little working capital: Z is 0.73.
+        let heavy = |ticker: &str, sic: Option<u32>| PitSecuritySnapshot {
+            revenue: 200.0,
+            total_assets: 2000.0,
+            prev_total_assets: 1900.0,
+            current_assets: 100.0,
+            current_liabilities: 150.0,
+            retained_earnings: 50.0,
+            total_liabilities: 1400.0,
+            ebit: 120.0,
+            sic,
+            ..company(ticker)
+        };
+        let rows = [
+            company("A"),
+            company("B"),
+            heavy("UTIL", Some(4911)),
+            heavy("MAKER", Some(3523)),
+            heavy("UNKNOWN", None),
+        ];
+        let scored = score_pit_universe(&rows, &as_of, &FactorParams::default());
+        let get = |t: &str| scored.iter().find(|r| r.ticker == t).unwrap();
+        assert!((get("MAKER").raw_factors["altman_z"] - 0.7316).abs() < 1e-3);
+        let utility = get("UTIL");
+        assert!(
+            utility.veto_reasons.is_empty(),
+            "{:?}",
+            utility.veto_reasons
+        );
+        assert_eq!(utility.std_factors["altman_z"], 0.0);
+        assert!(
+            utility
+                .assumptions
+                .contains(&ALTMAN_NOT_APPLICABLE.to_string())
+        );
+        assert!(utility.risk_penalty < get("MAKER").risk_penalty);
+        for vetoed in ["MAKER", "UNKNOWN"] {
+            assert!(get(vetoed).veto_reasons[0].starts_with("distress_zscore"));
+        }
+    }
+
+    /// Within a year of an 8-K saying earlier statements cannot be relied on, or of a notice
+    /// that a report will be late, a company is vetoed; a change of auditor costs a half
+    /// point of the manipulation penalty and is put in front of a person.
+    #[test]
+    fn filings_that_say_the_accounts_went_wrong_count() {
+        let as_of = AsOfDate::new("2026-02-10").unwrap();
+        let with = |ticker: &str, event: &str| PitSecuritySnapshot {
+            filing_events: vec![format!("{event}:2025-11-03")],
+            ..company(ticker)
+        };
+        let rows = [
+            company("A"),
+            with("RESTATED", "non_reliance"),
+            with("LATE", "late_filing"),
+            with("AUDITOR", "auditor_change"),
+        ];
+        let scored = score_pit_universe(&rows, &as_of, &FactorParams::default());
+        let get = |t: &str| scored.iter().find(|r| r.ticker == t).unwrap();
+        assert_eq!(
+            get("RESTATED").veto_reasons,
+            ["non_reliance_on_past_statements"]
+        );
+        assert_eq!(get("LATE").veto_reasons, ["late_filing_notice"]);
+        let auditor = get("AUDITOR");
+        assert!(auditor.veto_reasons.is_empty());
+        assert!((auditor.risk_penalty - get("A").risk_penalty - 0.15 * 0.5).abs() < 1e-4);
+        assert!(
+            auditor
+                .assumptions
+                .contains(&"filing_event:auditor_change:2025-11-03".to_string())
+        );
     }
 
     #[test]
@@ -703,5 +875,24 @@ mod tests {
         assert_eq!(factor(&ordinary, "ebit_ev"), 260.0 / 950.0);
         assert_eq!(factor(&ordinary, "cfo_ni"), 220.0 / 150.0);
         assert_eq!(factor(&ordinary, "net_debt_ebitda_inv"), 50.0 / 260.0);
+    }
+
+    /// Net debt is set against EBITDA: depreciation and amortisation are added back to
+    /// operating income, so plant-heavy companies are not counted as more indebted than the
+    /// cash they earn says. A report without them leaves the factor unknown.
+    #[test]
+    fn net_debt_is_measured_in_years_of_ebitda() {
+        let plant = PitSecuritySnapshot {
+            total_debt: 600.0,
+            depreciation: 140.0,
+            ..company("PLANT")
+        };
+        // Net debt 600 - 200 = 400, over 260 + 140 = 400: one year.
+        assert_eq!(factor(&plant, "net_debt_ebitda_inv"), -1.0);
+        let silent = PitSecuritySnapshot {
+            not_stated: vec!["depreciation".into()],
+            ..plant
+        };
+        assert!(unknown_factors(&silent).contains("net_debt_ebitda_inv"));
     }
 }

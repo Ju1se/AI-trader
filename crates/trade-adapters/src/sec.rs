@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use regex::Regex;
 use serde_json::Value;
-use trade_core::{PASSAGES, day_number};
+use trade_core::{PASSAGES, date_of_day, day_number};
 
 /// The `source` of every text taken from a 10-K.
 pub const SOURCE_10K: &str = "SEC_EDGAR_10K";
@@ -294,8 +294,109 @@ pub struct AnnualFiling {
     /// The SEC's accession number: the filing's identity, and what a citation points at.
     pub accession: String,
     pub filed: String,
+    /// When the SEC accepted it, as its list states it (`2021-06-30T20:57:07.000Z`, in
+    /// UTC); empty when the list does not say.
+    pub accepted: String,
     pub period: String,
     pub document: String,
+}
+
+impl AnnualFiling {
+    /// The first day whose close may act on this filing: the day it was accepted if that
+    /// was before the 4 p.m. close in New York, else the next day. A 10-K accepted at 4:57
+    /// p.m. carries that day as its filing date, but nobody could trade on it at that
+    /// day's close. Without an acceptance time, the day after the filing date.
+    pub fn public_from(&self) -> String {
+        first_close(&self.filed, &self.accepted)
+    }
+}
+
+/// The first day whose close may act on a filing dated `filed` and accepted at `accepted`
+/// (UTC, possibly empty): see [`AnnualFiling::public_from`].
+pub fn first_close(filed: &str, accepted: &str) -> String {
+    match eastern(accepted) {
+        Some((day, minute)) if minute < 16 * 60 => date_of_day(day),
+        Some((day, _)) => date_of_day(day + 1),
+        None => date_of_day(day_number(filed) + 1),
+    }
+}
+
+/// A filing that says something went wrong with the accounts, from the SEC's lists of a
+/// company's filings: a notice that a 10-K or 10-Q will be late (form 12b-25, listed as
+/// NT 10-K or NT 10-Q), or an 8-K reporting a change of auditor (item 4.01) or that earlier
+/// statements should no longer be relied on (item 4.02).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilingEvent {
+    pub accession: String,
+    /// `late_filing`, `auditor_change` or `non_reliance`.
+    pub kind: &'static str,
+    pub form: String,
+    pub filed: String,
+    pub public_from: String,
+}
+
+/// The events in `pages`, oldest first, each filing once.
+pub fn filing_events(pages: &[Value]) -> Vec<FilingEvent> {
+    let mut found = Vec::new();
+    for page in pages {
+        let list = page.pointer("/filings/recent").unwrap_or(page);
+        let column = |name: &str| list[name].as_array().cloned().unwrap_or_default();
+        let text = |cell: &Value| cell.as_str().unwrap_or_default().to_string();
+        let (forms, accessions, filed, accepted, items) = (
+            column("form"),
+            column("accessionNumber"),
+            column("filingDate"),
+            column("acceptanceDateTime"),
+            column("items"),
+        );
+        for (k, form) in forms.iter().map(text).enumerate() {
+            let cell = |cells: &[Value]| cells.get(k).map(text).unwrap_or_default();
+            let listed = cell(&items);
+            let item = |code: &str| listed.split(',').any(|i| i.trim() == code);
+            let eight_k = form == "8-K" || form == "8-K/A";
+            let kinds = [
+                (
+                    form.starts_with("NT 10-K") || form.starts_with("NT 10-Q"),
+                    "late_filing",
+                ),
+                (eight_k && item("4.01"), "auditor_change"),
+                (eight_k && item("4.02"), "non_reliance"),
+            ];
+            for (_, kind) in kinds.into_iter().filter(|(is, _)| *is) {
+                let (date, at) = (cell(&filed), cell(&accepted));
+                found.push(FilingEvent {
+                    accession: cell(&accessions),
+                    kind,
+                    form: form.clone(),
+                    public_from: first_close(&date, &at),
+                    filed: date,
+                });
+            }
+        }
+    }
+    found.sort_by(|a, b| (&a.filed, &a.accession, a.kind).cmp(&(&b.filed, &b.accession, b.kind)));
+    found.dedup_by(|a, b| a.accession == b.accession && a.kind == b.kind);
+    found
+}
+
+/// A UTC time (`YYYY-MM-DDTHH:MM...`) in New York: the day number and the minute of that
+/// day. Daylight time runs from 2 a.m. on the second Sunday of March to 2 a.m. on the first
+/// Sunday of November, the rule since 2007.
+fn eastern(utc: &str) -> Option<(i64, i64)> {
+    let number = |range: std::ops::Range<usize>| utc.get(range)?.parse::<i64>().ok();
+    let (hour, minute) = (number(11..13)?, number(14..16)?);
+    let year = utc.get(..4)?;
+    let at = day_number(utc.get(..10)?) * 1_440 + hour * 60 + minute;
+    // The Sunday on or after the first of a month, plus `weeks`, at `hour` UTC.
+    let sunday = |month: &str, weeks: i64, hour: i64| {
+        let first = day_number(&format!("{year}-{month}-01"));
+        let to_sunday = (3 - first).rem_euclid(7); // 1970-01-04 was a Sunday
+        (first + to_sunday + 7 * weeks) * 1_440 + hour * 60
+    };
+    // 2 a.m. standard time is 7 a.m. UTC; 2 a.m. daylight time is 6 a.m. UTC.
+    let summer = (sunday("03", 1, 7)..sunday("11", 0, 6)).contains(&at);
+    let local = at - if summer { 4 * 60 } else { 5 * 60 };
+    Some((local.div_euclid(1_440), local.rem_euclid(1_440)))
 }
 
 /// The 10-K filings in the SEC's lists of a company's filings, oldest first. `pages` are the
@@ -307,10 +408,11 @@ pub fn annual_filings(pages: &[Value]) -> Vec<AnnualFiling> {
         let list = page.pointer("/filings/recent").unwrap_or(page);
         let column = |name: &str| list[name].as_array().cloned().unwrap_or_default();
         let text = |cell: &Value| cell.as_str().unwrap_or_default().to_string();
-        let (forms, accessions, filed, periods, documents) = (
+        let (forms, accessions, filed, accepted, periods, documents) = (
             column("form"),
             column("accessionNumber"),
             column("filingDate"),
+            column("acceptanceDateTime"),
             column("reportDate"),
             column("primaryDocument"),
         );
@@ -320,6 +422,7 @@ pub fn annual_filings(pages: &[Value]) -> Vec<AnnualFiling> {
                 found.push(AnnualFiling {
                     accession: cell(&accessions),
                     filed: cell(&filed),
+                    accepted: cell(&accepted),
                     period: cell(&periods),
                     document: cell(&documents),
                 });
@@ -368,6 +471,7 @@ const TAGS: &[(&str, &[&str])] = &[
                            "InterestAndDebtExpense", "InterestExpenseLongTermDebt",
                            "InterestPaidNet", "InterestPaid"]),
     ("sga", &["SellingGeneralAndAdministrativeExpense"]),
+    ("income_tax", &["IncomeTaxExpenseBenefit"]),
     ("total_assets", &["Assets"]),
     ("equity", &["StockholdersEquity",
                  "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"]),
@@ -386,8 +490,10 @@ const TAGS: &[(&str, &[&str])] = &[
     ("capex", &["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets",
                 "PaymentsToAcquireOilAndGasPropertyAndEquipment", "PaymentsForCapitalImprovements"]),
     ("sbc", &["ShareBasedCompensation", "AllocatedShareBasedCompensationExpense"]),
+    // The last is the cash-flow add-back with the accretion of retirement obligations in it,
+    // as utilities and, from 2020, Walmart tag it.
     ("depreciation", &["DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
-                       "Depreciation"]),
+                       "Depreciation", "DepreciationAmortizationAndAccretionNet"]),
 ];
 /// Without one tag for all debt, it is the sum of these, where tagged.
 const DEBT_PARTS: &[&[&str]] = &[
@@ -1693,6 +1799,78 @@ pub(crate) mod tests {
         }}})
     }
 
+    /// Late-filing notices and 8-Ks about the auditor or restated accounts are found in the
+    /// lists, each once; other forms and items are not events.
+    #[test]
+    fn the_lists_say_when_accounts_went_wrong() {
+        let listed = json!({"filings": {"recent": {
+            "form": ["8-K", "NT 10-K", "8-K", "10-K", "8-K/A", "NT 11-K"],
+            "accessionNumber": ["E1", "E2", "E3", "A1", "E1", "E4"],
+            "filingDate": ["2006-08-04", "2006-12-15", "2014-07-30", "2007-01-01", "2006-08-04", "2008-06-30"],
+            "acceptanceDateTime": ["2006-08-04T21:00:00.000Z", "", "2014-07-30T12:00:00.000Z",
+                                   "", "2006-08-04T21:00:00.000Z", ""],
+            "items": ["2.02,4.02,9.01", "", "4.01,9.01", "", "2.02,4.02,9.01", ""],
+            "reportDate": ["", "", "", "2006-09-30", "", ""],
+            "primaryDocument": ["", "", "", "a.htm", "", ""],
+        }}});
+        let events = filing_events(&[listed]);
+        let seen: Vec<(&str, &str, &str)> = (events.iter())
+            .map(|e| (e.kind, e.filed.as_str(), e.public_from.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                // Accepted at 5 p.m. New York time: public from the next day.
+                ("non_reliance", "2006-08-04", "2006-08-05"),
+                // No acceptance time: the day after the filing date.
+                ("late_filing", "2006-12-15", "2006-12-16"),
+                ("auditor_change", "2014-07-30", "2014-07-30"),
+            ]
+        );
+    }
+
+    /// A filing counts from the first close after the SEC accepted it, in New York time.
+    /// General Mills' 10-Ks are the cases: one accepted at 4:57 p.m. carries that day as its
+    /// filing date but could not be traded on until the next day.
+    #[test]
+    fn a_filing_counts_from_the_first_close_after_it_was_accepted() {
+        let from = |filed: &str, accepted: &str| {
+            let filing = AnnualFiling {
+                accession: "A".into(),
+                filed: filed.into(),
+                accepted: accepted.into(),
+                period: "2021-05-30".into(),
+                document: "a.htm".into(),
+            };
+            filing.public_from()
+        };
+        // Summer: New York is four hours behind UTC.
+        assert_eq!(from("2021-06-30", "2021-06-30T20:57:07.000Z"), "2021-07-01");
+        assert_eq!(from("2024-06-26", "2024-06-26T18:50:47.000Z"), "2024-06-26");
+        // Accepted the evening before: dated the next day, public before it opened.
+        assert_eq!(from("2019-06-28", "2019-06-28T00:12:37.000Z"), "2019-06-28");
+        // Winter: five hours behind. 4:30 p.m. is after the close, 3:59 p.m. before it.
+        assert_eq!(from("2020-02-13", "2020-02-13T21:30:00.000Z"), "2020-02-14");
+        assert_eq!(from("2020-02-13", "2020-02-13T20:59:00.000Z"), "2020-02-13");
+        // The clocks went forward on 14 March 2021: 8:30 p.m. UTC is 3:30 p.m. the Friday
+        // before and 4:30 p.m. the Monday after.
+        assert_eq!(from("2021-03-12", "2021-03-12T20:30:00.000Z"), "2021-03-12");
+        assert_eq!(from("2021-03-15", "2021-03-15T20:30:00.000Z"), "2021-03-16");
+        // And back on 7 November 2021.
+        assert_eq!(from("2021-11-05", "2021-11-05T20:30:00.000Z"), "2021-11-06");
+        assert_eq!(from("2021-11-08", "2021-11-08T20:30:00.000Z"), "2021-11-08");
+        // Without an acceptance time: the day after the filing date.
+        assert_eq!(from("2021-06-30", ""), "2021-07-01");
+        // The list states it, and it is kept.
+        let listed = json!({"filings": {"recent": {
+            "form": ["10-K"], "accessionNumber": ["A"], "filingDate": ["2021-06-30"],
+            "acceptanceDateTime": ["2021-06-30T20:57:07.000Z"], "reportDate": ["2021-05-30"],
+            "primaryDocument": ["a.htm"],
+        }}});
+        let filings = annual_filings(&[listed]);
+        assert_eq!(filings[0].public_from(), "2021-07-01");
+    }
+
     #[test]
     fn a_report_holds_what_its_own_filing_said() {
         let filings = annual_filings(&[submissions()]);
@@ -2323,6 +2501,7 @@ pub(crate) mod tests {
         let filing = AnnualFiling {
             accession: "0000000000-11-000001".into(),
             filed: "2011-10-26".into(),
+            accepted: String::new(),
             period: "2011-09-24".into(),
             document: "a.htm".into(),
         };

@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use trade_core::{
     AsOfDate, FilingDate, PeriodEndDate, PitMarketSource, PitSecuritySnapshot, ReadOnlyPitView,
-    UntrustedFiling,
+    UntrustedFiling, date_of_day, day_number,
 };
 
 /// Fields the point-in-time rules look at are typed; `rest` keeps the others as they are.
@@ -35,9 +35,19 @@ struct Financial {
     record_id: String,
     ticker: String,
     filing_date: String,
+    /// The first day whose close may use it. Data built before this was recorded uses the
+    /// filing date.
+    #[serde(default)]
+    public_from: Option<String>,
     period_end: String,
     #[serde(flatten)]
     rest: Map<String, Value>,
+}
+
+impl Financial {
+    fn public_from(&self) -> &str {
+        self.public_from.as_deref().unwrap_or(&self.filing_date)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -48,18 +58,44 @@ struct Price {
     /// plain close is used. Never part of a snapshot.
     #[serde(default)]
     adj_close: Option<f64>,
+    /// The next trading day's adjusted close: what a decision at this close trades at. For
+    /// returns only, and never part of a snapshot, since it lies in this row's future.
+    #[serde(default)]
+    next_adj_close: Option<f64>,
+    /// Typed only so that it never reaches a snapshot.
+    #[serde(default)]
+    #[allow(dead_code)]
+    next_trade_date: Option<String>,
     #[serde(flatten)]
     rest: Map<String, Value>,
 }
 
 impl Price {
-    /// The price to measure a holder's return with.
-    fn for_returns(&self) -> Result<f64, String> {
-        self.adj_close
+    /// The price a holding is bought or sold at by a decision at this row's close: the next
+    /// trading day's close where the data gives it, else this one.
+    fn traded_at(&self) -> Result<f64, String> {
+        self.next_adj_close
+            .or(self.adj_close)
             .or_else(|| self.rest.get("close_price")?.as_f64())
             .filter(|p| *p > 0.0)
             .ok_or_else(|| format!("bad_price:{}:{}", self.ticker, self.trade_date))
     }
+}
+
+/// A broad market index, as month-end rows like the securities' own.
+#[derive(Debug, Deserialize)]
+struct Index {
+    #[serde(default)]
+    ticker: String,
+    prices: Vec<IndexPrice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IndexPrice {
+    trade_date: String,
+    adj_close: f64,
+    #[serde(default)]
+    next_adj_close: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,7 +107,16 @@ struct Filing {
     section: String,
     period_end: String,
     filing_date: String,
+    /// As for [`Financial`]: when it may be used, with the filing date as the fallback.
+    #[serde(default)]
+    public_from: Option<String>,
     content: String,
+}
+
+impl Filing {
+    fn public_from(&self) -> &str {
+        self.public_from.as_deref().unwrap_or(&self.filing_date)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -85,6 +130,30 @@ struct Fixture {
     /// What whoever built this data says about it, such as how the universe was chosen.
     #[serde(default)]
     assumptions: Vec<String>,
+    #[serde(default)]
+    index: Option<Index>,
+    #[serde(default)]
+    events: Vec<Event>,
+}
+
+/// A filing that says something went wrong with the accounts.
+#[derive(Debug, Deserialize)]
+struct Event {
+    ticker: String,
+    kind: String,
+    filing_date: String,
+    public_from: String,
+}
+
+/// The events of `ticker` in the year before `as_of`: public by its close, and not older,
+/// as `kind:filing date`.
+fn within_a_year(events: &[Event], ticker: &str, as_of: &AsOfDate) -> Vec<String> {
+    let year_before = date_of_day(day_number(as_of.as_str()) - 365);
+    (events.iter())
+        .filter(|e| e.ticker == ticker && e.public_from.as_str() <= as_of.as_str())
+        .filter(|e| e.public_from > year_before)
+        .map(|e| format!("{}:{}", e.kind, e.filing_date))
+        .collect()
 }
 
 /// Market data loaded from a fixture. Cheap to clone.
@@ -144,7 +213,7 @@ impl FixtureMarket {
                     .0
                     .financials
                     .iter()
-                    .filter(|f| f.ticker == s.ticker && f.filing_date.as_str() <= day)
+                    .filter(|f| f.ticker == s.ticker && f.public_from() <= day)
                     .max_by(|a, b| {
                         (&a.filing_date, &a.period_end).cmp(&(&b.filing_date, &b.period_end))
                     })?;
@@ -166,12 +235,12 @@ impl FixtureMarket {
         self.0
             .filings
             .iter()
-            .any(|f| f.record_id == record_id && filed(&f.filing_date))
+            .any(|f| f.record_id == record_id && filed(f.public_from()))
             || self
                 .0
                 .financials
                 .iter()
-                .any(|f| f.record_id == record_id && filed(&f.filing_date))
+                .any(|f| f.record_id == record_id && filed(f.public_from()))
     }
 
     /// Where a filing came from, such as `SEC_EDGAR_10K`. `None` for a record that is not a
@@ -180,6 +249,11 @@ impl FixtureMarket {
         let filings = &self.0.filings;
         let filing = filings.iter().find(|f| f.record_id == record_id)?;
         Some(filing.source.as_str())
+    }
+
+    /// The market index the data carries, by its ticker, if any.
+    pub fn index(&self) -> Option<&str> {
+        self.0.index.as_ref().map(|i| i.ticker.as_str())
     }
 
     /// The last day with a price: the latest date this data can answer for.
@@ -198,7 +272,7 @@ impl FixtureMarket {
     /// The day the latest accounts of `ticker` public on `as_of` were filed.
     fn accounts_filed(&self, ticker: &str, as_of: &AsOfDate) -> Option<&str> {
         let filed = (self.0.financials.iter())
-            .filter(|f| f.ticker == ticker && f.filing_date.as_str() <= as_of.as_str());
+            .filter(|f| f.ticker == ticker && f.public_from() <= as_of.as_str());
         filed.map(|f| f.filing_date.as_str()).max()
     }
 
@@ -207,7 +281,7 @@ impl FixtureMarket {
             .0
             .filings
             .iter()
-            .filter(|f| f.ticker == ticker && f.filing_date.as_str() <= as_of.as_str())
+            .filter(|f| f.ticker == ticker && f.public_from() <= as_of.as_str())
             .collect();
         visible.sort_by(|a, b| {
             b.filing_date
@@ -293,7 +367,11 @@ impl PitMarketSource for FixtureMarket {
     ) -> Result<Vec<PitSecuritySnapshot>, String> {
         self.active(as_of, markets)
             .into_iter()
-            .map(|(s, f, p)| snapshot_of(s, f, p))
+            .map(|(s, f, p)| {
+                let mut snapshot = snapshot_of(s, f, p)?;
+                snapshot.filing_events = within_a_year(&self.0.events, &s.ticker, as_of);
+                Ok(snapshot)
+            })
             .collect()
     }
 
@@ -324,10 +402,29 @@ impl PitMarketSource for FixtureMarket {
                     .ok_or_else(|| format!("missing_price:{ticker}:{end}"))?;
                 Ok((
                     ticker.clone(),
-                    sold.for_returns()? / bought.for_returns()? - 1.0,
+                    sold.traded_at()? / bought.traded_at()? - 1.0,
                 ))
             })
             .collect()
+    }
+
+    fn get_market_return(&self, from: &AsOfDate, to: &AsOfDate) -> Result<Option<f64>, String> {
+        let Some(index) = &self.0.index else {
+            return Ok(None);
+        };
+        let on = |day: &str| {
+            (index.prices.iter())
+                .filter(|p| p.trade_date.as_str() <= day)
+                .max_by(|a, b| a.trade_date.cmp(&b.trade_date))
+        };
+        let (Some(bought), Some(sold)) = (on(from.as_str()), on(to.as_str())) else {
+            return Ok(None);
+        };
+        let traded = |p: &IndexPrice| p.next_adj_close.unwrap_or(p.adj_close);
+        if sold.trade_date <= bought.trade_date || traded(bought) <= 0.0 {
+            return Ok(None);
+        }
+        Ok(Some(traded(sold) / traded(bought) - 1.0))
     }
 }
 
@@ -451,6 +548,100 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// An event counts from its first close and for a year: not before, not after.
+    #[test]
+    fn an_event_counts_for_the_year_after_it_was_public() {
+        let event = |ticker: &str, public: &str| Event {
+            ticker: ticker.into(),
+            kind: "auditor_change".into(),
+            filing_date: "2014-07-30".into(),
+            public_from: public.into(),
+        };
+        let events = [event("HON", "2014-07-31"), event("ABT", "2014-07-31")];
+        let on = |d: &str| within_a_year(&events, "HON", &AsOfDate::new(d).unwrap());
+        assert!(on("2014-07-30").is_empty());
+        assert_eq!(on("2014-07-31"), ["auditor_change:2014-07-30"]);
+        assert_eq!(on("2015-07-30").len(), 1);
+        assert!(on("2015-07-31").is_empty());
+    }
+
+    /// A decision at a close trades at the next day's close where the data gives it, for
+    /// the securities and the index alike; the next day's price never reaches a snapshot.
+    #[test]
+    fn a_decision_at_a_close_trades_at_the_next_one() {
+        let data = serde_json::json!({
+            "securities": [{"ticker": "A", "market": "US", "list_date": "2000-01-01"}],
+            "financials": [{"record_id": "F", "ticker": "A", "filing_date": "2023-02-01",
+                            "period_end": "2022-12-31"}],
+            "prices": [
+                {"ticker": "A", "trade_date": "2024-01-31", "adj_close": 100.0,
+                 "next_trade_date": "2024-02-01", "next_adj_close": 110.0},
+                {"ticker": "A", "trade_date": "2024-02-29", "adj_close": 120.0,
+                 "next_trade_date": "2024-03-01", "next_adj_close": 121.0},
+                {"ticker": "A", "trade_date": "2024-03-28", "adj_close": 130.0},
+            ],
+            "filings": [],
+            "index": {"ticker": "SPY", "prices": [
+                {"trade_date": "2024-01-31", "adj_close": 400.0, "next_adj_close": 404.0},
+                {"trade_date": "2024-03-28", "adj_close": 420.0},
+            ]},
+        });
+        let market = FixtureMarket::parse(&data.to_string()).unwrap();
+        let day = |d: &str| AsOfDate::new(d).unwrap();
+        let us = ["US".to_string()];
+        // Bought at 110 the day after January's close, sold at 121 the day after February's.
+        let earned = market
+            .get_returns(&day("2024-01-31"), &day("2024-02-29"), &us)
+            .unwrap();
+        assert!((earned["A"] - 0.1).abs() < 1e-12, "{earned:?}");
+        // The last row has no next day: it trades at its own close.
+        let earned = market
+            .get_returns(&day("2024-02-29"), &day("2024-03-28"), &us)
+            .unwrap();
+        assert!(
+            (earned["A"] - (130.0 / 121.0 - 1.0)).abs() < 1e-12,
+            "{earned:?}"
+        );
+        let index = market
+            .get_market_return(&day("2024-01-31"), &day("2024-03-28"))
+            .unwrap();
+        assert!((index.unwrap() - (420.0 / 404.0 - 1.0)).abs() < 1e-12);
+        assert_eq!(market.index(), Some("SPY"));
+    }
+
+    /// A report accepted after the close counts from the next day, its figures and its texts
+    /// alike. Data that does not say when falls back to the filing date.
+    #[test]
+    fn a_report_counts_from_its_first_close() {
+        let data = serde_json::json!({
+            "securities": [{"ticker": "GIS", "market": "US", "list_date": "2000-01-01"}],
+            "financials": [
+                {"record_id": "FY20", "ticker": "GIS", "filing_date": "2020-07-02",
+                 "period_end": "2020-05-31"},
+                {"record_id": "FY21", "ticker": "GIS", "filing_date": "2021-06-30",
+                 "public_from": "2021-07-01", "period_end": "2021-05-30"},
+            ],
+            "prices": [],
+            "filings": [{"record_id": "FY21:mdna", "ticker": "GIS", "source": "SEC_EDGAR_10K",
+                         "section": "mdna", "period_end": "2021-05-30",
+                         "filing_date": "2021-06-30", "public_from": "2021-07-01",
+                         "content": "text"}],
+        });
+        let market = FixtureMarket::parse(&data.to_string()).unwrap();
+        let day = |d: &str| AsOfDate::new(d).unwrap();
+        assert!(market.record_public("FY20", &day("2020-07-02")));
+        for record in ["FY21", "FY21:mdna"] {
+            assert!(
+                !market.record_public(record, &day("2021-06-30")),
+                "{record}"
+            );
+            assert!(market.record_public(record, &day("2021-07-01")), "{record}");
+        }
+        let view = market.view(vec!["US".into()], BTreeMap::new());
+        let read = |d: &str| view.get_pit_filings("GIS", &day(d)).unwrap().len();
+        assert_eq!((read("2021-06-30"), read("2021-07-01")), (0, 1));
     }
 
     /// Returns run from one date to the next, for exactly the securities in the first

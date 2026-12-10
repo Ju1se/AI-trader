@@ -349,12 +349,15 @@ pub async fn build_root(args: &DataArgs) -> Result<Value, String> {
         .map_err(|e| format!("{}: {e}", fixture.display()))
         .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))?;
     let quarters = (args.years * 4) as usize;
-    let built = build_dataset(
+    let mut built = build_dataset(
         &companies,
         &benchmark,
         &calibration["agent_calibration"],
         quarters,
     );
+    if built.market["index"].is_object() {
+        built.market["index"]["ticker"] = json!(args.benchmark);
+    }
     let (market, mut run) = (&built.market, built.run.clone());
     run["failed"] = Value::Object(failed);
     run["text_from"] = json!(text_since);
