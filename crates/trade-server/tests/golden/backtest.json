@@ -7,6 +7,7 @@
       "excess_return": 0.126096,
       "gross_return": 0.103092,
       "left_universe": [],
+      "market_return": null,
       "max_adv_participation": 0.0133,
       "month_ends": [],
       "net_return": 0.101592,
@@ -30,6 +31,7 @@
       "excess_return": 0.132035,
       "gross_return": 0.07595,
       "left_universe": [],
+      "market_return": null,
       "max_adv_participation": 0.0003,
       "month_ends": [],
       "net_return": 0.075918,
@@ -55,6 +57,7 @@
       "left_universe": [
         "DEBT_FAIL"
       ],
+      "market_return": null,
       "max_adv_participation": 0.0002,
       "month_ends": [],
       "net_return": 0.063106,
@@ -128,6 +131,7 @@
     "information_ratio": null,
     "insufficient_sample": true,
     "left_universe": 1,
+    "market": null,
     "max_adv_participation": 0.0133,
     "max_drawdown": null,
     "mean_excess_return": 0.127477,

@@ -58,18 +58,44 @@ struct Price {
     /// plain close is used. Never part of a snapshot.
     #[serde(default)]
     adj_close: Option<f64>,
+    /// The next trading day's adjusted close: what a decision at this close trades at. For
+    /// returns only, and never part of a snapshot, since it lies in this row's future.
+    #[serde(default)]
+    next_adj_close: Option<f64>,
+    /// Typed only so that it never reaches a snapshot.
+    #[serde(default)]
+    #[allow(dead_code)]
+    next_trade_date: Option<String>,
     #[serde(flatten)]
     rest: Map<String, Value>,
 }
 
 impl Price {
-    /// The price to measure a holder's return with.
-    fn for_returns(&self) -> Result<f64, String> {
-        self.adj_close
+    /// The price a holding is bought or sold at by a decision at this row's close: the next
+    /// trading day's close where the data gives it, else this one.
+    fn traded_at(&self) -> Result<f64, String> {
+        self.next_adj_close
+            .or(self.adj_close)
             .or_else(|| self.rest.get("close_price")?.as_f64())
             .filter(|p| *p > 0.0)
             .ok_or_else(|| format!("bad_price:{}:{}", self.ticker, self.trade_date))
     }
+}
+
+/// A broad market index, as month-end rows like the securities' own.
+#[derive(Debug, Deserialize)]
+struct Index {
+    #[serde(default)]
+    ticker: String,
+    prices: Vec<IndexPrice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IndexPrice {
+    trade_date: String,
+    adj_close: f64,
+    #[serde(default)]
+    next_adj_close: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,6 +130,8 @@ struct Fixture {
     /// What whoever built this data says about it, such as how the universe was chosen.
     #[serde(default)]
     assumptions: Vec<String>,
+    #[serde(default)]
+    index: Option<Index>,
 }
 
 /// Market data loaded from a fixture. Cheap to clone.
@@ -199,6 +227,11 @@ impl FixtureMarket {
         let filings = &self.0.filings;
         let filing = filings.iter().find(|f| f.record_id == record_id)?;
         Some(filing.source.as_str())
+    }
+
+    /// The market index the data carries, by its ticker, if any.
+    pub fn index(&self) -> Option<&str> {
+        self.0.index.as_ref().map(|i| i.ticker.as_str())
     }
 
     /// The last day with a price: the latest date this data can answer for.
@@ -343,10 +376,29 @@ impl PitMarketSource for FixtureMarket {
                     .ok_or_else(|| format!("missing_price:{ticker}:{end}"))?;
                 Ok((
                     ticker.clone(),
-                    sold.for_returns()? / bought.for_returns()? - 1.0,
+                    sold.traded_at()? / bought.traded_at()? - 1.0,
                 ))
             })
             .collect()
+    }
+
+    fn get_market_return(&self, from: &AsOfDate, to: &AsOfDate) -> Result<Option<f64>, String> {
+        let Some(index) = &self.0.index else {
+            return Ok(None);
+        };
+        let on = |day: &str| {
+            (index.prices.iter())
+                .filter(|p| p.trade_date.as_str() <= day)
+                .max_by(|a, b| a.trade_date.cmp(&b.trade_date))
+        };
+        let (Some(bought), Some(sold)) = (on(from.as_str()), on(to.as_str())) else {
+            return Ok(None);
+        };
+        let traded = |p: &IndexPrice| p.next_adj_close.unwrap_or(p.adj_close);
+        if sold.trade_date <= bought.trade_date || traded(bought) <= 0.0 {
+            return Ok(None);
+        }
+        Ok(Some(traded(sold) / traded(bought) - 1.0))
     }
 }
 
@@ -470,6 +522,50 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A decision at a close trades at the next day's close where the data gives it, for
+    /// the securities and the index alike; the next day's price never reaches a snapshot.
+    #[test]
+    fn a_decision_at_a_close_trades_at_the_next_one() {
+        let data = serde_json::json!({
+            "securities": [{"ticker": "A", "market": "US", "list_date": "2000-01-01"}],
+            "financials": [{"record_id": "F", "ticker": "A", "filing_date": "2023-02-01",
+                            "period_end": "2022-12-31"}],
+            "prices": [
+                {"ticker": "A", "trade_date": "2024-01-31", "adj_close": 100.0,
+                 "next_trade_date": "2024-02-01", "next_adj_close": 110.0},
+                {"ticker": "A", "trade_date": "2024-02-29", "adj_close": 120.0,
+                 "next_trade_date": "2024-03-01", "next_adj_close": 121.0},
+                {"ticker": "A", "trade_date": "2024-03-28", "adj_close": 130.0},
+            ],
+            "filings": [],
+            "index": {"ticker": "SPY", "prices": [
+                {"trade_date": "2024-01-31", "adj_close": 400.0, "next_adj_close": 404.0},
+                {"trade_date": "2024-03-28", "adj_close": 420.0},
+            ]},
+        });
+        let market = FixtureMarket::parse(&data.to_string()).unwrap();
+        let day = |d: &str| AsOfDate::new(d).unwrap();
+        let us = ["US".to_string()];
+        // Bought at 110 the day after January's close, sold at 121 the day after February's.
+        let earned = market
+            .get_returns(&day("2024-01-31"), &day("2024-02-29"), &us)
+            .unwrap();
+        assert!((earned["A"] - 0.1).abs() < 1e-12, "{earned:?}");
+        // The last row has no next day: it trades at its own close.
+        let earned = market
+            .get_returns(&day("2024-02-29"), &day("2024-03-28"), &us)
+            .unwrap();
+        assert!(
+            (earned["A"] - (130.0 / 121.0 - 1.0)).abs() < 1e-12,
+            "{earned:?}"
+        );
+        let index = market
+            .get_market_return(&day("2024-01-31"), &day("2024-03-28"))
+            .unwrap();
+        assert!((index.unwrap() - (420.0 / 404.0 - 1.0)).abs() < 1e-12);
+        assert_eq!(market.index(), Some("SPY"));
     }
 
     /// A report accepted after the close counts from the next day, its figures and its texts

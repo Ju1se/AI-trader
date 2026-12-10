@@ -749,6 +749,11 @@ pub fn build(
                 "is_halted": false,
                 "is_st": false,
             });
+            // A decision at this close trades at the next one.
+            if let Some(next) = days.get(i + 1) {
+                row["next_trade_date"] = json!(next.date);
+                row["next_adj_close"] = json!(next.adj_close);
+            }
             let on_file = records
                 .iter()
                 .filter(|r| r.public <= day.date)
@@ -815,13 +820,31 @@ pub fn build(
             "insider_net_buy_usd": "not in the reports; 0",
             "not_stated": "an item a report does not tag gets a placeholder and is listed in the row's not_stated; the factors that need it rank in the middle for that company and no veto is taken from them",
             "operating_income": "as tagged, or income before taxes plus interest expense",
+            "trading": "a rebalance decided at a month-end close buys and sells at the next trading day's close (next_adj_close on each price row); the last day fetched has no next day and trades at its own close",
+            "index": "the benchmark's month-end prices, traded the same way, for comparing with the market",
             "sic": "each security's SEC industry code: Altman's Z is ranked, penalised and vetoed on for manufacturing (SIC 2000-3999) only, the firms it was estimated on, and left neutral elsewhere",
             "wacc": "4% plus 5.5% times the stock's three-year monthly beta to the benchmark before the filing, kept between 6% and 12%",
             "roic": format!("EBIT after a {:.0}% tax rate, over equity plus debt minus cash", TAX_RATE * 100.0),
             "texts": "the business, risk-factor, legal-proceedings, management-discussion and controls sections of each 10-K, cut to a fixed length; and as section `passages`, what a search of the rest of the report (the auditor's report, the notes, what lies beyond a section's cut) finds around the words a vetoing item is stated in",
         },
     });
-    let market = json!({
+    // The market index as month-end rows, traded like the securities: for the backtest's
+    // comparison with the market, which a universe of today's companies flatters.
+    let index_days = &benchmark.days;
+    let index: Vec<Value> = (0..index_days.len())
+        .filter(|&i| {
+            (index_days.get(i + 1)).is_none_or(|next| next.date[..7] != index_days[i].date[..7])
+        })
+        .map(|i| {
+            let mut row =
+                json!({"trade_date": index_days[i].date, "adj_close": index_days[i].adj_close});
+            if let Some(next) = index_days.get(i + 1) {
+                row["next_adj_close"] = json!(next.adj_close);
+            }
+            row
+        })
+        .collect();
+    let mut market = json!({
         "securities": securities,
         "financials": financials,
         "prices": prices,
@@ -836,8 +859,12 @@ pub fn build(
             "costs:prices_are_daily_closes_without_spreads",
             "liquidity:adv_is_the_20_day_average_dollar_volume",
             "data:items_a_report_does_not_tag_are_left_neutral_not_guessed",
+            "look_ahead:trades_are_at_the_close_of_the_trading_day_after_the_decision",
         ],
     });
+    if !index.is_empty() {
+        market["index"] = json!({ "prices": index });
+    }
     Dataset { market, run }
 }
 
@@ -1295,13 +1322,42 @@ mod tests {
         let mut then = with_texts(acme(known(moving(10.0))));
         then.reports.retain(|r| r.filing.filed.as_str() <= cut);
         let then = build(&[then], &known(moving(100.0)), &json!({}), 4);
+        // The next day's close is the one thing a row holds about its future, for trading
+        // on: the last row known on the day cannot have it, and nothing else may differ.
+        let without_next = |rows: &Value| -> Vec<Value> {
+            let mut rows = rows.as_array().unwrap().clone();
+            for row in &mut rows {
+                let row = row.as_object_mut().unwrap();
+                row.remove("next_trade_date");
+                row.remove("next_adj_close");
+            }
+            rows
+        };
+        let last = then.market["prices"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(last["trade_date"], cut);
+        assert!(last.get("next_adj_close").is_none());
+        let earlier = &then.market["prices"].as_array().unwrap()[0];
+        assert!(earlier["next_adj_close"].is_number(), "{earlier}");
         for table in ["prices", "financials", "filings"] {
-            let (rows, all) = (&then.market[table], &full.market[table]);
-            let (rows, all) = (rows.as_array().unwrap(), all.as_array().unwrap());
+            let (rows, all) = (
+                without_next(&then.market[table]),
+                without_next(&full.market[table]),
+            );
             assert!(!rows.is_empty() && rows.len() < all.len(), "{table}");
-            for row in rows {
+            for row in &rows {
                 assert!(all.contains(row), "{table} changed: {row}");
             }
         }
+        // The index is cut the same way.
+        let (index, all) = (
+            without_next(&then.market["index"]["prices"]),
+            without_next(&full.market["index"]["prices"]),
+        );
+        assert!(!index.is_empty() && index.iter().all(|row| all.contains(row)));
     }
 }

@@ -72,6 +72,8 @@ pub struct Period {
     pub rank_ic: Option<f64>,
     /// Securities in the universe on `start` and gone by `end`. Their last return counts.
     pub left_universe: Vec<String>,
+    /// What the market index earned over the period, when the data carries one.
+    pub market_return: Option<f64>,
     /// The net return from the start of the period to each month end inside it, for the
     /// drawdown: a fall and recovery between two rebalances is seen at the month ends. A
     /// month without a price for what is held is not marked.
@@ -120,6 +122,27 @@ pub struct Summary {
     /// The first and the second half of the periods on their own: a result that holds in
     /// one stretch only is not one to rely on.
     pub halves: Vec<Stretch>,
+    /// Against the market index, when the data carries one for every period.
+    pub market: Option<MarketComparison>,
+}
+
+/// The strategy and its universe against a broad market index. A universe chosen from
+/// today's companies is flattered by having survived, but the gap between the two
+/// benchmarks mixes that with what the universe holds (its sectors, its equal weights), and
+/// can go either way: it is not a measure of the bias.
+#[derive(Debug, Clone, Serialize)]
+pub struct MarketComparison {
+    pub index_annualized_return: f64,
+    /// The equal-weight universe benchmark, annualised, and its lead over the index.
+    pub universe_annualized_return: f64,
+    pub universe_minus_index: f64,
+    /// Net return minus the index's, per period: mean and 95% interval.
+    pub mean_excess_return: f64,
+    pub excess_interval_95: Option<[f64; 2]>,
+    /// How the strategy moved with the index, and what it earned beyond that, a year.
+    pub beta: Option<f64>,
+    pub alpha_annualized: Option<f64>,
+    pub alpha_interval_95: Option<[f64; 2]>,
 }
 
 /// Some consecutive periods on their own.
@@ -444,6 +467,7 @@ pub fn settle(
                 .filter(|t| !still_there.contains(*t))
                 .cloned()
                 .collect(),
+            market_return: source.get_market_return(&now.date, &next.date)?.map(round6),
             month_ends: month_ends_between(&now.date, &next.date)
                 .iter()
                 .filter_map(|end| source.get_returns(&now.date, end, &config.markets).ok())
@@ -560,7 +584,64 @@ fn summarize(periods: &[Period], config: &BacktestConfig) -> Summary {
         } else {
             Vec::new()
         },
+        market: market_comparison(periods, years),
     }
+}
+
+/// The comparison with the index, when every period has its return.
+fn market_comparison(periods: &[Period], years: f64) -> Option<MarketComparison> {
+    let index: Vec<f64> = periods
+        .iter()
+        .map(|p| p.market_return)
+        .collect::<Option<_>>()?;
+    if index.is_empty() || years <= 0.0 {
+        return None;
+    }
+    let yearly = |of: &mut dyn Iterator<Item = f64>| {
+        let grown: f64 = of.map(|r| 1.0 + r).product();
+        if grown > 0.0 {
+            grown.powf(1.0 / years) - 1.0
+        } else {
+            -1.0
+        }
+    };
+    let index_yearly = yearly(&mut index.iter().copied());
+    let universe_yearly = yearly(&mut periods.iter().map(|p| p.benchmark_return));
+    let net: Vec<f64> = periods.iter().map(|p| p.net_return).collect();
+    let excess: Vec<f64> = net.iter().zip(&index).map(|(r, m)| r - m).collect();
+    let (mean, error) = mean_and_error(&excess);
+    let n = periods.len() as f64;
+    let (mean_net, mean_index) = (net.iter().sum::<f64>() / n, index.iter().sum::<f64>() / n);
+    let together: f64 = (net.iter().zip(&index))
+        .map(|(r, m)| (r - mean_net) * (m - mean_index))
+        .sum();
+    let spread: f64 = index.iter().map(|m| (m - mean_index).powi(2)).sum();
+    let beta = (spread > 1e-12).then(|| together / spread);
+    let per_year = n / years;
+    // The intercept's error: residual spread times sqrt(1/n + mean^2 / spread).
+    let alpha_interval = beta.filter(|_| periods.len() > 2).map(|b| {
+        let a = mean_net - b * mean_index;
+        let residual: f64 = (net.iter().zip(&index))
+            .map(|(r, m)| (r - a - b * m).powi(2))
+            .sum::<f64>()
+            / (n - 2.0);
+        let se = (residual * (1.0 / n + mean_index.powi(2) / spread)).sqrt();
+        let half = t_95(periods.len() - 2) * se;
+        [round4((a - half) * per_year), round4((a + half) * per_year)]
+    });
+    Some(MarketComparison {
+        index_annualized_return: round4(index_yearly),
+        universe_annualized_return: round4(universe_yearly),
+        universe_minus_index: round4(universe_yearly - index_yearly),
+        mean_excess_return: round6(mean),
+        excess_interval_95: error.map(|se| {
+            let half = t_95(periods.len() - 1) * se;
+            [round6(mean - half), round6(mean + half)]
+        }),
+        beta: beta.map(round4),
+        alpha_annualized: beta.map(|b| round4((mean_net - b * mean_index) * per_year)),
+        alpha_interval_95: alpha_interval,
+    })
 }
 
 /// `periods` on their own: what they earned a year, against the benchmark.
@@ -967,6 +1048,40 @@ mod tests {
                 .map(|(_, _, ticker, r)| (ticker.to_string(), *r))
                 .collect())
         }
+
+        /// The index is the ticker `SPY` in the table.
+        fn get_market_return(&self, from: &AsOfDate, to: &AsOfDate) -> Result<Option<f64>, String> {
+            Ok(self.get_returns(from, to, &[])?.get("SPY").copied())
+        }
+    }
+
+    /// Against the index: the strategy moved one for one with it and earned 1% a quarter
+    /// more, so its beta is 1 and its alpha 4% a year.
+    #[test]
+    fn the_strategy_is_set_against_the_market() {
+        let dates = [
+            "2024-01-01",
+            "2024-04-01",
+            "2024-07-01",
+            "2024-10-01",
+            "2025-01-01",
+        ];
+        let index = [0.03, -0.02, 0.05, 0.01];
+        let mut rows = Vec::new();
+        for (k, m) in index.iter().enumerate() {
+            rows.push((dates[k], dates[k + 1], "SPY", *m));
+            rows.push((dates[k], dates[k + 1], "A", m + 0.01));
+        }
+        let market = Path(rows);
+        let schedule: Vec<Rebalance> = dates.iter().map(|d| hold(d, &[("A", 1.0)])).collect();
+        let bt = settle(&market, &schedule, &config(0, 2)).unwrap();
+        let m = bt.summary.market.unwrap();
+        assert_eq!(m.beta, Some(1.0));
+        assert!((m.mean_excess_return - 0.01).abs() < 1e-9, "{m:?}");
+        assert!((m.alpha_annualized.unwrap() - 0.04).abs() < 1e-3, "{m:?}");
+        // An exact fit leaves no error: the interval closes on the alpha.
+        let [low, high] = m.alpha_interval_95.unwrap();
+        assert!((high - low).abs() < 1e-3, "{m:?}");
     }
 
     /// A fall and recovery between two rebalances is seen at the month ends: down 30% at
