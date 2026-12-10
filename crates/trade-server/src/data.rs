@@ -405,10 +405,14 @@ pub async fn build_root(args: &DataArgs) -> Result<Value, String> {
             .map_err(|e| format!("{}: {e}", target.display()))?;
         share(&target, &args.root.join(shared))?;
     }
+    // The rows of statements are of both kinds of report.
+    let statements = built.market["financials"].as_array().into_iter().flatten();
+    let quarterly = statements.filter(|row| row["form"] == "10-Q").count();
     Ok(json!({
         "root": args.root,
         "securities": count("securities"),
-        "annual_reports": count("financials"),
+        "annual_reports": count("financials") - quarterly,
+        "quarterly_reports": quarterly,
         "texts": count("filings"),
         "holding_periods": dates.len() - 1,
         "from": dates.first(),

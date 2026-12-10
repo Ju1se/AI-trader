@@ -77,8 +77,9 @@
 //! read in a call of their own, for the items a report is vetoed for, and count for nothing
 //! in `research` until they pass here.
 //!
-//! `data` builds a folder of real market data for `--root`: annual reports from SEC EDGAR
-//! and prices from Yahoo. The SEC asks who is calling, so `SEC_CONTACT` must be set to a name
+//! `data` builds a folder of real market data for `--root`: annual and quarterly reports
+//! from SEC EDGAR and prices from Yahoo. Between annual reports a company's figures come
+//! from its latest 10-Q, over the four quarters to its end. The SEC asks who is calling, so `SEC_CONTACT` must be set to a name
 //! and an email address; it is sent to sec.gov and kept nowhere. The data ends with the last
 //! day whose trading is over, or on `--as-of` when that is earlier. Prices are kept under
 //! the dates asked for, so they are asked for again only once another day has closed.
@@ -847,7 +848,8 @@ async fn forward(args: &Args) -> Result<()> {
     let tracked = track(&root, &s.track.horizons_days, cost, BENCHMARK)?;
     let out = json!({
         "data": {"to": built["to"], "securities": built["securities"],
-                 "annual_reports": built["annual_reports"], "built_with": built["built_with"],
+                 "annual_reports": built["annual_reports"],
+                 "quarterly_reports": built["quarterly_reports"], "built_with": built["built_with"],
                  "failed": built["failed"], "not_refreshed": built["not_refreshed"],
                  "edited_strategy_kept_as": built["edited_strategy_kept_as"],
                  "notes": built["notes"]},
