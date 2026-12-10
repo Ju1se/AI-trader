@@ -425,13 +425,27 @@ pub fn score_pit_universe(
         let sf = &std_rows[idx];
         let raw_acc = accruals_vec[idx];
 
-        let val_b = (sf["bm"] + sf["ep"] + sf["ebit_ev"] + sf["fcf_ev"]) / 4.0;
-        let qual_b = (sf["gp_assets"] + sf["roic"]) / 2.0;
-        let health_b = (sf["altman_z"] + sf["interest_cov"] + sf["net_debt_ebitda_inv"]) / 3.0;
-        let eq_b = (sf["accruals_inv"] + sf["cfo_ni"] + sf["beneish_m_inv"]) / 3.0;
-        let cf_b = (sf["fcf_ev"] + sf["cfo_ni"]) / 2.0;
-        let growth_b = (sf["sales_cagr_3y"] + sf["asset_growth_inv"]) / 2.0;
-        let cap_b = sf["net_share_issuance_inv"];
+        // A bucket is the mean of the factors in it that are known for the company: one it
+        // cannot support is left out, not counted as the middle, so a company missing one
+        // item is not pulled toward the middle of every bucket that item feeds.
+        let bucket = |names: &[&str]| -> f64 {
+            let known: Vec<f64> = (names.iter())
+                .filter(|name| !unknown[idx].contains(*name))
+                .map(|name| sf[*name])
+                .collect();
+            if known.is_empty() {
+                0.0
+            } else {
+                known.iter().sum::<f64>() / known.len() as f64
+            }
+        };
+        let val_b = bucket(&["bm", "ep", "ebit_ev", "fcf_ev"]);
+        let qual_b = bucket(&["gp_assets", "roic"]);
+        let health_b = bucket(&["altman_z", "interest_cov", "net_debt_ebitda_inv"]);
+        let eq_b = bucket(&["accruals_inv", "cfo_ni", "beneish_m_inv"]);
+        let cf_b = bucket(&["fcf_ev", "cfo_ni"]);
+        let growth_b = bucket(&["sales_cagr_3y", "asset_growth_inv"]);
+        let cap_b = bucket(&["net_share_issuance_inv"]);
         let mom_b = sf["momentum_12_1"];
 
         let alpha_score = w.valuation * val_b
@@ -636,6 +650,31 @@ mod tests {
         );
         // What rests on stated items is untouched.
         assert_eq!(rank(&rows, "GAP", "bm").0, rank(&believed, "GAP", "bm").0);
+    }
+
+    /// A bucket is the mean of the factors known for the company: one it cannot support is
+    /// left out, not counted as the middle.
+    #[test]
+    fn a_bucket_is_the_mean_of_what_is_known() {
+        let as_of = AsOfDate::new("2026-02-10").unwrap();
+        let no_gross_profit = PitSecuritySnapshot {
+            not_stated: vec!["gross_profit".into()],
+            roic: 0.40, // the best return on capital of the three
+            ..company("NOGP")
+        };
+        let weaker = PitSecuritySnapshot {
+            roic: 0.10,
+            ..company("B")
+        };
+        let rows = [company("A"), weaker, no_gross_profit];
+        let scored = score_pit_universe(&rows, &as_of, &FactorParams::default());
+        let row = scored.iter().find(|r| r.ticker == "NOGP").unwrap();
+        assert_eq!(
+            (row.std_factors["gp_assets"], row.std_factors["roic"]),
+            (0.0, 1.0)
+        );
+        // Its quality is its return on capital, the best: not halved by a middle.
+        assert_eq!(row.bucket_scores["quality_profitability"], 1.0);
     }
 
     #[test]
