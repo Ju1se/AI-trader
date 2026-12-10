@@ -288,9 +288,32 @@ pub fn quant_schedule(
     Ok(schedule)
 }
 
+/// The weights `weights` drift to over a period that earned `returns`: each holding grows
+/// with its own return and what was not invested stays in cash, earning nothing.
+pub fn drifted(
+    weights: &BTreeMap<String, f64>,
+    returns: &BTreeMap<String, f64>,
+) -> BTreeMap<String, f64> {
+    let grown: BTreeMap<String, f64> = (weights.iter())
+        .map(|(t, w)| {
+            (
+                t.clone(),
+                w * (1.0 + returns.get(t).copied().unwrap_or(0.0)),
+            )
+        })
+        .collect();
+    let cash = 1.0 - weights.values().sum::<f64>();
+    let total = grown.values().sum::<f64>() + cash;
+    if total <= 0.0 {
+        return BTreeMap::new();
+    }
+    grown.into_iter().map(|(t, v)| (t, v / total)).collect()
+}
+
 /// Settle a schedule. Each entry is held until the next entry's date, so N entries give
 /// N-1 periods and the last entry only closes the last period. Trades are counted from the
-/// previous target weights, not from weights that drifted with prices.
+/// weights the previous entry drifted to with prices: bringing a winner back down to its
+/// target is a trade, and it costs.
 pub fn settle(
     source: &dyn PitMarketSource,
     schedule: &[Rebalance],
@@ -298,10 +321,11 @@ pub fn settle(
 ) -> Result<BacktestResult, String> {
     let capital = config.portfolio_capital.to_dollars().max(1.0);
     let cost = config.one_way_cost.as_ratio();
-    let none = BTreeMap::new();
     let mut periods = Vec::with_capacity(schedule.len().saturating_sub(1));
+    // What the portfolio held when the period before ended.
+    let mut previous: BTreeMap<String, f64> = BTreeMap::new();
 
-    for (idx, pair) in schedule.windows(2).enumerate() {
+    for pair in schedule.windows(2) {
         let (now, next) = (&pair[0], &pair[1]);
         let returns = source.get_returns(&now.date, &next.date, &config.markets)?;
         let adv: BTreeMap<String, f64> = source
@@ -314,11 +338,6 @@ pub fn settle(
             .into_iter()
             .map(|s| s.ticker)
             .collect();
-        let previous = if idx == 0 {
-            &none
-        } else {
-            &schedule[idx - 1].weights
-        };
 
         let mut gross = 0.0;
         for (ticker, weight) in &now.weights {
@@ -329,17 +348,17 @@ pub fn settle(
         }
         let mut traded = 0.0;
         let mut participation = 0.0_f64;
-        for ticker in now.weights.keys().chain(previous.keys()) {
-            // A ticker in both maps is visited twice, so each visit counts half.
-            let both = now.weights.contains_key(ticker) && previous.contains_key(ticker);
+        let tickers: BTreeSet<&String> = now.weights.keys().chain(previous.keys()).collect();
+        for ticker in tickers {
             let change = (now.weights.get(ticker).copied().unwrap_or(0.0)
                 - previous.get(ticker).copied().unwrap_or(0.0))
             .abs();
-            traded += if both { 0.5 * change } else { change };
+            traded += change;
             if let Some(volume) = adv.get(ticker).filter(|v| **v > 0.0) {
                 participation = participation.max(change * capital / volume);
             }
         }
+        previous = drifted(&now.weights, &returns);
         let benchmark = if returns.is_empty() {
             0.0
         } else {
@@ -736,21 +755,22 @@ mod tests {
         let bt = settle(&market, &schedule, &config(10, 3)).unwrap();
         let p = &bt.periods;
         assert_eq!(p.len(), 3);
-        // Buy A: 100% traded. Then half into B: 100% traded (50% out, 50% in). Then all B.
+        // Buy A: 100% traded. Then half into B: 100% traded (50% out, 50% in). Then all B,
+        // from the halves as they drifted: A fell to 0.475 and B grew to 0.525, so 95%.
         assert_eq!(
             p.iter().map(|x| x.turnover).collect::<Vec<_>>(),
-            [0.5, 0.5, 0.5]
+            [0.5, 0.5, 0.475]
         );
         assert_eq!(
             p.iter().map(|x| x.net_return).collect::<Vec<_>>(),
-            [0.099, -0.001, 0.099]
+            [0.099, -0.001, 0.09905]
         );
         assert_eq!(
             p.iter().map(|x| x.benchmark_return).collect::<Vec<_>>(),
             [0.05, 0.0, 0.15]
         );
         let s = &bt.summary;
-        // 1.099 * 0.999 * 1.099 = 1.206593; two years and a day from first date to last.
+        // 1.099 * 0.999 * 1.09905 = 1.206648; two years and a day from first date to last.
         assert_eq!(s.cumulative_return, 0.2066);
         assert!((s.years - 2.0014).abs() < 1e-4);
         assert!((s.annualized_return - 0.0984).abs() < 2e-4);
@@ -765,6 +785,33 @@ mod tests {
         );
         assert!(!s.insufficient_sample);
         assert!(s.sharpe_ratio.is_some() && s.max_drawdown.is_some());
+    }
+
+    /// Holding the same equal weights is not free: what drifted is traded back.
+    #[test]
+    fn drift_is_traded_back_to_the_target() {
+        let market = Returns(vec![
+            ("2024-01-01", "A", 0.20),
+            ("2024-01-01", "B", 0.00),
+            ("2024-04-01", "A", 0.00),
+            ("2024-04-01", "B", 0.00),
+        ]);
+        let halves = [("A", 0.5), ("B", 0.5)];
+        let schedule = [
+            hold("2024-01-01", &halves),
+            hold("2024-04-01", &halves),
+            hold("2024-07-01", &[]),
+        ];
+        let p = settle(&market, &schedule, &config(10, 2)).unwrap().periods;
+        // A grew to 0.6 of 1.1 and B is 0.5 of it: 0.0455 is sold of A and bought of B.
+        assert_eq!(p[1].turnover, 0.0455);
+        assert!((p[1].cost_drag - 0.5 / 5.5 * 0.001).abs() < 1e-6);
+        // Half in cash: the cash does not grow, so the holding's share grows less.
+        let half = drifted(
+            &[("A".to_string(), 0.5)].into(),
+            &[("A".to_string(), 0.2)].into(),
+        );
+        assert!((half["A"] - 0.6 / 1.1).abs() < 1e-12);
     }
 
     #[test]
