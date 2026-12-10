@@ -21,6 +21,7 @@ use trade_research::{
 };
 
 use crate::agent::{ModelPrice, json_object};
+use crate::gold::{Clearance, GoldCheck};
 use crate::jsonl;
 
 /// The instructions, filled in per specialist.
@@ -68,6 +69,9 @@ struct Cached {
     #[serde(default = "first_limit")]
     max_tokens: u32,
     seconds: f64,
+    /// Which weights gave it, when the server says (see [`ChatModel::served_version`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
 }
 
 fn first_limit() -> u32 {
@@ -179,12 +183,31 @@ pub struct Ask<'a> {
     pub negatives_only: bool,
 }
 
+/// What a reading may do when no reply to its prompt is kept.
+#[derive(Clone, Copy)]
+enum Fresh<'a> {
+    /// Ask the model, or look for the reply left for it.
+    Ask,
+    /// A limit is used up: the model is asked nothing more. A reply left in the folder
+    /// costs nothing, and is still read.
+    Stopped(&'a str),
+    /// Take nothing new, from the model or the folder; and why.
+    OnlyKept(&'a str),
+}
+
 /// The model that reads for the specialists, its price, its instructions and its cache.
 pub struct ReaderModel {
     pub model: ChatModel,
     pub price: ModelPrice,
     template: String,
     cache: ReadingCache,
+    /// Which weights the server serves under the model's name, when it says.
+    version: Option<String>,
+    /// Takes only what its cache has (see [`ReaderModel::kept_in`]).
+    kept_only: bool,
+    /// How far it is cleared to read for each specialist (see [`crate::gold`]). None when
+    /// nobody checked, as for the tools that measure it.
+    gold: Option<GoldCheck>,
     /// Set when the reader is not a server to call: prompts are left in this folder and the
     /// replies are read from it (see [`ReaderModel::answered_from`]).
     replies: Option<PathBuf>,
@@ -209,9 +232,51 @@ impl ReaderModel {
             price,
             template,
             cache,
+            version: None,
+            kept_only: false,
+            gold: None,
             replies: None,
             at_once: 1,
         })
+    }
+
+    /// The same reader, knowing which weights answer it, when the server says: each new
+    /// reply is kept with them.
+    pub fn with_version(mut self, version: Option<String>) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// Which weights answer it, when the server says.
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
+    /// A reader of the replies kept in `cache`, to the very prompts this one would send,
+    /// that asks nothing: a reading not kept there is not made (`not_kept`).
+    pub fn kept_in(&self, cache: ReadingCache) -> Self {
+        Self {
+            model: self.model.clone(),
+            price: self.price,
+            template: self.template.clone(),
+            cache,
+            version: None,
+            kept_only: true,
+            gold: None,
+            replies: None,
+            at_once: self.at_once,
+        }
+    }
+
+    /// The same reader, reading for each specialist only as far as `check` clears it.
+    pub fn gated_by(mut self, check: GoldCheck) -> Self {
+        self.gold = Some(check);
+        self
+    }
+
+    /// The check it is cleared by, if there was one.
+    pub fn gold(&self) -> Option<&GoldCheck> {
+        self.gold.as_ref()
     }
 
     /// The same reader asking for `replies` at once, for a model server that answers
@@ -273,28 +338,66 @@ impl ReaderModel {
         vec![ChatMessage::system(instructions), ChatMessage::user(filing)]
     }
 
-    /// One specialist's reading of one company's filings: from the cache, or one reply,
-    /// asked again once only if the model could not be reached. With `stop` set, a limit is
-    /// used up: what the cache holds is still read, and nothing new is asked.
-    pub async fn read_one(
+    /// What a reply is kept by: the exact request. The answers to the gold questions
+    /// (`as_served`) are kept apart from every other reading, and by the weights that gave
+    /// them, so that weights changed under the same name answer them anew. A server that
+    /// does not say which weights it serves is taken at the model's name.
+    fn key(&self, messages: &[ChatMessage], as_served: bool) -> String {
+        let (name, format) = (self.model.name(), self.model.response_format());
+        let request = match as_served {
+            true => {
+                let weights = self.version.as_deref().unwrap_or("");
+                serde_json::to_string(&(name, weights, format, messages))
+            }
+            false => serde_json::to_string(&(name, format, messages)),
+        };
+        sha256_hex(request.unwrap_or_default().as_bytes())
+    }
+
+    /// One reading, as far as the gold check clears the reader for its specialist.
+    async fn read_cleared(
         &self,
         ask: Ask<'_>,
         read: &[&UntrustedFiling],
-        stop: Option<&str>,
+        stopped: Option<&str>,
+        as_served: bool,
+        stats: &mut ReadStats,
+    ) -> Reading {
+        let clearance = (self.gold.as_ref()).map(|check| check.clearance(ask.specialist));
+        let fresh = match (clearance, stopped) {
+            (Some(Clearance::NotCleared(why)), _) => {
+                return Reading::NotRead(format!("not_cleared:{why}"));
+            }
+            _ if self.kept_only => Fresh::OnlyKept("not_kept"),
+            (Some(Clearance::KeptOnly(_)), _) => Fresh::OnlyKept("not_spot_checked"),
+            (_, Some(limit)) => Fresh::Stopped(limit),
+            _ => Fresh::Ask,
+        };
+        self.read_one(ask, read, fresh, as_served, stats).await
+    }
+
+    /// One specialist's reading of one company's filings: from the cache, or one reply,
+    /// asked again once only if the model could not be reached. What the cache holds is
+    /// read whatever `fresh` says.
+    async fn read_one(
+        &self,
+        ask: Ask<'_>,
+        read: &[&UntrustedFiling],
+        fresh: Fresh<'_>,
+        as_served: bool,
         stats: &mut ReadStats,
     ) -> Reading {
         let messages = self.messages(ask, read);
-        let format = self.model.response_format();
-        let request = serde_json::to_string(&(self.model.name(), format, &messages));
-        let key = sha256_hex(request.unwrap_or_default().as_bytes());
+        let key = self.key(&messages, as_served);
         let max_tokens = self.model.max_tokens();
         let kept = (self.cache.get(&key)).filter(|c| !c.cut_off_below(max_tokens));
-        let cached = match kept {
-            Some(cached) => {
+        let cached = match (kept, fresh) {
+            (Some(cached), _) => {
                 stats.cached += 1;
                 cached
             }
-            None => {
+            (None, Fresh::OnlyKept(why)) => return Reading::NotRead(why.into()),
+            (None, _) => {
                 let started = Instant::now();
                 let reply = match &self.replies {
                     Some(folder) => match left_reply(folder, &key, &messages) {
@@ -306,7 +409,7 @@ impl ReaderModel {
                         None => return Reading::NotRead("waiting_for_a_reply".into()),
                     },
                     None => {
-                        if let Some(limit) = stop {
+                        if let Fresh::Stopped(limit) = fresh {
                             return Reading::NotRead(format!("stopped_by_limit:{limit}"));
                         }
                         let first = self.model.complete_json(&messages).await;
@@ -348,6 +451,7 @@ impl ReaderModel {
                     completion_tokens,
                     max_tokens,
                     seconds,
+                    version: self.version.clone(),
                 };
                 if let Err(why) = self.cache.put(cached.clone()) {
                     eprintln!("reading not kept: {why}");
@@ -368,14 +472,15 @@ impl ReaderModel {
         (at, (ask, read)): (usize, &(Ask<'_>, Vec<&UntrustedFiling>)),
         (started, so_far): (Instant, &Mutex<ReadStats>),
         limit_reached: &(dyn Fn(&ReadStats) -> Option<String> + Sync),
+        as_served: bool,
     ) -> (usize, Reading, ReadStats, (f64, f64)) {
         let mut own = ReadStats::default();
         let from = started.elapsed().as_secs_f64();
         let reading = if read.iter().any(|f| f.injection_flagged) {
             Reading::NotRead("instructions_in_the_text".into())
         } else {
-            let stop = (so_far.lock().ok()).and_then(|taken| limit_reached(&taken));
-            (self.read_one(*ask, read, stop.as_deref(), &mut own)).await
+            let stopped = (so_far.lock().ok()).and_then(|taken| limit_reached(&taken));
+            (self.read_cleared(*ask, read, stopped.as_deref(), as_served, &mut own)).await
         };
         own.not_read = usize::from(matches!(reading, Reading::NotRead(_)));
         if let Ok(mut taken) = so_far.lock() {
@@ -394,11 +499,29 @@ impl ReaderModel {
         asked: &[(Ask<'_>, Vec<&UntrustedFiling>)],
         limit_reached: &(dyn Fn(&ReadStats) -> Option<String> + Sync),
     ) -> (Vec<Reading>, ReadStats) {
+        self.round(asked, limit_reached, false).await
+    }
+
+    /// The gold questions, as [`ReaderModel::read_many`] reads, but answered by the weights
+    /// the server serves now, or kept from when the same weights answered.
+    pub async fn read_as_served(
+        &self,
+        asked: &[(Ask<'_>, Vec<&UntrustedFiling>)],
+    ) -> (Vec<Reading>, ReadStats) {
+        self.round(asked, &|_| None, true).await
+    }
+
+    async fn round(
+        &self,
+        asked: &[(Ask<'_>, Vec<&UntrustedFiling>)],
+        limit_reached: &(dyn Fn(&ReadStats) -> Option<String> + Sync),
+        as_served: bool,
+    ) -> (Vec<Reading>, ReadStats) {
         let round = (Instant::now(), &Mutex::new(ReadStats::default()));
         // Nothing is asked until a reading's turn comes: the stream starts them in order,
         // the next as soon as any reply is back, so one slow reply holds up no others.
         let waiting: Vec<_> = (asked.iter().enumerate())
-            .map(|one| self.read_in_round(one, round, limit_reached))
+            .map(|one| self.read_in_round(one, round, limit_reached, as_served))
             .collect();
         let mut done: Vec<_> = futures_util::stream::iter(waiting)
             .buffer_unordered(self.at_once)
@@ -550,6 +673,7 @@ mod tests {
             completion_tokens: 1,
             max_tokens: 8_192,
             seconds,
+            version: None,
         };
         let cache = ReadingCache::file(path.clone()).unwrap();
         cache.put(entry("a", 1.0)).unwrap();

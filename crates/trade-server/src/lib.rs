@@ -9,6 +9,7 @@ pub mod config;
 pub mod data;
 pub mod evaluate;
 pub mod forward;
+pub mod gold;
 mod jsonl;
 pub mod labels;
 mod lesson;

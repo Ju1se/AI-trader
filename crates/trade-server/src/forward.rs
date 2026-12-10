@@ -14,6 +14,7 @@ use trade_quant::quant_schedule;
 use trade_research::{FELL_BACK_TO_KEYWORDS, NO_MODEL_READING, ReadBy};
 
 use crate::api::step_view;
+use crate::gold::GoldCheck;
 use crate::jsonl;
 use crate::workflow::{Harness, RESEARCH, Step};
 
@@ -96,6 +97,10 @@ pub struct ResearchLine {
     pub keyword_selection: Option<Weights>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyword_conclusions: Option<Value>,
+    /// With a reading model: how far it was cleared to read for each specialist, and on
+    /// what (see [`crate::gold`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gold: Option<GoldCheck>,
 }
 
 fn keywords() -> String {
@@ -207,12 +212,16 @@ pub async fn research(
         Step::Delivered(manifest) => manifest.report.clone(),
         _ => None,
     };
-    let out = json!({
+    let gold = h.reader.as_ref().and_then(|reader| reader.gold());
+    let mut out = json!({
         "task": task.task_id,
         "as_of_date": as_of,
         "step": step_view(&step),
         "report": report,
     });
+    if let Some(check) = gold {
+        out["gold"] = json!(check);
+    }
     let Some(report) = &report else {
         return Ok((out, None));
     };
@@ -265,6 +274,7 @@ pub async fn research(
         template_sha256: None,
         keyword_selection: None,
         keyword_conclusions: None,
+        gold: gold.cloned(),
     };
     if let Some(round) = h.reading_round(&task.task_id) {
         line.reading = Some(Reading {
@@ -346,6 +356,7 @@ mod tests {
             template_sha256: Some("8ff5".into()),
             keyword_selection: Some(held(&["ADBE", "KO"])),
             keyword_conclusions: Some(json!([])),
+            gold: None,
         }
     }
 

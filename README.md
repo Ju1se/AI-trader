@@ -102,7 +102,7 @@ cargo run -p trade-server --bin trade -- backtest --root /tmp/edgar
 - `research` 不给 `--as-of` 时研究数据里的最后一个交易日,并把当天的选股和分数记进同一个文件(`kind` 是 `research`)。这些记录写在结果出来之前,以后和实际走势对账,是往前走的记录。每行还记下它依据什么:数据截止日、任务类型的版本、每个专家由谁读、有多少次阅读退回了关键词、纯量化筛选的选股和当时的全部候选公司、用时和成本。
 - 模型只替量过的专家读:只研究的任务类型里 `reader_specialists = ["footnote_forensics"]`,另外两个专家照旧用关键词。不写这一项就是三个专家都由模型读。
 - `trade track --root /tmp/edgar` 给台账里每条 `research` 记录对账:在 `config/strategy.toml` 的 `[track] horizons_days`(默认 30、90、180、365 天)到期后的第一个收盘日结算,算每份选股扣掉买入成本后的收益、相对 SPY 同两天的超额,以及模型读的和关键词读的选得不一样的那几只各自的收益。还没到期的写 `pending`,不填数;持仓里有哪只在起止两天缺价格,就点名,这一期不结算。用的是数据目录 `raw/` 里留着的日线,复权口径和回测一样。
-- `trade forward --root /tmp/edgar` 一条命令跑完一期:把数据更新到最近一个已收盘的交易日(沿用目录自己的构建参数),研究这一天并记一行(这一天记过就不再记),再对账。只更新价格不需要 `SEC_CONTACT`;要找新年报得加 `--refresh`,那需要 `SEC_CONTACT`,没设时报错退出,存着的数据不动。输出的 `data` 里写明这次没取到的(`failed`)和没能重新取、沿用旧回答的(`not_refreshed`)。加了 `--reader-model` 而模型服务不在时,读过的年报照样用缓存,没读过的退回关键词并记进这一行;之后模型能读了再跑一次,读得更多才会补记一行,对账时同一天只按最后一行算。
+- `trade forward --root /tmp/edgar` 一条命令跑完一期:把数据更新到最近一个已收盘的交易日(沿用目录自己的构建参数),研究这一天并记一行(这一天记过就不再记),再对账。只更新价格不需要 `SEC_CONTACT`;要找新年报得加 `--refresh`,那需要 `SEC_CONTACT`,没设时报错退出,存着的数据不动。输出的 `data` 里写明这次没取到的(`failed`)和没能重新取、沿用旧回答的(`not_refreshed`)。加了 `--reader-model`(要带 `--gold`,见下面「模型来当专家」)而模型服务不在时,读过的年报照样用缓存,没读过的退回关键词并记进这一行;之后模型能读了再跑一次,读得更多才会补记一行,对账时同一天只按最后一行算。
 
 年报里没有标签的项目(毛利、营业利润、债务、利息等)不猜:这一行的 `not_stated` 会列出来,依赖它的因子对这家公司记在中间,不扣分也不否决。
 
@@ -112,10 +112,17 @@ cargo run -p trade-server --bin trade -- backtest --root /tmp/edgar
 
 只研究、不下单的任务里,三个专家可以由模型来读年报原文:模型只说原文里写了哪些事项确有其事,每一条抄一句原句;代码核对原句确实在那份年报里,再按原来的公式算分、定否决。调仓任务永远用关键词。
 
+模型要先在一个有标注的目录上量过,读完那里的全部年报,才能替专家读(图 7「只凭证据提高放权」):
+
 ```bash
-cargo run -p trade-server --bin trade -- research --root /tmp/edgar --model-url http://127.0.0.1:11434/v1 --reader-model qwen3:8b
+cargo run -p trade-server --bin trade -- read-check --root /tmp/validation --reports 200 --specialist footnote_forensics --model-url http://127.0.0.1:11434/v1 --reader-model qwen3:8b
 ```
 
+```bash
+cargo run -p trade-server --bin trade -- research --root /tmp/edgar --model-url http://127.0.0.1:11434/v1 --reader-model qwen3:8b --gold /tmp/validation
+```
+
+- `--gold` 给量过的目录。每次先查两件事:那里存着的回答按标注过不过线;现在服务的模型答 16 道金题,是不是和量的时候一样好。两样都过,模型才读;连不上时只用以前读过的;没过的由关键词读,台账写明为什么。Ollama 说得出权重,同样的权重金题只答一次(见 `docs/rust-architecture.md` 8.37)。
 - 报告里同时有模型读的和关键词读的两份结论(`baseline`),台账里两份选股并排;关键词报了、模型没报的负面事项列在未决假设里。
 - 读过的回答存在数据目录的 `readings.jsonl`,同一份年报每个模型只读一次。
 - 每个事项是什么意思、什么不算,写在 `config/strategy.toml` 的 `[specialists.meanings]` 里,提示词会带上;原句和事项名只比字母和数字,空格、标点和引号的写法不影响。

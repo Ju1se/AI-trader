@@ -45,6 +45,8 @@ pub struct Reply {
 pub struct ChatModel {
     http: reqwest::Client,
     endpoint: String,
+    /// The server itself, without the API's path.
+    root: String,
     model: String,
     api_key: Option<String>,
     max_tokens: u32,
@@ -60,9 +62,11 @@ impl ChatModel {
             .timeout(Duration::from_secs(600))
             .build()
             .map_err(|e| e.to_string())?;
+        let base = base_url.trim_end_matches('/');
         Ok(Self {
             http,
-            endpoint: format!("{}/chat/completions", base_url.trim_end_matches('/')),
+            endpoint: format!("{base}/chat/completions"),
+            root: base.strip_suffix("/v1").unwrap_or(base).to_string(),
             model: model.into(),
             api_key,
             // Reasoning models think before they answer: leave room for both.
@@ -100,6 +104,31 @@ impl ChatModel {
     /// The reply format sent with every request: part of what a reply depends on.
     pub fn response_format(&self) -> &Value {
         &self.response_format
+    }
+
+    /// Which weights the server has under this model's name, when it says. Ollama lists a
+    /// digest for every model it holds, and it changes when the model is pulled again and
+    /// has changed. No other server says, and then the name is all there is to go by. The
+    /// API key is not sent.
+    pub async fn served_version(&self) -> Option<String> {
+        let listed = (self.http.get(format!("{}/api/tags", self.root)))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .ok()
+            .filter(|response| response.status().is_success())?;
+        let listed: Value = listed.json().await.ok()?;
+        // A name without a tag is the one tagged `latest`.
+        let tagged = match self.model.contains(':') {
+            true => self.model.clone(),
+            false => format!("{}:latest", self.model),
+        };
+        let mine = |entry: &&Value| {
+            let named = [&entry["name"], &entry["model"]];
+            (named.iter()).any(|n| *n == self.model.as_str() || *n == tagged.as_str())
+        };
+        let entry = listed["models"].as_array()?.iter().find(mine)?;
+        entry["digest"].as_str().map(str::to_string)
     }
 
     /// One reply, requested as a single JSON object (held to the schema, if one is set) at

@@ -424,6 +424,6 @@ curl -s -H "X-User-Id: alice" $B/v1/metrics/scorecard
 - 机器可读的接口定义(OpenAPI)。原来的 `openapi.json` 是 Python 版生成的,已删除。
 - 任务类型配置的增删改。现在从 `config/task_types/` 读,改了要重启并升版本号。
 - 事件流的身份校验和断线续传。
-- 接口里选读年报的模型。模型读年报只能在启动服务时用 `--reader-model` 指定,只给只研究的任务用,现在只验证过附注排雷这一个专家(见 [`requirements.md`](requirements.md) 3.2)。
+- 接口里选读年报的模型。模型读年报只能在启动服务时用 `--reader-model` 指定,还要用 `--gold` 说明它的读法在哪个目录上量过,没过金题的专家仍用关键词(8.37);只给只研究的任务用,现在只验证过附注排雷这一个专家(见 [`requirements.md`](requirements.md) 3.2)。
 - 默认的后台自动推进。现在要加 `--auto-advance` 才有,不加时 `advance` 由前端或脚本调用。
 - 等回答的任务的原始请求。合约定下来之前,接口不返回当初交的请求;回答时要把整份请求再交一次(`goal` 也要)。工作台只能在建任务的那个浏览器里替人填回。
