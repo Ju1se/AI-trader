@@ -81,6 +81,7 @@
 | 需求 | 入口 | 代码 | 状态 |
 |---|---|---|---|
 | 时点回测,列出回测陷阱 | `trade backtest` | `trade-quant/src/backtest.rs` | 已做 |
+| 单信号检验(研究蓝图的第一层):每个因子、桶和综合分单独和下期收益比,看秩相关、五分组、前后两半是否同向、硬否决有没有避开差的;一次检验的个数按 Bonferroni 校正 | `trade backtest` 的 `signals` | `trade-quant/src/signals.rs` | 已做。在 `edgar-v5` 上:没有信号超出偶然,两个只「有迹象」(8.34) |
 | 只用量化筛选和加上专家、委员会,在同样日期上比 | `trade evaluate` | `server/src/evaluate.rs` | 已做 |
 | 往前走的记录:每期研究一次,记进台账 | `trade research --root`、`trade forward` | `forward.rs`;`main.rs` 的 `forward`;`evaluate.rs` 的 `record` | 已做:`edgar-v5` 台账 3 行 |
 | 对账:到期的记录算收益,和基准比 | `trade track` | `server/src/track.rs` | 已做;第一个期限 12 月 27 日到期 |

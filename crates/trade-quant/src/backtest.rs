@@ -120,7 +120,8 @@ fn round6(x: f64) -> f64 {
     (x * 1_000_000.0).round() / 1_000_000.0
 }
 
-fn rankdata(xs: &[f64]) -> Vec<f64> {
+/// Ranks from 1, tied values sharing the mean of their ranks.
+pub(crate) fn rankdata(xs: &[f64]) -> Vec<f64> {
     let n = xs.len();
     let mut indexed: Vec<(usize, f64)> = xs.iter().copied().enumerate().collect();
     indexed.sort_by(|a, b| a.1.total_cmp(&b.1));

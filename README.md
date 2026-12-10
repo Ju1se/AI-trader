@@ -38,7 +38,8 @@ cargo test --workspace
 # 一个任务从受理走到交付:不配模型时按固定规则,bob 批准两次,最后一行是 JSON 结果
 cargo run -p trade-server --bin trade -- agent --approve-as approver_bob
 
-# 回测:每个调仓日持有到下一个,和「全部股票等权」的基准比;输出汇总、五个陷阱的清单和逐期明细
+# 回测:每个调仓日持有到下一个,和「全部股票等权」的基准比;输出汇总、五个陷阱的清单和逐期明细,
+# 以及每个因子、桶和综合分单独的检验(signals:秩相关、五分组、硬否决的效果,按检验的个数校正)
 cargo run -p trade-server --bin trade -- backtest
 # 研究有没有用:只有量化筛选和量化加专家、委员会,在同样的日期上比较,并说明这个样本能看出多大的差别
 cargo run -p trade-server --bin trade -- evaluate
