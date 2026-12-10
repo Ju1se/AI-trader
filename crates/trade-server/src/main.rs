@@ -785,6 +785,11 @@ async fn run() -> Result<()> {
                     .filter(|t| t.suggestive)
                     .map(|t| (t.signal.clone(), t.mean_ic))
                     .collect::<std::collections::BTreeMap<_, _>>(),
+                "adds_to_size_value_momentum": (signals.signals.iter())
+                    .filter(|t| t.fama_macbeth.as_ref().is_some_and(|f| f.adds))
+                    .map(|t| t.signal.clone())
+                    .collect::<Vec<_>>(),
+                "holdout": signals.holdout.verdict,
                 "vetoes": signals.vetoes.verdict,
             });
             let mut out = json!({
