@@ -18,7 +18,7 @@ use std::sync::{Mutex, PoisonError};
 use serde_json::{Value, json};
 
 use crate::sec::{
-    AnnualFiling, Hosts, Kept, SOURCE_10K, SecClient, Statement, annual_filings, statement,
+    AnnualFiling, Hosts, Items, Kept, SOURCE_10K, SecClient, Statement, annual_filings, statement,
 };
 use crate::yahoo::{PriceHistory, fetch_prices};
 
@@ -530,51 +530,66 @@ fn record(
             total_assets
         });
 
-    // Beneish M-score, eight ratios; each is 1 (no change) when an item is not tagged.
-    let prev_revenue = last("revenue").unwrap_or(revenue);
-    let margin = (revenue != 0.0).then(|| gross_profit / revenue);
-    let prev_margin = last("gross_profit").map(|g| g / prev_revenue).or(margin);
-    let (ppe, prev_ppe) = (this("ppe"), last("ppe"));
-    let prev_assets = last("total_assets");
-    let wear = |dep: Option<f64>, ppe: Option<f64>| {
-        let (dep, ppe) = (dep?, ppe?);
-        (dep + ppe != 0.0).then(|| dep / (dep + ppe))
+    // Beneish M-score, eight ratios. Each compares this year with last year as the same
+    // report prints them, and is 1 (no change) when either year does not state what it
+    // needs: a placeholder is never put in, so a gross profit taken as all of revenue, or
+    // current assets taken as 40% of the total, moves no ratio.
+    let year_of = |items: &'_ Items| {
+        let get = |item: &str| items.get(item).copied();
+        let per_sale = move |item: &str| Some(get(item)? / get("revenue").filter(|r| *r != 0.0)?);
+        let gross = get("gross_profit").or_else(|| Some(get("revenue")? - get("cost_of_revenue")?));
+        let margin = gross
+            .zip(get("revenue").filter(|r| *r != 0.0))
+            .map(|(g, r)| g / r);
+        // The share of assets that is neither current nor plant: what may be capitalised.
+        let soft = match (get("current_assets"), get("ppe"), get("total_assets")) {
+            (Some(current), Some(plant), Some(all)) if all != 0.0 => {
+                Some(1.0 - (current + plant) / all)
+            }
+            _ => None,
+        };
+        let wear = match (get("depreciation"), get("ppe")) {
+            (Some(dep), Some(plant)) if dep + plant != 0.0 => Some(dep / (dep + plant)),
+            _ => None,
+        };
+        let owed = match (get("total_liabilities"), get("total_assets")) {
+            (Some(owed), Some(all)) if all != 0.0 => Some(owed / all),
+            _ => None,
+        };
+        (
+            per_sale("receivables"),
+            margin,
+            soft,
+            get("revenue"),
+            wear,
+            per_sale("sga"),
+            owed,
+        )
     };
+    // Liabilities derived from assets less equity are a figure, not a placeholder, and are
+    // derived the same way for both years.
+    let mut this_year = stated.this.clone();
+    this_year.insert("total_liabilities", total_liabilities);
+    let mut last_year = stated.last.clone();
+    if let (None, Some(all), Some(equity)) = (
+        last("total_liabilities"),
+        last("total_assets"),
+        last("equity"),
+    ) {
+        last_year.insert("total_liabilities", all - equity);
+    }
+    let (dsr, gm, aq, sales, dep, sga, lev) = year_of(&this_year);
+    let (dsr0, gm0, aq0, sales0, dep0, sga0, lev0) = year_of(&last_year);
     let m_score = -4.84
-        + 0.92
-            * ratio(
-                this("receivables").map(|r| r / revenue),
-                last("receivables").map(|r| r / prev_revenue),
-            )
-        + 0.528 * ratio(prev_margin, margin)
-        + 0.404
-            * ratio(
-                Some(1.0 - (current_assets + ppe.unwrap_or(0.0)) / total_assets),
-                Some(
-                    1.0 - (last("current_assets").unwrap_or(current_assets)
-                        + prev_ppe.or(ppe).unwrap_or(0.0))
-                        / prev_assets.unwrap_or(total_assets),
-                ),
-            )
-        + 0.892 * ratio(Some(revenue), Some(prev_revenue))
-        + 0.115
-            * ratio(
-                wear(last("depreciation"), prev_ppe),
-                wear(this("depreciation"), ppe),
-            )
-        - 0.172
-            * ratio(
-                this("sga").map(|s| s / revenue),
-                last("sga").map(|s| s / prev_revenue),
-            )
+        + 0.92 * ratio(dsr, dsr0)
+        + 0.528 * ratio(gm0, gm)
+        + 0.404 * ratio(aq, aq0)
+        + 0.892 * ratio(sales, sales0)
+        + 0.115 * ratio(dep0, dep)
+        - 0.172 * ratio(sga, sga0)
         + 4.679 * (net_income - cfo) / total_assets
-        - 0.327
-            * ratio(
-                Some(total_liabilities / total_assets),
-                last("total_liabilities")
-                    .zip(prev_assets)
-                    .map(|(owed, assets)| owed / assets),
-            );
+        - 0.327 * ratio(lev, lev0);
+    let prev_assets = last("total_assets");
 
     let three_back = (fiscal_year.parse::<i32>().unwrap_or(0) - 3).to_string();
     let revenue_3y_ago = company
@@ -975,6 +990,43 @@ mod tests {
             reports,
             notes: vec![],
         }
+    }
+
+    /// The M-score is made of what the report states. This year states no gross profit and
+    /// no current assets, last year both: the margin and asset-quality ratios stay at 1,
+    /// where the placeholders (gross profit as all of revenue, current assets as 40% of the
+    /// total) once made the margin look 60% higher and assets softer.
+    #[test]
+    fn the_m_score_is_made_of_stated_figures() {
+        let items = |pairs: &[(&'static str, f64)]| -> Items { pairs.iter().copied().collect() };
+        let mut company = acme(flat_prices(10.0, &[]));
+        company.reports.truncate(1);
+        company.reports[0].stated = Statement {
+            this: items(&[
+                ("revenue", 100.0),
+                ("net_income", 10.0),
+                ("total_assets", 200.0),
+                ("equity", 100.0),
+                ("cfo", 12.0),
+            ]),
+            last: items(&[
+                ("revenue", 100.0),
+                ("total_assets", 200.0),
+                ("gross_profit", 40.0),
+                ("current_assets", 80.0),
+                ("ppe", 50.0),
+            ]),
+            shares: Some(10.0),
+            share_date: "2023-01-31".into(),
+            ..Default::default()
+        };
+        let built = build(&[company], &PriceHistory::default(), &json!({}), 4);
+        let m = built.market["financials"][0]["beneish_m"].as_f64().unwrap();
+        // Every ratio is 1 but accruals, (10 - 12) / 200, and leverage, which this year
+        // derives as assets less equity and last year cannot state: 1 as well.
+        let expected = -4.84 + 0.92 + 0.528 + 0.404 + 0.892 + 0.115 - 0.172 - 0.327
+            + 4.679 * (10.0 - 12.0) / 200.0;
+        assert!((m - expected).abs() < 1e-9, "{m} against {expected}");
     }
 
     #[test]
