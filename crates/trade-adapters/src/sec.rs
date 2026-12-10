@@ -471,6 +471,7 @@ const TAGS: &[(&str, &[&str])] = &[
                            "InterestAndDebtExpense", "InterestExpenseLongTermDebt",
                            "InterestPaidNet", "InterestPaid"]),
     ("sga", &["SellingGeneralAndAdministrativeExpense"]),
+    ("income_tax", &["IncomeTaxExpenseBenefit"]),
     ("total_assets", &["Assets"]),
     ("equity", &["StockholdersEquity",
                  "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"]),

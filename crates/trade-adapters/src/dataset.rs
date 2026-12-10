@@ -531,13 +531,39 @@ fn record(
         ));
     }
     let market_cap = prices.close_on(&filing.filed) * shares;
+    // The tax on operating profit: the rate the report shows (tax over income before it),
+    // else the federal rate of its year, 35% until 2017 and 21% after.
+    let tax_rate = match (this("income_tax"), this("pretax_income")) {
+        (Some(tax), Some(pretax)) if pretax > 0.0 => (tax / pretax).clamp(0.0, 0.5),
+        _ if filing.period.as_str() < "2018-01-01" => 0.35,
+        _ => TAX_RATE,
+    };
+    // Return on the capital invested over the year: the mean of its two ends, where the
+    // report states last year's.
     let invested = equity + total_debt - cash;
-    let roic = ebit * (1.0 - TAX_RATE)
-        / (if invested > 0.0 {
-            invested
-        } else {
-            total_assets
-        });
+    let invested_before = match (last("equity"), last("total_debt"), last("cash")) {
+        (Some(e), Some(d), Some(c)) if e + d - c > 0.0 => Some(e + d - c),
+        _ => None,
+    };
+    let capital = match (invested > 0.0, invested_before) {
+        (true, Some(before)) => 0.5 * (invested + before),
+        (true, None) => invested,
+        _ => total_assets,
+    };
+    let roic = ebit * (1.0 - tax_rate) / capital;
+    // The cost of capital: equity at its CAPM cost and debt at its interest after tax,
+    // weighted by market value and debt.
+    let cost_of_equity = (0.04 + 0.055 * beta(prices, benchmark, &filing.filed)).clamp(0.06, 0.12);
+    let cost_of_debt = interest
+        .filter(|_| total_debt > 0.0)
+        .map(|paid| (paid / total_debt).clamp(0.01, 0.12));
+    let wacc = match cost_of_debt {
+        Some(kd) if market_cap + total_debt > 0.0 => {
+            (market_cap * cost_of_equity + total_debt * kd * (1.0 - tax_rate))
+                / (market_cap + total_debt)
+        }
+        _ => cost_of_equity,
+    };
 
     // Beneish M-score, eight ratios. Each compares this year with last year as the same
     // report prints them, and is 1 (no change) when either year does not state what it
@@ -652,7 +678,9 @@ fn record(
         "insider_net_buy_usd": 0.0,
         "beneish_m": m_score.clamp(-10.0, 10.0),
         "roic": roic.clamp(-1.0, 2.0),
-        "wacc": (0.04 + 0.055 * beta(prices, benchmark, &filing.filed)).clamp(0.06, 0.12),
+        "tax_rate": tax_rate,
+        "cost_of_equity": cost_of_equity,
+        "wacc": wacc,
         "not_stated": not_stated,
     });
     Some(Record {
@@ -838,8 +866,8 @@ pub fn build(
             "index": "the benchmark's month-end prices, traded the same way, for comparing with the market",
             "events": "late-filing notices (NT 10-K, NT 10-Q) and 8-Ks reporting a change of auditor (item 4.01) or that earlier statements should not be relied on (item 4.02), from the SEC's lists of filings, each counting from the first close after it was accepted",
             "sic": "each security's SEC industry code: Altman's Z is ranked, penalised and vetoed on for manufacturing (SIC 2000-3999) only, the firms it was estimated on, and left neutral elsewhere",
-            "wacc": "4% plus 5.5% times the stock's three-year monthly beta to the benchmark before the filing, kept between 6% and 12%",
-            "roic": format!("EBIT after a {:.0}% tax rate, over equity plus debt minus cash", TAX_RATE * 100.0),
+            "wacc": "equity at 4% plus 5.5% times the stock's three-year monthly beta to the benchmark before the filing (kept between 6% and 12%), and debt at its interest over its amount (between 1% and 12%) after tax, weighted by market value and debt; the cost of equity alone without debt or interest",
+            "roic": format!("EBIT after tax, over the mean of this year's and last year's equity plus debt minus cash (this year's alone when last year's is not stated); the tax rate is the report's own (income tax over income before it, between 0 and 50%), else 35% for years before 2018 and {:.0}% after", TAX_RATE * 100.0),
             "texts": "the business, risk-factor, legal-proceedings, management-discussion and controls sections of each 10-K, cut to a fixed length; and as section `passages`, what a search of the rest of the report (the auditor's report, the notes, what lies beyond a section's cut) finds around the words a vetoing item is stated in",
         },
     });
@@ -1078,6 +1106,45 @@ mod tests {
         let expected = -4.84 + 0.92 + 0.528 + 0.404 + 0.892 + 0.115 - 0.172 - 0.327
             + 4.679 * (10.0 - 12.0) / 200.0;
         assert!((m - expected).abs() < 1e-9, "{m} against {expected}");
+    }
+
+    /// Return on capital uses the report's own tax rate and the mean capital of the year;
+    /// the cost of capital weighs equity at its CAPM cost and debt at its interest after tax.
+    #[test]
+    fn return_and_cost_of_capital_are_the_reports_own() {
+        let items = |pairs: &[(&'static str, f64)]| -> Items { pairs.iter().copied().collect() };
+        let mut company = acme(flat_prices(10.0, &[]));
+        company.reports.truncate(1);
+        company.reports[0].stated = Statement {
+            this: items(&[
+                ("revenue", 100.0),
+                ("net_income", 10.0),
+                ("total_assets", 200.0),
+                ("equity", 100.0),
+                ("cfo", 12.0),
+                ("operating_income", 20.0),
+                ("pretax_income", 16.0),
+                ("income_tax", 4.0),
+                ("interest_expense", 4.0),
+                ("total_debt", 80.0),
+                ("cash", 20.0),
+            ]),
+            last: items(&[("equity", 90.0), ("total_debt", 70.0), ("cash", 20.0)]),
+            shares: Some(10.0),
+            share_date: "2023-01-31".into(),
+            ..Default::default()
+        };
+        let built = build(&[company], &PriceHistory::default(), &json!({}), 4);
+        let row = &built.market["financials"][0];
+        let number = |key: &str| row[key].as_f64().unwrap();
+        // Tax is 4 of 16, 25%; capital 160 at the end and 140 at the start, 150 on average.
+        assert_eq!(number("tax_rate"), 0.25);
+        assert!((number("roic") - 20.0 * 0.75 / 150.0).abs() < 1e-9);
+        // Equity worth 100 (10 shares at 10) at 9.5% (a beta of 1 without a benchmark),
+        // debt of 80 at 5% before tax.
+        let wacc = (100.0 * 0.095 + 80.0 * 0.05 * 0.75) / 180.0;
+        assert!((number("wacc") - wacc).abs() < 1e-9, "{row}");
+        assert!((number("cost_of_equity") - 0.095).abs() < 1e-12);
     }
 
     #[test]
