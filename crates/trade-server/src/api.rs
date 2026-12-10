@@ -273,7 +273,7 @@ impl App {
     /// for `RETRY_AFTER`. Returns the advances it started.
     pub async fn advance_running(&self) -> Result<Vec<tokio::task::JoinHandle<()>>, GateError> {
         let store = &self.0.harness.store;
-        let (running, _) = store.task_page(Some("RUNNING"), None, 100, 0).await?;
+        let (running, _) = store.task_page(Some("RUNNING"), None, None, 100, 0).await?;
         let mut started = Vec::new();
         for task in running {
             let id = task.task_id;
@@ -564,6 +564,8 @@ where
 struct ListQuery {
     state: Option<String>,
     requester: Option<String>,
+    /// Tasks of this type only, such as `equity_research` for the research workbench.
+    task_type: Option<String>,
     status: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
@@ -706,7 +708,13 @@ async fn list_tasks(
     let (tasks, total) = app
         .harness()
         .store
-        .task_page(q.state.as_deref(), q.requester.as_deref(), limit, offset)
+        .task_page(
+            q.state.as_deref(),
+            q.requester.as_deref(),
+            q.task_type.as_deref(),
+            limit,
+            offset,
+        )
         .await?;
     Ok(page(tasks.iter().map(task_view).collect(), total))
 }
@@ -1099,13 +1107,18 @@ async fn decide(
     Ok(Json(approval_view(h, &load_approval(h, &id).await?).await?))
 }
 
-async fn scorecard(State(app): State<App>, _: User) -> ApiResult<Json<Value>> {
+async fn scorecard(
+    State(app): State<App>,
+    _: User,
+    Query(q): Query<ListQuery>,
+) -> ApiResult<Json<Value>> {
     let store = &app.harness().store;
-    let (tasks_by_state, approvals_by_status) = store.status_counts().await?;
+    let task_type = q.task_type.as_deref();
+    let (tasks_by_state, approvals_by_status) = store.status_counts(task_type).await?;
     Ok(Json(json!({
         "tasks_by_state": tasks_by_state,
         "approvals_by_status": approvals_by_status,
-        "unit_economics": store.unit_economics(HUMAN_RATE_CENTS).await?,
+        "unit_economics": store.unit_economics(HUMAN_RATE_CENTS, task_type).await?,
         "human_hourly_rate_usd": HUMAN_RATE_CENTS as f64 / 100.0,
     })))
 }

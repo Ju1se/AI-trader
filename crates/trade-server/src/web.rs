@@ -13,6 +13,11 @@
 //! - The built assets carry a hash of their content in their names (`/assets/...`) and may
 //!   be kept for a year; `index.html` is asked for again on every load, so a new build
 //!   shows at once.
+//! - The headers are those Modern Web Guidance's security guide asks of a page that is never
+//!   framed and embeds nothing: a content security policy with Trusted Types, no framing,
+//!   a strict referrer, no camera, microphone or location, an opener policy, and files that
+//!   only this origin may load. HSTS is left out: the server speaks plain HTTP on a local
+//!   address.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,9 +27,25 @@ use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 
 /// What a page may load and call: its own origin's files and API, and nothing else. The
-/// pages show text from filings and from models; this keeps any of it from running.
+/// pages show text from filings and from models; this keeps any of it from running, and
+/// Trusted Types refuse any string written into the page as markup.
 const POLICY: &str = "default-src 'self'; img-src 'self' data:; object-src 'none'; \
-    base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+    base-uri 'none'; form-action 'self'; frame-ancestors 'none'; \
+    require-trusted-types-for 'script'; trusted-types 'none'";
+
+/// Headers every page carries beside its policy.
+const PAGE_HEADERS: [(header::HeaderName, &str); 4] = [
+    (header::X_FRAME_OPTIONS, "DENY"),
+    (header::REFERRER_POLICY, "strict-origin-when-cross-origin"),
+    (
+        header::HeaderName::from_static("permissions-policy"),
+        "camera=(), microphone=(), geolocation=()",
+    ),
+    (
+        header::HeaderName::from_static("cross-origin-opener-policy"),
+        "same-origin-allow-popups",
+    ),
+];
 
 /// `router` with the files under `dir` behind every path the router does not answer.
 pub fn with_files(router: Router, dir: PathBuf) -> Router {
@@ -93,11 +114,18 @@ fn respond(file: &Path, bytes: Vec<u8>, immutable: bool) -> Response {
         false => "no-cache",
     };
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    headers.insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
     if kind.starts_with("text/html") {
         headers.insert(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(POLICY),
         );
+        for (name, value) in PAGE_HEADERS {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
     }
     response
 }
@@ -153,6 +181,15 @@ mod tests {
         assert_eq!(header_of(&page, header::CACHE_CONTROL), "no-cache");
         let policy = header_of(&page, header::CONTENT_SECURITY_POLICY);
         assert!(policy.starts_with("default-src 'self'"), "{policy}");
+        assert!(
+            policy.contains("require-trusted-types-for 'script'"),
+            "{policy}"
+        );
+        assert_eq!(header_of(&page, header::X_FRAME_OPTIONS), "DENY");
+        let referrer = header_of(&page, header::REFERRER_POLICY);
+        assert_eq!(referrer, "strict-origin-when-cross-origin");
+        let opener = header::HeaderName::from_static("cross-origin-opener-policy");
+        assert_eq!(header_of(&page, opener), "same-origin-allow-popups");
 
         let asset = file(&dir, &Method::GET, "/assets/index-abc123.js").await;
         assert_eq!(asset.status(), StatusCode::OK);
@@ -164,6 +201,8 @@ mod tests {
                 .contains_key(header::CONTENT_SECURITY_POLICY)
         );
         assert_eq!(header_of(&asset, header::X_CONTENT_TYPE_OPTIONS), "nosniff");
+        let resource = header::HeaderName::from_static("cross-origin-resource-policy");
+        assert_eq!(header_of(&asset, resource), "same-origin");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

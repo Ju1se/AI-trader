@@ -1025,6 +1025,37 @@ async fn a_task_advances_on_its_own_when_the_server_is_told_to() {
     assert_eq!(approved, [DRAFT_TOOL, "submit_paper_orders"]);
 }
 
+/// The research workbench lists and counts research tasks only: a rebalance beside them is
+/// in neither its list nor its scorecard.
+#[tokio::test]
+async fn tasks_and_the_scorecard_can_be_asked_for_one_task_type() {
+    let (_, router) = app(false).await;
+    create(&router, Some("2026-02-10")).await;
+    let mut research = new_task(Some("2026-02-10"));
+    research["task_type"] = json!("equity_research");
+    research["trigger_key"] = json!("api-test-research");
+    let (status, created) = call(&router, "POST", "/v1/tasks", Some("alice"), Some(research)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+
+    let only = "/v1/tasks?task_type=equity_research";
+    let (_, listed) = call(&router, "GET", only, Some("alice"), None).await;
+    assert_eq!(listed["total"], 1, "{listed}");
+    assert_eq!(listed["items"][0]["task_type"], "equity_research");
+    let (_, all) = call(&router, "GET", "/v1/tasks", Some("alice"), None).await;
+    assert_eq!(all["total"], 2);
+
+    let counted = "/v1/metrics/scorecard?task_type=equity_research";
+    let (status, card) = call(&router, "GET", counted, Some("alice"), None).await;
+    assert_eq!(status, StatusCode::OK, "{card}");
+    let tasks: i64 = card["tasks_by_state"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|n| n.as_i64().unwrap())
+        .sum();
+    assert_eq!(tasks, 1, "{card}");
+}
+
 /// `serve --web DIR`: the workbench's files answer every path the API does not, and the API
 /// keeps its own answers, its unknown paths included.
 #[tokio::test]

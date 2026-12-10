@@ -102,7 +102,7 @@ async fn full_run_completes_and_a_reopened_task_counts_once() {
             .contains("separation_of_duties"),
     );
     h.confirm_settlement(&task, "pm_alice", 3.0).await.unwrap();
-    let first = h.store.unit_economics(12_000).await.unwrap();
+    let first = h.store.unit_economics(12_000, None).await.unwrap();
     assert_eq!((first.ended_tasks, first.completed_tasks), (1, 1));
 
     let reopened = h
@@ -115,7 +115,7 @@ async fn full_run_completes_and_a_reopened_task_counts_once() {
     assert!(matches!(again, Step::Delivered(_)), "{again:?}");
     assert_eq!(h.broker.count_orders_for_task(&task), 1);
     h.confirm_settlement(&task, "pm_alice", 1.0).await.unwrap();
-    let after = h.store.unit_economics(12_000).await.unwrap();
+    let after = h.store.unit_economics(12_000, None).await.unwrap();
     assert_eq!(after.completed_tasks, 1);
     assert!(after.all_in_cost_usd > first.all_in_cost_usd);
 
