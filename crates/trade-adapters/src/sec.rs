@@ -857,9 +857,9 @@ pub fn trailing(
     let mut stated = items(|tags| {
         let of_the_quarter = tags.iter().enumerate().find_map(|(rank, &tag)| {
             let this = balance_at(facts, tag, &filing.accession, &filing.period)?;
-            // One a hundred times away from this has a misplaced scale.
+            // One on a misplaced scale is no year before.
             let last = balance_at(ago_facts, tag, &ago.accession, &ago.period)
-                .filter(|last| same_scale(*last, this, 100.0));
+                .filter(|last| same_scale(*last, this));
             Some(Found {
                 this,
                 last,
@@ -892,10 +892,11 @@ pub fn trailing(
             &started_before,
             &ended_before,
         );
-        // No restatement moves a figure tenfold. Medtronic's 10-Qs of 2010 give millions as
-        // dollars: as first filed, next to nothing would come off the year.
+        // Medtronic's 10-Qs of 2010, and Kimberly-Clark's, give millions as dollars: as first
+        // filed, next to nothing would come off the year. A restatement moves a figure by
+        // far less, though past zero it may pass tenfold (Verizon's net income of 2010).
         let before = match (first, printed) {
-            (Some(first), Some(printed)) if !same_scale(first, printed, 10.0) => printed,
+            (Some(first), Some(printed)) if !same_scale(first, printed) => printed,
             (first, printed) => first.or(printed)?,
         };
         Some((now, before))
@@ -1012,10 +1013,11 @@ fn over(facts: &Value, tag: &str, accession: &str, start: &str, end: &str) -> Op
         .map(|(_, _, value)| value)
 }
 
-/// Whether `a` is within `times` of `b` either way. Zero says nothing of a scale.
-fn same_scale(a: f64, b: f64, times: f64) -> bool {
+/// Whether `a` and `b` can be on one scale: under five hundred times apart. A scale that is
+/// misplaced is off by a thousand or a million. Zero says nothing of one.
+fn same_scale(a: f64, b: f64) -> bool {
     let (a, b) = (a.abs(), b.abs());
-    a == 0.0 || b == 0.0 || (a < b * times && b < a * times)
+    a == 0.0 || b == 0.0 || (a < b * 500.0 && b < a * 500.0)
 }
 
 fn apart(a: &str, b: &str) -> i64 {
@@ -2397,12 +2399,9 @@ pub(crate) mod tests {
         assert_eq!(stated.this["revenue"], 120.0 + 40.0 - 27.0);
         assert_eq!(stated.this["total_assets"], 230.0);
         assert!(!stated.last.contains_key("total_assets"));
-        // A tax line that really went from a credit to ten times as much stays as filed.
-        assert!(!same_scale(26e6, 347e6, 10.0) && same_scale(2.0, 19.0, 10.0));
-        assert!(
-            same_scale(0.0, 5e9, 10.0),
-            "nothing says nothing of a scale"
-        );
+        // A figure restated past zero, as Verizon's net income of 2010 was, stays as filed.
+        assert!(same_scale(1_092e6, -90e6) && !same_scale(4_835.0, 4_835e6));
+        assert!(same_scale(0.0, 5e9), "nothing says nothing of a scale");
     }
 
     /// Without the quarter's own revenue, net income, operating cash flow, assets or equity
