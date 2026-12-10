@@ -490,8 +490,10 @@ const TAGS: &[(&str, &[&str])] = &[
     ("capex", &["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets",
                 "PaymentsToAcquireOilAndGasPropertyAndEquipment", "PaymentsForCapitalImprovements"]),
     ("sbc", &["ShareBasedCompensation", "AllocatedShareBasedCompensationExpense"]),
+    // The last is the cash-flow add-back with the accretion of retirement obligations in it,
+    // as utilities and, from 2020, Walmart tag it.
     ("depreciation", &["DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
-                       "Depreciation"]),
+                       "Depreciation", "DepreciationAmortizationAndAccretionNet"]),
 ];
 /// Without one tag for all debt, it is the sum of these, where tagged.
 const DEBT_PARTS: &[&[&str]] = &[
