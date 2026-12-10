@@ -90,7 +90,7 @@ pub(crate) fn choose<'a>(
 
 /// Each item's class: what went wrong by the footnotes (it vetoes), anything else that went
 /// wrong, and good signs. Only the items of the specialists `wanted`.
-fn classes(
+pub(crate) fn classes(
     specialists: &Specialists,
     wanted: impl Fn(&str) -> bool,
 ) -> BTreeMap<String, &'static str> {
