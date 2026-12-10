@@ -156,12 +156,34 @@ const RESTS_ON: [(&str, &[&str]); 9] = [
     ("retained_earnings", &["altman_z"]),
 ];
 
-/// The factors unknown for `row`, because its report does not state what they rest on.
+/// The SEC industry codes of manufacturing, the only firms Altman's Z was estimated on. Its
+/// weights and its cut-offs (1.8 and 2.99) do not hold elsewhere: an electric utility or a
+/// telephone company, with plant worth many years of sales, scores in "distress" while
+/// rated investment grade. Altman's own version for other firms (Z'') rests on book equity,
+/// which buybacks have taken below zero at some of the soundest companies, so it is no
+/// better here.
+pub const ALTMAN_Z_SIC: std::ops::RangeInclusive<u32> = 2000..=3999;
+/// What a company outside manufacturing says among its assumptions.
+pub const ALTMAN_NOT_APPLICABLE: &str = "altman_z_not_applicable_outside_manufacturing";
+
+/// Whether Altman's Z applies to `row`: to manufacturing, and to any company whose industry
+/// the data does not give, as before the data gave it.
+pub fn altman_z_applies(row: &PitSecuritySnapshot) -> bool {
+    row.sic.is_none_or(|sic| ALTMAN_Z_SIC.contains(&sic))
+}
+
+/// The factors unknown for `row`: those its report does not state what they rest on, and
+/// Altman's Z outside the industries it holds for.
 pub fn unknown_factors(row: &PitSecuritySnapshot) -> BTreeSet<&'static str> {
     let missing = |item: &str| row.not_stated.iter().any(|n| n == item);
     let rest = RESTS_ON.iter().filter(|(item, _)| missing(item));
-    rest.flat_map(|(_, factors)| factors.iter().copied())
-        .collect()
+    let mut unknown: BTreeSet<&'static str> = rest
+        .flat_map(|(_, factors)| factors.iter().copied())
+        .collect();
+    if !altman_z_applies(row) {
+        unknown.insert("altman_z");
+    }
+    unknown
 }
 
 #[derive(Debug, Clone)]
@@ -399,6 +421,9 @@ pub fn score_pit_universe(
             .iter()
             .map(|item| format!("not_stated:{item}"));
         assumptions[idx].extend(notes);
+        if !altman_z_applies(row) {
+            assumptions[idx].push(ALTMAN_NOT_APPLICABLE.into());
+        }
     }
     let mut std_rows: Vec<BTreeMap<String, f64>> = vec![BTreeMap::new(); n];
     for idxs in effective_groups.values() {
@@ -596,6 +621,7 @@ mod tests {
             momentum_12_1: 0.10,
             is_halted: false,
             is_st: false,
+            sic: None,
             not_stated: Vec::new(),
         }
     }
@@ -675,6 +701,54 @@ mod tests {
         );
         // Its quality is its return on capital, the best: not halved by a middle.
         assert_eq!(row.bucket_scores["quality_profitability"], 1.0);
+    }
+
+    /// Altman's Z holds for manufacturing only. An electric utility with a "distress" score
+    /// is neither vetoed nor penalised on it and ranks in the middle on it; a manufacturer
+    /// with the same figures is vetoed, and so is a company whose industry is not given,
+    /// as before the data gave it.
+    #[test]
+    fn altman_z_holds_for_manufacturing_only() {
+        let as_of = AsOfDate::new("2026-02-10").unwrap();
+        // Plant worth ten years of sales and little working capital: Z is 0.73.
+        let heavy = |ticker: &str, sic: Option<u32>| PitSecuritySnapshot {
+            revenue: 200.0,
+            total_assets: 2000.0,
+            prev_total_assets: 1900.0,
+            current_assets: 100.0,
+            current_liabilities: 150.0,
+            retained_earnings: 50.0,
+            total_liabilities: 1400.0,
+            ebit: 120.0,
+            sic,
+            ..company(ticker)
+        };
+        let rows = [
+            company("A"),
+            company("B"),
+            heavy("UTIL", Some(4911)),
+            heavy("MAKER", Some(3523)),
+            heavy("UNKNOWN", None),
+        ];
+        let scored = score_pit_universe(&rows, &as_of, &FactorParams::default());
+        let get = |t: &str| scored.iter().find(|r| r.ticker == t).unwrap();
+        assert!((get("MAKER").raw_factors["altman_z"] - 0.7316).abs() < 1e-3);
+        let utility = get("UTIL");
+        assert!(
+            utility.veto_reasons.is_empty(),
+            "{:?}",
+            utility.veto_reasons
+        );
+        assert_eq!(utility.std_factors["altman_z"], 0.0);
+        assert!(
+            utility
+                .assumptions
+                .contains(&ALTMAN_NOT_APPLICABLE.to_string())
+        );
+        assert!(utility.risk_penalty < get("MAKER").risk_penalty);
+        for vetoed in ["MAKER", "UNKNOWN"] {
+            assert!(get(vetoed).veto_reasons[0].starts_with("distress_zscore"));
+        }
     }
 
     #[test]

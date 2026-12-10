@@ -1014,6 +1014,7 @@ mod tests {
             momentum_12_1: 0.05,
             is_halted: false,
             is_st: false,
+            sic: None,
             not_stated: Vec::new(),
         }
     }

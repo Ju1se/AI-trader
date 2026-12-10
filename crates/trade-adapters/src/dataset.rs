@@ -712,10 +712,14 @@ pub fn build(
             notes.insert("left out: under a year of prices, or no usable annual report".into());
             continue;
         }
-        securities.push(json!({
+        let mut security = json!({
             "ticker": company.ticker, "name": company.name, "market": "US",
             "industry": company.industry, "list_date": days[0].date,
-        }));
+        });
+        if company.sic > 0 {
+            security["sic"] = json!(company.sic);
+        }
+        securities.push(security);
         let traded: Vec<f64> = days.iter().map(|d| d.close * d.volume).collect();
         for (i, day) in days.iter().enumerate() {
             if days
@@ -809,6 +813,7 @@ pub fn build(
             "insider_net_buy_usd": "not in the reports; 0",
             "not_stated": "an item a report does not tag gets a placeholder and is listed in the row's not_stated; the factors that need it rank in the middle for that company and no veto is taken from them",
             "operating_income": "as tagged, or income before taxes plus interest expense",
+            "sic": "each security's SEC industry code: Altman's Z is ranked, penalised and vetoed on for manufacturing (SIC 2000-3999) only, the firms it was estimated on, and left neutral elsewhere",
             "wacc": "4% plus 5.5% times the stock's three-year monthly beta to the benchmark before the filing, kept between 6% and 12%",
             "roic": format!("EBIT after a {:.0}% tax rate, over equity plus debt minus cash", TAX_RATE * 100.0),
             "texts": "the business, risk-factor, legal-proceedings, management-discussion and controls sections of each 10-K, cut to a fixed length; and as section `passages`, what a search of the rest of the report (the auditor's report, the notes, what lies beyond a section's cut) finds around the words a vetoing item is stated in",

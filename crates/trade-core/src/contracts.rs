@@ -645,6 +645,10 @@ pub struct PitSecuritySnapshot {
     pub momentum_12_1: f64,
     pub is_halted: bool,
     pub is_st: bool,
+    /// The SEC's four-digit industry code, when the data has it: some measures hold only
+    /// for the industries they were estimated on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sic: Option<u32>,
     /// Statement items the report does not state, by name ("gross_profit", "total_debt").
     /// The figure given for such an item is a placeholder: whatever rests on it is unknown
     /// for this security, to be left neutral and never ranked or vetoed on.
