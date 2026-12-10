@@ -108,18 +108,25 @@
 
 ### 3.8 投研工作台(前端)
 
-浏览器里用的前端,在 `web/`(Vite、React、TypeScript),只调 `/v1` 接口;`trade serve --web web/dist` 和接口一起提供。
+浏览器里用的前端,在 `web/`(Vite、React、TypeScript),只调 `/v1` 接口;`trade serve --web web/dist` 和接口一起提供。**现在只做投研**:调仓、批准、下单、和券商对账这些交易相关的页面先不做(用户 12 月 9 日定的,后端还在调);接口照旧都在。写法照 Modern Web Guidance,对照结果见 8.33。
 
-| 需求 | 页面 | 代码 | 状态 |
-|---|---|---|---|
-| 发起研究或调仓,缺的东西由任务停下来问 | 新建、任务详情的「下一步」 | `web/src/pages/NewTask.tsx`、`components/RequestFields.tsx`、`TaskActions.tsx` | 已做第一版 |
-| 实时看任务往下走;任务列表按状态筛选 | 任务 | `pages/TaskList.tsx`、`state/changes.ts`(事件流) | 已做第一版 |
-| 看研究报告:选中、每只的结论、数据缺口、未决假设、引用,模型读法和关键词读法并排 | 任务详情 | `components/Report.tsx`、`Committee.tsx`、`report.ts` | 已做第一版 |
-| 批准、验收、退回、重开、取消、加额度、交回;每一步只给该做的人 | 任务详情、收件箱 | `components/TaskActions.tsx`、`Approval.tsx`、`inbox.ts` | 已做第一版 |
-| 审核经验 | 收件箱 | `components/Lesson.tsx` | 已做第一版 |
-| 单股证据页、往前走的记录看板、标注队列 | 无 | 无 | 没做 |
+研究报告按图 5 RESEARCH 的五步排,另加研究蓝图(`docs/资料/deep-research-report.md`)要的复核队列和数据说明,和图 6 的 FALSIFY、CALCULATE。
 
-验证:`web` 的 17 个单元测试(只测纯函数:收件箱怎么分、路径、格式、缺口的说法)、类型检查;服务端的 `the_workbench_is_served_beside_the_api_and_hides_none_of_it` 和 `web.rs` 的三个测试;在浏览器里用真实数据的副本走过一遍(8.32)。页面本身没有自动化测试。
+| 需求 | 出处 | 页面 | 代码 | 状态 |
+|---|---|---|---|---|
+| 发起研究,缺的东西由任务停下来问 | 图 2 CLARIFY | 新建研究、任务页的「下一步」 | `pages/NewTask.tsx`、`components/RequestFields.tsx`、`TaskActions.tsx` | 已做 |
+| 研究任务列表按状态筛选,实时更新;研究的单位成本 | 图 6 CALCULATE | 研究任务 | `pages/TaskList.tsx`、`state/changes.ts` | 已做 |
+| 从筛选到结论的漏斗:打分、量化否决、专家审读、否决、要人复核、选中 | 蓝图「先筛后研」 | 任务页 | `components/Research.tsx`、`research.ts` 的 `funnel` | 已做 |
+| ① 范围和来源规则 ② 专家分工 ③ 专家证据(公司 × 专家的分数矩阵)④ 综合与引用核对 ⑤ 缺口和未决假设 | 图 5 RESEARCH | 任务页 | `components/Research.tsx`、`research.ts` | 已做 |
+| 单股证据:三位专家各自的分数、把握、否决、缺失、过期、证据、引用、假设 | 蓝图的消息协议 | 单股页 | `pages/Company.tsx` | 已做 |
+| 要人复核的队列:分歧大的、没人核对过的否决,选中的排前面 | 蓝图 review_queue | 任务页 ⑤ | `research.ts` 的 `reviewQueue` | 已做(只看,不能在页面上记复核结果) |
+| 更简单的做法够不够:只按量化分排序选谁,和委员会比;关键词读法和模型读法比 | 图 6 FALSIFY | 任务页「检验」 | `research.ts` 的 `quantAgainstCommittee` | 已做(只比选了谁,收益要等往前走的记录) |
+| 回测陷阱核对:按数据声明和验收结果说五个陷阱 | `docs/资料` 的练习 | 任务页「陷阱」 | `research.ts` 的 `pitfalls` | 已做 |
+| 验收、退回、重开、取消、加额度、交回 | 图 4、图 6 | 任务页 | `components/TaskActions.tsx` | 已做 |
+| 审核经验 | 图 6 ORGANIZE | 收件箱 | `components/Lesson.tsx`、`inbox.ts` | 已做 |
+| 往前走的记录看板、十年财务序列、跨年对比、标注队列 | 图 6 FALSIFY、PR 3b | 无 | 无 | 没做:要先给后端加接口 |
+
+验证:`web` 的 23 个单元测试(收件箱、路径、格式、缺口的说法、漏斗、矩阵、复核队列、量化对照、陷阱)、类型检查;服务端的 `web.rs` 三个测试和接口测试 `the_workbench_is_served_beside_the_api_and_hides_none_of_it`、`tasks_and_the_scorecard_can_be_asked_for_one_task_type`;在浏览器里用真实数据的副本走过一遍(8.32、8.33)。页面本身没有自动化测试。
 
 ## 4. 命令一览
 

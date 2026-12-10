@@ -8,7 +8,7 @@ Rust 后端的 HTTP 接口,代码在 `crates/trade-server/src/api.rs`。Agent �
 cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 ```
 
-加 `--web web/dist` 时,同一个地址还提供投研工作台(`web/` 构建出的页面):不是 `/v1/...` 和 `/health` 的路径都交给它,工作台和接口同源,不涉及跨域。`/v1` 下没有的路径仍然是 404。
+加 `--web web/dist` 时,同一个地址还提供投研工作台(`web/` 构建出的页面):不是 `/v1/...` 和 `/health` 的路径都交给它,工作台和接口同源,不涉及跨域。`/v1` 下没有的路径仍然是 404。页面带内容安全策略(只许同源,启用 Trusted Types)、`X-Frame-Options: DENY`、`Referrer-Policy`、`Permissions-Policy`(不用摄像头、麦克风、定位)和 `Cross-Origin-Opener-Policy`;所有文件带 `Cross-Origin-Resource-Policy: same-origin` 和 `nosniff`。
 
 ## 约定
 
@@ -80,7 +80,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | `GET /v1/meta/states` | 状态表 | 任何人 |
 | `GET /v1/task-types` | 所有任务类型的配置:工具风险分级、计划模板、上限、放权级别、等待期限 | 任何人 |
 | `POST /v1/tasks` | 创建任务并定义合约,自动去重 | 已识别的用户,即发起人 |
-| `GET /v1/tasks` | 任务列表,可按 `state`、`requester` 过滤 | 已识别的用户 |
+| `GET /v1/tasks` | 任务列表,可按 `state`、`requester`、`task_type` 过滤(工作台只要 `task_type=equity_research`) | 已识别的用户 |
 | `GET /v1/tasks/{id}` | 任务详情 | 已识别的用户 |
 | `GET /v1/tasks/{id}/events` | 时间线(审计记录) | 已识别的用户 |
 | `GET /v1/tasks/{id}/actions` | 动作记录 | 已识别的用户 |
@@ -98,7 +98,7 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 | `POST /v1/approvals/{id}/decision` | 批准或否决 | 发起人和配置管理员以外的人 |
 | `GET /v1/memories` | 验收时写下的经验,可按 `status` 过滤 | 已识别的用户 |
 | `POST /v1/memories/{id}/review` | 审核一条经验:通过或不通过 | 来源任务的发起人和配置管理员以外的人 |
-| `GET /v1/metrics/scorecard` | 记分卡 | 已识别的用户 |
+| `GET /v1/metrics/scorecard` | 记分卡;加 `task_type` 只算这一种任务 | 已识别的用户 |
 | `GET /v1/stream` | 实时事件流 | 任何人 |
 | `POST /v1/dev/seed` | 载入演示任务 | 联调 |
 | `POST /v1/dev/clock` | 拨快时钟,处理到期的等待 | 联调 |
@@ -269,6 +269,8 @@ cargo run -p trade-server --bin trade -- serve --dev --db trade.db
 审核通过的经验,会放进之后**同一种任务类型**的任务给模型的开场说明里,标明是背景、不是指令。最多五条,新的在前。只给审核之后才开始的任务:一个任务从头到尾看到的经验不变。也不给研究日期比来源任务更早的任务:那条经验里可能有当时还不知道的事。不通过的经验留着,但不给任何任务看。没接模型时(固定规则)不读经验。
 
 ## 记分卡
+
+加 `?task_type=equity_research` 时,各状态的任务数、批准数和单位成本都只算研究任务。
 
 `GET /v1/metrics/scorecard`:
 
