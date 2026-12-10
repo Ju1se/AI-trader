@@ -34,6 +34,10 @@ struct Security {
 struct Financial {
     record_id: String,
     ticker: String,
+    /// `10-K` or `10-Q`. Data built before quarterly reports were read does not say: its
+    /// reports are annual.
+    #[serde(default)]
+    form: Option<String>,
     filing_date: String,
     /// The first day whose close may use it. Data built before this was recorded uses the
     /// filing date.
@@ -47,6 +51,10 @@ struct Financial {
 impl Financial {
     fn public_from(&self) -> &str {
         self.public_from.as_deref().unwrap_or(&self.filing_date)
+    }
+
+    fn quarterly(&self) -> bool {
+        self.form.as_deref() == Some("10-Q")
     }
 }
 
@@ -214,8 +222,10 @@ impl FixtureMarket {
                     .financials
                     .iter()
                     .filter(|f| f.ticker == s.ticker && f.public_from() <= day)
+                    // The latest period reported by then: a 10-K filed late does not put an
+                    // older year before a quarter already reported.
                     .max_by(|a, b| {
-                        (&a.filing_date, &a.period_end).cmp(&(&b.filing_date, &b.period_end))
+                        (&a.period_end, &a.filing_date).cmp(&(&b.period_end, &b.filing_date))
                     })?;
                 let price = self
                     .0
@@ -269,10 +279,13 @@ impl FixtureMarket {
             .map(|s| s.market.as_str())
     }
 
-    /// The day the latest accounts of `ticker` public on `as_of` were filed.
+    /// The day the latest annual accounts of `ticker` public on `as_of` were filed. The
+    /// texts are of annual reports, so a 10-Q since then is no later report whose text is
+    /// missing: the company's last annual report is still the one to read.
     fn accounts_filed(&self, ticker: &str, as_of: &AsOfDate) -> Option<&str> {
         let filed = (self.0.financials.iter())
-            .filter(|f| f.ticker == ticker && f.public_from() <= as_of.as_str());
+            .filter(|f| f.ticker == ticker && f.public_from() <= as_of.as_str())
+            .filter(|f| !f.quarterly());
         filed.map(|f| f.filing_date.as_str()).max()
     }
 

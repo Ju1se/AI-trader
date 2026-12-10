@@ -15,7 +15,7 @@ pub use dataset::{Company, Dataset, Report, Sources, build as build_dataset, con
 pub use market::{FixtureMarket, ScopedView};
 pub use model::{ChatMessage, ChatModel, Reply};
 pub use sec::{
-    AnnualFiling, Hosts, SEARCHED_FOR, SOURCE_10K, SecClient, Statement, annual_filings, kept_text,
-    section_names, sections, statement, trigger_words, whole_sections,
+    Hosts, PeriodicFiling, SEARCHED_FOR, SOURCE_10K, SecClient, Statement, annual_filings,
+    kept_text, section_names, sections, statement, trigger_words, whole_sections,
 };
 pub use yahoo::{Day, PriceHistory, kept_prices, last_closed_session, parse_chart};

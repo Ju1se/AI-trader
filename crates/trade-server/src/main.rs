@@ -847,7 +847,8 @@ async fn forward(args: &Args) -> Result<()> {
     let tracked = track(&root, &s.track.horizons_days, cost, BENCHMARK)?;
     let out = json!({
         "data": {"to": built["to"], "securities": built["securities"],
-                 "annual_reports": built["annual_reports"], "built_with": built["built_with"],
+                 "annual_reports": built["annual_reports"],
+                 "quarterly_reports": built["quarterly_reports"], "built_with": built["built_with"],
                  "failed": built["failed"], "not_refreshed": built["not_refreshed"],
                  "edited_strategy_kept_as": built["edited_strategy_kept_as"],
                  "notes": built["notes"]},

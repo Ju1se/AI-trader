@@ -254,7 +254,7 @@ impl SecClient {
     /// characters they stand for. The gaps that version left where inline tags and named
     /// references stood cannot be mended from the text: for those, delete the kept `.txt`
     /// and the document is fetched again.
-    pub async fn report_text(&self, cik: u64, filing: &AnnualFiling) -> Result<String, String> {
+    pub async fn report_text(&self, cik: u64, filing: &PeriodicFiling) -> Result<String, String> {
         let kept = self.cache.join(format!("{}.txt", filing.accession));
         if let Some(text) = kept_text(&self.cache, &filing.accession) {
             return Ok(text);
@@ -278,7 +278,7 @@ impl SecClient {
     pub async fn report_sections(
         &self,
         cik: u64,
-        filing: &AnnualFiling,
+        filing: &PeriodicFiling,
         limit: usize,
     ) -> Result<BTreeMap<String, String>, String> {
         Ok(sections_of_text(
@@ -288,9 +288,9 @@ impl SecClient {
     }
 }
 
-/// One 10-K in the SEC's list of a company's filings.
+/// One 10-K or 10-Q in the SEC's list of a company's filings.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnnualFiling {
+pub struct PeriodicFiling {
     /// The SEC's accession number: the filing's identity, and what a citation points at.
     pub accession: String,
     pub filed: String,
@@ -301,7 +301,7 @@ pub struct AnnualFiling {
     pub document: String,
 }
 
-impl AnnualFiling {
+impl PeriodicFiling {
     /// The first day whose close may act on this filing: the day it was accepted if that
     /// was before the 4 p.m. close in New York, else the next day. A 10-K accepted at 4:57
     /// p.m. carries that day as its filing date, but nobody could trade on it at that
@@ -312,7 +312,7 @@ impl AnnualFiling {
 }
 
 /// The first day whose close may act on a filing dated `filed` and accepted at `accepted`
-/// (UTC, possibly empty): see [`AnnualFiling::public_from`].
+/// (UTC, possibly empty): see [`PeriodicFiling::public_from`].
 pub fn first_close(filed: &str, accepted: &str) -> String {
     match eastern(accepted) {
         Some((day, minute)) if minute < 16 * 60 => date_of_day(day),
@@ -402,7 +402,16 @@ fn eastern(utc: &str) -> Option<(i64, i64)> {
 /// The 10-K filings in the SEC's lists of a company's filings, oldest first. `pages` are the
 /// `submissions` answer and any older pages it names. A later report for a period that
 /// already has one (an amendment, a repeat) is dropped: the first one filed stands.
-pub fn annual_filings(pages: &[Value]) -> Vec<AnnualFiling> {
+pub fn annual_filings(pages: &[Value]) -> Vec<PeriodicFiling> {
+    filings_of("10-K", pages)
+}
+
+/// The 10-Q filings in the same lists, by the same rules: see [`annual_filings`].
+pub fn quarterly_filings(pages: &[Value]) -> Vec<PeriodicFiling> {
+    filings_of("10-Q", pages)
+}
+
+fn filings_of(wanted: &str, pages: &[Value]) -> Vec<PeriodicFiling> {
     let mut found = Vec::new();
     for page in pages {
         let list = page.pointer("/filings/recent").unwrap_or(page);
@@ -418,8 +427,8 @@ pub fn annual_filings(pages: &[Value]) -> Vec<AnnualFiling> {
         );
         for (k, form) in forms.iter().enumerate() {
             let cell = |cells: &[Value]| cells.get(k).map(text).unwrap_or_default();
-            if form == "10-K" && !cell(&periods).is_empty() {
-                found.push(AnnualFiling {
+            if form == wanted && !cell(&periods).is_empty() {
+                found.push(PeriodicFiling {
                     accession: cell(&accessions),
                     filed: cell(&filed),
                     accepted: cell(&accepted),
@@ -439,7 +448,10 @@ pub fn annual_filings(pages: &[Value]) -> Vec<AnnualFiling> {
 pub type Items = BTreeMap<&'static str, f64>;
 
 /// What one 10-K states: this year's figures, last year's as printed next to them, and the
-/// share count on its cover (as of `share_date`, some weeks after the year ends).
+/// share count on its cover, on the share basis of `share_date` (the cover's own date, some
+/// weeks after the year ends; see [`read_shares`]). For a
+/// 10-Q, the four quarters to its end and its last day stand for the year: see
+/// [`trailing`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Statement {
     pub this: Items,
@@ -586,34 +598,44 @@ fn this_and_last(values: &BTreeMap<String, f64>, period: &str) -> (Option<f64>, 
     (this.copied(), last)
 }
 
-/// What `filing` states, read from the SEC's `companyfacts` answer for the company. Only
-/// facts tagged with this filing's accession number count, so a figure is the one first
-/// filed and never a later restatement.
-pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
-    let mut out = Statement {
-        share_date: filing.period.clone(),
-        ..Default::default()
-    };
-    // (this, last, how far down the list of tags the value was found)
-    let read = |tags: &[&str]| -> Option<(f64, Option<f64>, usize)> {
-        tags.iter().enumerate().find_map(|(rank, tag)| {
-            let values = in_filing(facts, "us-gaap", tag, &filing.accession);
-            let (this, last) = this_and_last(&values, &filing.period);
-            this.map(|this| (this, last, rank))
-        })
-    };
+/// An item as a report gives it: this value, last year's beside it, the tag it was read
+/// from with its place in the item's list, and whether it stands from an earlier report.
+struct Found {
+    this: f64,
+    last: Option<f64>,
+    tag: &'static str,
+    rank: usize,
+    carried: bool,
+}
+
+impl Found {
+    /// What to say about where `item` came from, if it needs saying.
+    fn note(&self, item: &str) -> Option<String> {
+        if self.carried {
+            Some(format!(
+                "{item}: the last annual report's, where a quarterly one does not state it"
+            ))
+        } else if self.rank > 0 {
+            Some(format!("{item}: read from the tag {}", self.tag))
+        } else {
+            None
+        }
+    }
+}
+
+/// Every item of [`TAGS`] as `read` gives it, and the debt summed from its parts where it
+/// has no tag of its own.
+fn items(read: impl Fn(&[&'static str]) -> Option<Found>) -> Statement {
+    let mut out = Statement::default();
     for (item, tags) in TAGS {
-        let Some((this, last, rank)) = read(tags) else {
+        let Some(found) = read(tags) else {
             continue;
         };
-        out.this.insert(item, this);
-        if let Some(last) = last {
+        out.this.insert(item, found.this);
+        if let Some(last) = found.last {
             out.last.insert(item, last);
         }
-        if rank > 0 {
-            out.notes
-                .push(format!("{item}: read from the tag {}", tags[rank]));
-        }
+        out.notes.extend(found.note(item));
     }
     if !out.this.contains_key("total_debt") {
         let parts: Vec<_> = DEBT_PARTS.iter().map(|tags| read(tags)).collect();
@@ -626,38 +648,88 @@ pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
             None
         };
         let parts: Vec<_> = parts.into_iter().flatten().collect();
-        if let Some((this, last, rank)) = whole {
-            out.this.insert("total_debt", this);
-            if let Some(last) = last {
+        if let Some(found) = whole {
+            out.this.insert("total_debt", found.this);
+            if let Some(last) = found.last {
                 out.last.insert("total_debt", last);
             }
-            let tag = DEBT_WITH_LEASES[rank];
-            out.notes
-                .push(format!("total_debt: read from the tag {tag}"));
+            out.notes.push(
+                (found.note("total_debt"))
+                    .unwrap_or_else(|| format!("total_debt: read from the tag {}", found.tag)),
+            );
         } else if !parts.is_empty() {
             out.this
-                .insert("total_debt", parts.iter().map(|p| p.0).sum());
+                .insert("total_debt", parts.iter().map(|p| p.this).sum());
             // No comparative is not a zero: it is left out.
-            if parts.iter().any(|p| p.1.is_some()) {
+            if parts.iter().any(|p| p.last.is_some()) {
                 out.last
-                    .insert("total_debt", parts.iter().filter_map(|p| p.1).sum());
+                    .insert("total_debt", parts.iter().filter_map(|p| p.last).sum());
             }
             out.notes
                 .push("total_debt: summed from its tagged parts".into());
+            out.notes
+                .extend(parts.iter().filter(|p| p.carried).map(|p| {
+                    format!(
+                        "total_debt: {} is the last annual report's, where a quarterly one \
+                         does not state it",
+                        p.tag
+                    )
+                }));
         }
     }
-    // The cover page first. Net income over basic earnings per share is the count the
-    // filing's own EPS rests on, in dollars, so no share tag's scale can mislead it. A count
-    // more than half again away from it has a misplaced scale or adds up what are not share
-    // classes: Qualcomm's FY2011 cover is a thousand times too large, McDonald's and Merck's
-    // average counts are in millions. A count that is not positive is not a count. Without
-    // earnings per share, the first positive count stands.
+    out
+}
+
+/// What `filing`, a 10-K, states, read from the SEC's `companyfacts` answer for the
+/// company. Only facts tagged with this filing's accession number count, so a figure is the
+/// one first filed and never a later restatement.
+pub fn statement(facts: &Value, filing: &PeriodicFiling) -> Statement {
+    let mut out = items(|tags| in_year(facts, filing, tags));
     let eps = in_filing(facts, "us-gaap", "EarningsPerShareBasic", &filing.accession);
-    let implied = this_and_last(&eps, &filing.period)
-        .0
-        .filter(|eps| eps.abs() >= 0.01)
-        .and_then(|eps| Some(out.this.get("net_income")? / eps))
-        .filter(|count| *count > 0.0);
+    let eps = this_and_last(&eps, &filing.period).0;
+    let net_income = out.this.get("net_income").copied();
+    out.share_date = filing.period.clone();
+    read_shares(facts, filing, implied_shares(net_income, eps), &mut out);
+    out
+}
+
+/// The first of `tags` a 10-K gives a figure for, for its year or its last day.
+fn in_year(facts: &Value, filing: &PeriodicFiling, tags: &[&'static str]) -> Option<Found> {
+    tags.iter().enumerate().find_map(|(rank, tag)| {
+        let values = in_filing(facts, "us-gaap", tag, &filing.accession);
+        let (this, last) = this_and_last(&values, &filing.period);
+        this.map(|this| Found {
+            this,
+            last,
+            tag,
+            rank,
+            carried: false,
+        })
+    })
+}
+
+/// Net income over basic earnings per share: the count the filing's own earnings per share
+/// rest on, in dollars, so no share tag's scale can mislead it.
+fn implied_shares(net_income: Option<f64>, eps: Option<f64>) -> Option<f64> {
+    (eps.filter(|eps| eps.abs() >= 0.01))
+        .and_then(|eps| Some(net_income? / eps))
+        .filter(|count| *count > 0.0)
+}
+
+/// The share count of `filing`, with the day whose share basis it is on: the cover page
+/// first, then [`SHARE_TAGS`] in order. The cover counts the shares there were on its own
+/// date. A count in the statements is restated for every split up to the filing, as the SEC
+/// asks, so it is on the filing date's basis: Alphabet's balance sheet of June 2022, filed
+/// after the twenty-for-one split of July, already counts twenty for one. So is a cover
+/// count dated by the period's last day: the cover counts the shares shortly before the
+/// filing, and such a date is only the period's (Nike's 10-Q for November 2012 gives the
+/// count after its split of December under 30 November).
+///
+/// A count more than half again away from `implied` (see [`implied_shares`]) has a misplaced
+/// scale or adds up what are not share classes: Qualcomm's FY2011 cover is a thousand times
+/// too large, McDonald's and Merck's average counts are in millions. A count that is not
+/// positive is not a count. Without `implied`, the first positive count stands.
+fn read_shares(facts: &Value, filing: &PeriodicFiling, implied: Option<f64>, out: &mut Statement) {
     for (taxonomy, tag) in SHARE_TAGS {
         let Some((date, shares, classes)) =
             shares_in_filing(facts, taxonomy, tag, &filing.accession)
@@ -677,8 +749,12 @@ pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
             continue;
         }
         out.shares = Some(shares);
-        out.share_date = date;
-        if *tag != SHARE_TAGS[0].1 {
+        let cover = *tag == SHARE_TAGS[0].1;
+        out.share_date = match cover && date.as_str() > filing.period.as_str() {
+            true => date,
+            false => filing.filed.clone(),
+        };
+        if !cover {
             out.notes
                 .push(format!("shares: read from {tag}, not the cover page"));
         }
@@ -688,7 +764,256 @@ pub fn statement(facts: &Value, filing: &AnnualFiling) -> Statement {
         }
         break;
     }
-    out
+}
+
+/// The items that run over a stretch of time. The others are balances on a day.
+const FLOWS: [&str; 13] = [
+    "revenue",
+    "net_income",
+    "cost_of_revenue",
+    "gross_profit",
+    "operating_income",
+    "pretax_income",
+    "interest_expense",
+    "sga",
+    "income_tax",
+    "cfo",
+    "capex",
+    "sbc",
+    "depreciation",
+];
+
+/// A company's report and the facts its registrant has filed.
+pub type Filed<'a> = (&'a Value, &'a PeriodicFiling);
+
+/// What a company had stated by a 10-Q, over the four quarters to its end and on its last
+/// day, and the shares it had a year before.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Trailing {
+    /// `this` holds the four quarters' flows and the last day's balances; `last` holds the
+    /// balances a year before, as the 10-Q for that quarter first gave them.
+    pub stated: Statement,
+    /// The shares a year before and the day they were counted, where that 10-Q gives them.
+    pub shares_before: Option<(f64, String)>,
+}
+
+/// What the company had stated by the 10-Q `quarter`, given `year`, the 10-K for the fiscal
+/// year before it with what that states, and `year_ago`, the 10-Q for the same quarter a
+/// year before.
+///
+/// A flow over the four quarters is the fiscal year's, plus the year to date, less the same
+/// months a year before: each as first filed, the last from the 10-Q of then, or as this one
+/// prints it where that one does not, or gives it on a misplaced scale. A company sometimes changes the tag of a line between
+/// its reports (in 2018, when revenue from contracts got its own): one tag through all three
+/// is taken where there is one, else the best tag of the year and the best of the quarter,
+/// which the annual reports already take for one item.
+///
+/// What the 10-Q does not state stands as the last 10-K states it. Revenue, net income,
+/// operating cash flow, total assets and equity must be the quarter's own, though: without
+/// one of them there is no answer, and the last annual report goes on being the latest.
+pub fn trailing(
+    quarter: Filed<'_>,
+    (year, annual): (Filed<'_>, &Statement),
+    year_ago: Filed<'_>,
+) -> Option<Trailing> {
+    let (facts, filing) = quarter;
+    let (ago_facts, ago) = year_ago;
+    let starts = date_of_day(day_number(&year.1.period) + 1);
+    let (started_before, ended_before) = (a_year_before(&starts), a_year_before(&filing.period));
+    let mut stated = items(|tags| {
+        let of_the_quarter = tags.iter().enumerate().find_map(|(rank, &tag)| {
+            let this = balance_at(facts, tag, &filing.accession, &filing.period)?;
+            // One a hundred times away from this has a misplaced scale.
+            let last = balance_at(ago_facts, tag, &ago.accession, &ago.period)
+                .filter(|last| same_scale(*last, this, 100.0));
+            Some(Found {
+                this,
+                last,
+                tag,
+                rank,
+                carried: false,
+            })
+        });
+        of_the_quarter.or_else(|| {
+            let found = in_year(year.0, year.1, tags)?;
+            Some(Found {
+                carried: true,
+                ..found
+            })
+        })
+    });
+    // A flow of the fiscal year before is not the year before this quarter's.
+    for item in FLOWS {
+        stated.last.remove(item);
+    }
+
+    // The year to date, and the same months a year before.
+    let to_date = |tag: &str| -> Option<(f64, f64)> {
+        let now = over(facts, tag, &filing.accession, &starts, &filing.period)?;
+        let first = over(ago_facts, tag, &ago.accession, &started_before, &ago.period);
+        let printed = over(
+            facts,
+            tag,
+            &filing.accession,
+            &started_before,
+            &ended_before,
+        );
+        // No restatement moves a figure tenfold. Medtronic's 10-Qs of 2010 give millions as
+        // dollars: as first filed, next to nothing would come off the year.
+        let before = match (first, printed) {
+            (Some(first), Some(printed)) if !same_scale(first, printed, 10.0) => printed,
+            (first, printed) => first.or(printed)?,
+        };
+        Some((now, before))
+    };
+    let mut own: BTreeSet<&str> = BTreeSet::new();
+    for (item, tags) in TAGS.iter().filter(|(item, _)| FLOWS.contains(item)) {
+        let whole = |tag: &&'static str| in_year(year.0, year.1, &[*tag]).map(|found| found.this);
+        let same = tags
+            .iter()
+            .find(|tag| whole(tag).is_some() && to_date(tag).is_some());
+        let trailing = match same {
+            Some(tag) => whole(tag).zip(to_date(tag)),
+            None => {
+                let whole = tags.iter().find_map(whole);
+                let found = whole.zip(tags.iter().find_map(|tag| to_date(tag)));
+                if found.is_some() {
+                    stated.notes.push(format!(
+                        "{item}: the quarters are read from another tag than the year"
+                    ));
+                }
+                found
+            }
+        };
+        if let Some((year, (now, before))) = trailing {
+            stated.this.insert(item, year + now - before);
+            stated.notes.retain(|note| {
+                !(note.starts_with(&format!("{item}: the last annual report's"))
+                    || note.starts_with(&format!("{item}: read from the tag")))
+            });
+            own.insert(item);
+        }
+    }
+    let core = ["revenue", "net_income", "cfo"];
+    if !core.iter().all(|item| own.contains(item)) {
+        return None;
+    }
+    for item in ["total_assets", "equity"] {
+        let stated_here =
+            |tag: &&&str| balance_at(facts, tag, &filing.accession, &filing.period).is_some();
+        let tags = TAGS.iter().find(|(name, _)| *name == item)?.1;
+        tags.iter().find(stated_here)?;
+    }
+    // What the quarter's own figures give is derived from them, not carried: gross profit
+    // as revenue less its cost, and operating income from income before tax.
+    for (item, from) in [
+        ("gross_profit", "cost_of_revenue"),
+        ("operating_income", "pretax_income"),
+    ] {
+        if !own.contains(item) && own.contains(from) {
+            stated.this.remove(item);
+            stated
+                .notes
+                .retain(|note| !note.starts_with(&format!("{item}: the last annual report's")));
+        }
+    }
+
+    let count = |(facts, filing): Filed<'_>, starts: &str, ends: &str| -> Statement {
+        let net_income = TAGS
+            .iter()
+            .find(|(item, _)| *item == "net_income")
+            .and_then(|(_, tags)| {
+                tags.iter()
+                    .find_map(|tag| over(facts, tag, &filing.accession, starts, ends))
+            });
+        let eps = over(
+            facts,
+            "EarningsPerShareBasic",
+            &filing.accession,
+            starts,
+            ends,
+        );
+        let mut counted = Statement::default();
+        read_shares(facts, filing, implied_shares(net_income, eps), &mut counted);
+        counted
+    };
+    let shares = count(quarter, &starts, &filing.period);
+    match shares.shares {
+        Some(_) => {
+            stated.shares = shares.shares;
+            stated.share_date = shares.share_date;
+            stated.notes.extend(shares.notes);
+        }
+        None => {
+            stated.shares = annual.shares;
+            stated.share_date.clone_from(&annual.share_date);
+            stated.notes.push(
+                "shares: the last annual report's, where a quarterly one does not state them"
+                    .into(),
+            );
+        }
+    }
+    let before = count(year_ago, &started_before, &ago.period);
+    Some(Trailing {
+        stated,
+        shares_before: before.shares.map(|shares| (shares, before.share_date)),
+    })
+}
+
+/// The value one filing gives for a tag on the day `on`, a balance; a 52- or 53-week year
+/// can put it a few days off.
+fn balance_at(facts: &Value, tag: &str, accession: &str, on: &str) -> Option<f64> {
+    (facts_of(facts, tag, accession).into_iter())
+        .find(|(start, end, _)| start.is_none() && apart(end, on) <= 7)
+        .map(|(_, _, value)| value)
+}
+
+/// The value one filing gives for a tag over the days from `start` to `end`, a flow. Fiscal
+/// years that end on a weekday begin and end a few days off the same days a year on.
+fn over(facts: &Value, tag: &str, accession: &str, start: &str, end: &str) -> Option<f64> {
+    (facts_of(facts, tag, accession).into_iter())
+        .find(|(from, to, _)| {
+            from.as_deref().is_some_and(|from| apart(from, start) <= 10) && apart(to, end) <= 7
+        })
+        .map(|(_, _, value)| value)
+}
+
+/// Whether `a` is within `times` of `b` either way. Zero says nothing of a scale.
+fn same_scale(a: f64, b: f64, times: f64) -> bool {
+    let (a, b) = (a.abs(), b.abs());
+    a == 0.0 || b == 0.0 || (a < b * times && b < a * times)
+}
+
+fn apart(a: &str, b: &str) -> i64 {
+    (day_number(a) - day_number(b)).abs()
+}
+
+/// The same day a year before; 29 February becomes the 28th.
+pub fn a_year_before(day: &str) -> String {
+    let year: i32 = day.get(..4).and_then(|y| y.parse().ok()).unwrap_or(0);
+    let rest = match day.get(4..) {
+        Some("-02-29") => "-02-28",
+        Some(rest) => rest,
+        None => "",
+    };
+    format!("{:04}{rest}", year - 1)
+}
+
+/// Every (start, end, value) one filing gives for a tag; a balance has no start.
+fn facts_of(facts: &Value, tag: &str, accession: &str) -> Vec<(Option<String>, String, f64)> {
+    let units = facts.pointer(&format!("/facts/us-gaap/{tag}/units"));
+    let rows = units.and_then(Value::as_object).into_iter().flatten();
+    rows.flat_map(|(_, rows)| rows.as_array().into_iter().flatten())
+        .filter(|row| row["accn"] == accession)
+        .filter_map(|row| {
+            let start = row["start"].as_str().map(str::to_string);
+            Some((
+                start,
+                row["end"].as_str()?.to_string(),
+                row["val"].as_f64()?,
+            ))
+        })
+        .collect()
 }
 
 /// The parts of a 10-K the specialists read: our name, the item number, the words its title
@@ -1799,6 +2124,279 @@ pub(crate) mod tests {
         }}})
     }
 
+    /// The 10-Q for the quarter to March 2024 (Q24), the one for March 2023 (Q23), and the
+    /// 10-K for 2023 (A23), as the SEC's facts give them, with `change` applied to the rows.
+    pub(crate) fn quarterly_facts(
+        change: impl FnOnce(&mut BTreeMap<&'static str, Vec<Value>>),
+    ) -> Value {
+        let (this, before) = (Some("2024-01-01"), Some("2023-01-01"));
+        let mut tags: BTreeMap<&'static str, Vec<Value>> = [
+            (
+                "Revenues",
+                vec![
+                    year("2023-12-31", 120.0, "A23"),
+                    fact("2023-03-31", 25.0, "Q23", before),
+                    fact("2024-03-31", 40.0, "Q24", this),
+                    // This 10-Q prints last year's quarter as restated since.
+                    fact("2023-03-31", 27.0, "Q24", before),
+                ],
+            ),
+            (
+                "NetIncomeLoss",
+                vec![
+                    year("2023-12-31", 12.0, "A23"),
+                    fact("2023-03-31", 2.0, "Q23", before),
+                    fact("2024-03-31", 4.0, "Q24", this),
+                ],
+            ),
+            (
+                "NetCashProvidedByUsedInOperatingActivities",
+                vec![
+                    year("2023-12-31", 18.0, "A23"),
+                    // The 10-Q of then does not give it: this one does.
+                    fact("2023-03-31", 3.0, "Q24", before),
+                    fact("2024-03-31", 5.0, "Q24", this),
+                ],
+            ),
+            // Cost of revenue goes on; gross profit and interest are in the 10-K alone.
+            (
+                "CostOfRevenue",
+                vec![
+                    year("2023-12-31", 70.0, "A23"),
+                    fact("2023-03-31", 15.0, "Q23", before),
+                    fact("2024-03-31", 22.0, "Q24", this),
+                ],
+            ),
+            ("GrossProfit", vec![year("2023-12-31", 50.0, "A23")]),
+            ("InterestExpense", vec![year("2023-12-31", 1.5, "A23")]),
+            (
+                "Assets",
+                vec![
+                    fact("2023-12-31", 220.0, "A23", None),
+                    fact("2023-03-31", 208.0, "Q23", None),
+                    fact("2024-03-31", 230.0, "Q24", None),
+                    fact("2023-12-31", 220.0, "Q24", None),
+                ],
+            ),
+            (
+                "StockholdersEquity",
+                vec![
+                    fact("2023-12-31", 90.0, "A23", None),
+                    fact("2023-03-31", 83.0, "Q23", None),
+                    fact("2024-03-31", 93.0, "Q24", None),
+                ],
+            ),
+            // Long-term debt goes on; what is due within a year is in the 10-K alone.
+            (
+                "LongTermDebtNoncurrent",
+                vec![
+                    fact("2023-12-31", 28.0, "A23", None),
+                    fact("2022-12-31", 30.0, "A23", None),
+                    fact("2023-03-31", 29.0, "Q23", None),
+                    fact("2024-03-31", 26.0, "Q24", None),
+                ],
+            ),
+            (
+                "LongTermDebtCurrent",
+                vec![
+                    fact("2023-12-31", 4.0, "A23", None),
+                    fact("2022-12-31", 3.0, "A23", None),
+                ],
+            ),
+        ]
+        .into();
+        change(&mut tags);
+        let usd: BTreeMap<&str, Value> = (tags.into_iter())
+            .map(|(tag, rows)| (tag, json!({"units": {"USD": rows}})))
+            .collect();
+        json!({"facts": {
+            "us-gaap": usd,
+            "dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": [
+                fact("2024-02-10", 52.0, "A23", None), fact("2024-04-20", 51.0, "Q24", None),
+                fact("2023-04-21", 54.0, "Q23", None),
+            ]}}},
+        }})
+    }
+
+    pub(crate) fn periodic(accession: &str, period: &str) -> PeriodicFiling {
+        PeriodicFiling {
+            accession: accession.into(),
+            filed: period.into(),
+            accepted: String::new(),
+            period: period.into(),
+            document: String::new(),
+        }
+    }
+
+    fn to_march(facts: &Value) -> Option<Trailing> {
+        let (year, ago) = (periodic("A23", "2023-12-31"), periodic("Q23", "2023-03-31"));
+        let quarter = PeriodicFiling {
+            filed: "2024-05-02".into(),
+            ..periodic("Q24", "2024-03-31")
+        };
+        let annual = statement(facts, &year);
+        trailing((facts, &quarter), ((facts, &year), &annual), (facts, &ago))
+    }
+
+    #[test]
+    fn a_10_q_carries_the_figures_on_for_four_quarters() {
+        let facts = quarterly_facts(|_| ());
+        let Trailing {
+            stated,
+            shares_before,
+        } = to_march(&facts).unwrap();
+        // 2023, and the first quarter of 2024 less that of 2023 as first filed: 25, not the
+        // 27 printed a year on. Cash flow takes last year's from this 10-Q, the only one
+        // that gives it.
+        assert_eq!(stated.this["revenue"], 120.0 + 40.0 - 25.0);
+        assert_eq!(stated.this["net_income"], 12.0 + 4.0 - 2.0);
+        assert_eq!(stated.this["cfo"], 18.0 + 5.0 - 3.0);
+        assert_eq!(stated.this["cost_of_revenue"], 70.0 + 22.0 - 15.0);
+        // Gross profit follows from the quarters' own revenue and cost, not from the
+        // 10-K's; interest stands as the 10-K states it, and says so.
+        assert!(!stated.this.contains_key("gross_profit"), "{stated:?}");
+        assert_eq!(stated.this["interest_expense"], 1.5);
+        let noted = |note: &str| stated.notes.iter().any(|n| n.starts_with(note));
+        assert!(noted("interest_expense: the last annual report's"));
+        assert!(
+            !noted("revenue:") && !noted("gross_profit:"),
+            "{:?}",
+            stated.notes
+        );
+
+        // Balances on the quarter's last day, beside the same quarter's a year before, not
+        // the year-end printed next to them. The debt due within a year stands from the
+        // 10-K, with its own year before.
+        assert_eq!(stated.this["total_assets"], 230.0);
+        assert_eq!(stated.last["total_assets"], 208.0);
+        assert_eq!((stated.this["equity"], stated.last["equity"]), (93.0, 83.0));
+        assert_eq!(stated.this["total_debt"], 26.0 + 4.0);
+        assert_eq!(stated.last["total_debt"], 29.0 + 3.0);
+        assert!(noted(
+            "total_debt: LongTermDebtCurrent is the last annual report's"
+        ));
+        assert!(
+            !stated.last.contains_key("revenue"),
+            "a fiscal year, not a year before"
+        );
+
+        // Shares from the cover, and a year before from the 10-Q of then.
+        assert_eq!(stated.shares, Some(51.0));
+        assert_eq!(stated.share_date, "2024-04-20");
+        assert_eq!(shares_before, Some((54.0, "2023-04-21".into())));
+    }
+
+    /// In 2018 companies moved revenue from `Revenues` to a tag of its own for contracts. A
+    /// 10-Q that changes the tag first is read across the change, and says so.
+    #[test]
+    fn a_line_whose_tag_changed_is_read_across_the_change() {
+        let facts = quarterly_facts(|tags| {
+            let quarter: Vec<Value> = (tags.get_mut("Revenues").unwrap())
+                .extract_if(.., |row| row["accn"] == "Q24")
+                .collect();
+            tags.insert(
+                "RevenueFromContractWithCustomerExcludingAssessedTax",
+                quarter,
+            );
+        });
+        let Trailing { stated, .. } = to_march(&facts).unwrap();
+        // Last year's quarter under the new tag is the one this 10-Q prints.
+        assert_eq!(stated.this["revenue"], 120.0 + 40.0 - 27.0);
+        let note = "revenue: the quarters are read from another tag than the year";
+        assert!(stated.notes.iter().any(|n| n == note), "{:?}", stated.notes);
+        // Where one tag runs through all three, it is taken over a better-ranked one.
+        let facts = quarterly_facts(|tags| {
+            let odd = vec![fact("2024-03-31", 41.0, "Q24", Some("2024-01-01"))];
+            tags.insert("RevenueFromContractWithCustomerExcludingAssessedTax", odd);
+        });
+        let Trailing { stated, .. } = to_march(&facts).unwrap();
+        assert_eq!(stated.this["revenue"], 120.0 + 40.0 - 25.0);
+    }
+
+    /// A 10-Q without a count on its cover gives the balance sheet's, which is restated for
+    /// a split that came after the quarter and before the filing: it is on the filing
+    /// date's share basis, not the quarter end's, or that split would count twice.
+    #[test]
+    fn a_count_from_the_statements_is_on_the_filing_dates_share_basis() {
+        let mut facts = quarterly_facts(|_| ());
+        let dei = &mut facts["facts"]["dei"]["EntityCommonStockSharesOutstanding"]["units"];
+        dei["shares"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|row| row["accn"] != "Q24");
+        facts["facts"]["us-gaap"]["CommonStockSharesOutstanding"] =
+            json!({"units": {"shares": [fact("2024-03-31", 1020.0, "Q24", None)]}});
+        let Trailing { stated, .. } = to_march(&facts).unwrap();
+        assert_eq!(
+            (stated.shares, stated.share_date.as_str()),
+            (Some(1020.0), "2024-05-02")
+        );
+    }
+
+    /// A cover counts the shares shortly before the filing. Dated by the quarter's last day,
+    /// as Nike's was after its split of December 2012, it is on the filing date's basis.
+    #[test]
+    fn a_cover_count_dated_by_the_period_is_on_the_filing_dates_share_basis() {
+        let mut facts = quarterly_facts(|_| ());
+        let dei = &mut facts["facts"]["dei"]["EntityCommonStockSharesOutstanding"]["units"];
+        for row in dei["shares"].as_array_mut().unwrap() {
+            if row["accn"] == "Q24" {
+                row["end"] = json!("2024-03-31");
+            }
+        }
+        let Trailing { stated, .. } = to_march(&facts).unwrap();
+        assert_eq!(stated.shares, Some(51.0));
+        assert_eq!(stated.share_date, "2024-05-02");
+    }
+
+    /// The 10-Q of then gave millions as dollars: what this one prints for those months is
+    /// taken off the year instead, and a balance that far off is no year before.
+    #[test]
+    fn a_figure_on_a_misplaced_scale_is_not_used() {
+        let facts = quarterly_facts(|tags| {
+            for (tag, small) in [("Revenues", 25e-6), ("Assets", 208e-6)] {
+                let rows = tags.get_mut(tag).unwrap();
+                rows.iter_mut().find(|row| row["accn"] == "Q23").unwrap()["val"] = json!(small);
+            }
+        });
+        let Trailing { stated, .. } = to_march(&facts).unwrap();
+        assert_eq!(stated.this["revenue"], 120.0 + 40.0 - 27.0);
+        assert_eq!(stated.this["total_assets"], 230.0);
+        assert!(!stated.last.contains_key("total_assets"));
+        // A tax line that really went from a credit to ten times as much stays as filed.
+        assert!(!same_scale(26e6, 347e6, 10.0) && same_scale(2.0, 19.0, 10.0));
+        assert!(
+            same_scale(0.0, 5e9, 10.0),
+            "nothing says nothing of a scale"
+        );
+    }
+
+    /// Without the quarter's own revenue, net income, operating cash flow, assets or equity
+    /// there is no answer: the last annual report goes on being the latest.
+    #[test]
+    fn a_10_q_without_the_core_figures_does_not_count() {
+        for tag in [
+            "Revenues",
+            "NetIncomeLoss",
+            "NetCashProvidedByUsedInOperatingActivities",
+            "Assets",
+            "StockholdersEquity",
+        ] {
+            let facts = quarterly_facts(|tags| {
+                tags.get_mut(tag)
+                    .unwrap()
+                    .retain(|row| row["accn"] != "Q24");
+            });
+            assert!(to_march(&facts).is_none(), "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_year_before_a_leap_day_is_the_28th() {
+        assert_eq!(a_year_before("2024-02-29"), "2023-02-28");
+        assert_eq!(a_year_before("2023-03-31"), "2022-03-31");
+    }
+
     /// Late-filing notices and 8-Ks about the auditor or restated accounts are found in the
     /// lists, each once; other forms and items are not events.
     #[test]
@@ -1835,7 +2433,7 @@ pub(crate) mod tests {
     #[test]
     fn a_filing_counts_from_the_first_close_after_it_was_accepted() {
         let from = |filed: &str, accepted: &str| {
-            let filing = AnnualFiling {
+            let filing = PeriodicFiling {
                 accession: "A".into(),
                 filed: filed.into(),
                 accepted: accepted.into(),
@@ -2498,7 +3096,7 @@ pub(crate) mod tests {
             "(collectively \u{93}Apple\u{94}). The Company\u{92}s year \u{96}  52 weeks \u{97} ends.",
         )
         .unwrap();
-        let filing = AnnualFiling {
+        let filing = PeriodicFiling {
             accession: "0000000000-11-000001".into(),
             filed: "2011-10-26".into(),
             accepted: String::new(),

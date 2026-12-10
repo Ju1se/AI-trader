@@ -1,10 +1,11 @@
-//! A point-in-time market file (what `FixtureMarket` reads) built from annual reports as
-//! they were filed and from daily prices.
+//! A point-in-time market file (what `FixtureMarket` reads) built from annual and quarterly
+//! reports as they were filed and from daily prices.
 //!
 //! The rules that keep anything from reaching a date before it was public:
 //! - a report counts from the first close after the SEC accepted it (`public_from`), and
 //!   holds what that filing said: this year's figures and last year's side by side, never
-//!   a later restatement;
+//!   a later restatement. Between annual reports, a 10-Q carries the figures on: the four
+//!   quarters to its end and its last day, beside the same quarter a year before;
 //! - market value is on every price row: that day's close times the shares in the latest
 //!   report filed by then, both on today's share basis, so valuation moves with the price;
 //! - returns and momentum use the dividend-adjusted close, and nothing else does, because
@@ -16,10 +17,11 @@ use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
 use serde_json::{Value, json};
+use trade_core::day_number;
 
 use crate::sec::{
-    AnnualFiling, FilingEvent, Hosts, Items, Kept, SOURCE_10K, SecClient, Statement,
-    annual_filings, filing_events, statement,
+    FilingEvent, Hosts, Items, Kept, PeriodicFiling, SOURCE_10K, SecClient, Statement, Trailing,
+    a_year_before, annual_filings, filing_events, quarterly_filings, statement, trailing,
 };
 use crate::yahoo::{PriceHistory, fetch_prices};
 
@@ -38,10 +40,20 @@ pub const PREDECESSORS: [(&str, u64); 4] = [
     ("XOM", 34_088),      // Exxon Mobil Corporation before ExxonMobil Holdings (2026)
 ];
 
+/// One 10-Q: when it was filed, what the company had stated by then (see [`trailing`]), the
+/// shares it had a year before, and the last 10-K before it with what that states.
+#[derive(Debug, Clone)]
+pub struct Quarter {
+    pub filing: PeriodicFiling,
+    pub stated: Statement,
+    pub shares_before: Option<(f64, String)>,
+    pub annual: (PeriodicFiling, Statement),
+}
+
 /// One 10-K: when it was filed, what it states, and the sections the specialists read.
 #[derive(Debug, Clone)]
 pub struct Report {
-    pub filing: AnnualFiling,
+    pub filing: PeriodicFiling,
     pub stated: Statement,
     pub texts: BTreeMap<String, String>,
 }
@@ -58,6 +70,8 @@ pub struct Company {
     pub prices: PriceHistory,
     /// Oldest first.
     pub reports: Vec<Report>,
+    /// The 10-Qs that carry the figures on between them, oldest first.
+    pub quarters: Vec<Quarter>,
     /// What could not be fetched, such as a report's text.
     pub notes: Vec<String>,
     /// Late-filing notices and 8-Ks about the auditor or restated accounts, oldest first.
@@ -276,6 +290,7 @@ impl Sources {
             sic_description: newest["sicDescription"].as_str().unwrap_or("").into(),
             prices,
             reports: Vec::new(),
+            quarters: Vec::new(),
             notes: Vec::new(),
             // Nothing filed after the last day of data, as for the reports.
             events: (filing_events(&pages).into_iter())
@@ -286,18 +301,22 @@ impl Sources {
         // A predecessor's reports count only for years before this registrant's first: after
         // a reorganization the old company may go on filing as a subsidiary, with other
         // figures.
-        let mut filed: Vec<(u64, &Value, AnnualFiling)> = annual_filings(&pages)
+        let mut filed: Vec<(u64, &Value, PeriodicFiling)> = annual_filings(&pages)
             .into_iter()
             .map(|filing| (cik, &facts, filing))
             .collect();
         let first = filed.first().map(|(_, _, filing)| filing.period.clone());
         for (old, (old_facts, old_pages)) in &earlier {
-            let before = |f: &AnnualFiling| first.as_ref().is_none_or(|p| f.period < *p);
-            let kept: Vec<AnnualFiling> = annual_filings(old_pages)
+            let before = |f: &PeriodicFiling| first.as_ref().is_none_or(|p| f.period < *p);
+            let kept: Vec<PeriodicFiling> = annual_filings(old_pages)
                 .into_iter()
-                .filter(|f| before(f) && f.period.as_str() >= since)
+                .filter(before)
                 .collect();
-            if let (Some(from), Some(to)) = (kept.first(), kept.last()) {
+            // Those that end before the data does are read for the quarters after them, and
+            // left out of the reports below.
+            let used: Vec<&PeriodicFiling> =
+                kept.iter().filter(|f| f.period.as_str() >= since).collect();
+            if let (Some(from), Some(to)) = (used.first(), used.last()) {
                 company.notes.push(format!(
                     "FY{} to FY{}: reports of the predecessor {} (CIK {old})",
                     &from.period[..4],
@@ -308,6 +327,17 @@ impl Sources {
             filed.extend(kept.into_iter().map(|filing| (*old, old_facts, filing)));
         }
         filed.sort_by(|a, b| a.2.filed.cmp(&b.2.filed));
+        let mut quarterly: Vec<(&Value, PeriodicFiling)> = (quarterly_filings(&pages).into_iter())
+            .map(|filing| (&facts, filing))
+            .collect();
+        let first = quarterly.first().map(|(_, filing)| filing.period.clone());
+        for (_, (old_facts, old_pages)) in &earlier {
+            let before = |f: &PeriodicFiling| first.as_ref().is_none_or(|p| f.period < *p);
+            let kept = quarterly_filings(old_pages).into_iter().filter(before);
+            quarterly.extend(kept.map(|filing| (old_facts, filing)));
+        }
+        quarterly.sort_by(|a, b| a.1.filed.cmp(&b.1.filed));
+        company.quarters = quarters(&filed, &quarterly, (since, until), &mut company.notes);
         // Nothing filed after the last day of data: what the SEC answered today lists later
         // reports too, and with `--as-of` in the past those are the future.
         for (filer, facts, filing) in filed {
@@ -341,6 +371,66 @@ impl Sources {
         }
         Ok(company)
     }
+}
+
+/// The 10-Qs of `quarterly` that can carry the figures on: ended from `since` and filed by
+/// `until`, each with the fiscal year before it among the 10-Ks of `annual` and the 10-Q for
+/// the same quarter a year before. How many could not, and why, is said in `notes`.
+fn quarters(
+    annual: &[(u64, &Value, PeriodicFiling)],
+    quarterly: &[(&Value, PeriodicFiling)],
+    (since, until): (&str, &str),
+    notes: &mut Vec<String>,
+) -> Vec<Quarter> {
+    let (mut out, mut alone, mut short) = (Vec::new(), 0, 0);
+    for (facts, filing) in quarterly {
+        if filing.period.as_str() < since || filing.filed.as_str() > until {
+            continue;
+        }
+        let ended = day_number(&filing.period);
+        let year = (annual.iter())
+            .filter(|(_, _, y)| (80..=290).contains(&(ended - day_number(&y.period))))
+            .max_by(|a, b| a.2.period.cmp(&b.2.period));
+        let before = day_number(&a_year_before(&filing.period));
+        let ago = (quarterly.iter()).find(|(_, f)| (day_number(&f.period) - before).abs() <= 15);
+        let (Some((_, year_facts, year)), Some((ago_facts, ago))) = (year, ago) else {
+            alone += 1;
+            continue;
+        };
+        let stated_then = statement(year_facts, year);
+        let found = trailing(
+            (facts, filing),
+            ((year_facts, year), &stated_then),
+            (ago_facts, ago),
+        );
+        match found {
+            Some(Trailing {
+                stated,
+                shares_before,
+            }) => out.push(Quarter {
+                filing: filing.clone(),
+                stated,
+                shares_before,
+                annual: (year.clone(), stated_then),
+            }),
+            None => short += 1,
+        }
+    }
+    let reports = |n: usize| format!("{n} quarterly report{}", if n == 1 { "" } else { "s" });
+    if alone > 0 {
+        notes.push(format!(
+            "{} not used: no 10-K just before, or no 10-Q for the same quarter a year before",
+            reports(alone)
+        ));
+    }
+    if short > 0 {
+        notes.push(format!(
+            "{} not used: revenue, net income, operating cash flow, assets or equity are not \
+             tagged",
+            reports(short)
+        ));
+    }
+    out
 }
 
 /// Fama and French's five industries, by four-digit SIC code; a code in no range is
@@ -428,7 +518,7 @@ fn beta(stock: &PriceHistory, benchmark: &PriceHistory, date: &str) -> f64 {
 /// One annual record, and what the price rows need from it.
 struct Record {
     row: Value,
-    /// The first day whose close may use it: see [`AnnualFiling::public_from`].
+    /// The first day whose close may use it: see [`PeriodicFiling::public_from`].
     public: String,
     period: String,
     shares: f64,
@@ -436,16 +526,161 @@ struct Record {
     cash: f64,
 }
 
-/// The financial record of `company.reports[k]`, or `None` (with a note) when a core item
-/// is not tagged.
-fn record(
+/// The Beneish M-score of a 10-K, or `None` when net income, operating cash flow or
+/// assets are not stated: eight ratios, each of this year to last year as the same report
+/// prints them, and 1 (no change) when either year does not state what it needs. A
+/// placeholder is never put in, so a gross profit taken as all of revenue, or current
+/// assets taken as 40% of the total, moves no ratio.
+fn m_score(stated: &Statement) -> Option<f64> {
+    let this = |item: &str| stated.this.get(item).copied();
+    let last = |item: &str| stated.last.get(item).copied();
+    let (net_income, cfo) = (this("net_income")?, this("cfo")?);
+    let total_assets = this("total_assets")?;
+    let year_of = |items: &'_ Items| {
+        let get = |item: &str| items.get(item).copied();
+        let per_sale = move |item: &str| Some(get(item)? / get("revenue").filter(|r| *r != 0.0)?);
+        let gross = get("gross_profit").or_else(|| Some(get("revenue")? - get("cost_of_revenue")?));
+        let margin = gross
+            .zip(get("revenue").filter(|r| *r != 0.0))
+            .map(|(g, r)| g / r);
+        // The share of assets that is neither current nor plant: what may be capitalised.
+        let soft = match (get("current_assets"), get("ppe"), get("total_assets")) {
+            (Some(current), Some(plant), Some(all)) if all != 0.0 => {
+                Some(1.0 - (current + plant) / all)
+            }
+            _ => None,
+        };
+        let wear = match (get("depreciation"), get("ppe")) {
+            (Some(dep), Some(plant)) if dep + plant != 0.0 => Some(dep / (dep + plant)),
+            _ => None,
+        };
+        let owed = match (get("total_liabilities"), get("total_assets")) {
+            (Some(owed), Some(all)) if all != 0.0 => Some(owed / all),
+            _ => None,
+        };
+        (
+            per_sale("receivables"),
+            margin,
+            soft,
+            get("revenue"),
+            wear,
+            per_sale("sga"),
+            owed,
+        )
+    };
+    // Liabilities derived from assets less equity are a figure, not a placeholder, and are
+    // derived the same way for both years.
+    let mut this_year = stated.this.clone();
+    if let (None, Some(equity)) = (this("total_liabilities"), this("equity")) {
+        this_year.insert("total_liabilities", total_assets - equity);
+    }
+    let mut last_year = stated.last.clone();
+    if let (None, Some(all), Some(equity)) = (
+        last("total_liabilities"),
+        last("total_assets"),
+        last("equity"),
+    ) {
+        last_year.insert("total_liabilities", all - equity);
+    }
+    let (dsr, gm, aq, sales, dep, sga, lev) = year_of(&this_year);
+    let (dsr0, gm0, aq0, sales0, dep0, sga0, lev0) = year_of(&last_year);
+    Some(
+        -4.84
+            + 0.92 * ratio(dsr, dsr0)
+            + 0.528 * ratio(gm0, gm)
+            + 0.404 * ratio(aq, aq0)
+            + 0.892 * ratio(sales, sales0)
+            + 0.115 * ratio(dep0, dep)
+            - 0.172 * ratio(sga, sga0)
+            + 4.679 * (net_income - cfo) / total_assets
+            - 0.327 * ratio(lev, lev0),
+    )
+}
+
+/// What a report's figures are set beside, beyond what it states itself.
+struct Beside {
+    /// The shares a year before, on today's share basis.
+    shares: Option<f64>,
+    /// Revenue three years before.
+    revenue: Option<f64>,
+    /// The M-score of the last fiscal year, and the 10-K it is worked out from.
+    m_score: f64,
+    m_score_from: String,
+}
+
+/// The financial record of `company.reports[k]`; see [`record`].
+fn annual_record(
     company: &Company,
     k: usize,
     benchmark: &PriceHistory,
     notes: &mut BTreeSet<String>,
 ) -> Option<Record> {
-    let (filing, stated) = (&company.reports[k].filing, &company.reports[k].stated);
-    let fiscal_year = &filing.period[..4];
+    let (report, prices) = (&company.reports[k], &company.prices);
+    let shares = k.checked_sub(1).and_then(|p| {
+        let previous = &company.reports[p].stated;
+        Some(previous.shares? * prices.split_factor(&previous.share_date))
+    });
+    let three_back = (report.filing.period[..4].parse::<i32>().unwrap_or(0) - 3).to_string();
+    let beside = Beside {
+        shares,
+        revenue: (company.reports.iter())
+            .find(|r| r.filing.period.starts_with(&three_back))
+            .and_then(|r| r.stated.this.get("revenue").copied()),
+        m_score: m_score(&report.stated).unwrap_or_default(),
+        m_score_from: report.filing.accession.clone(),
+    };
+    let label = format!("FY{}", &report.filing.period[..4]);
+    let report = ("10-K", &report.filing, &report.stated, label.as_str());
+    record(company, report, beside, benchmark, notes)
+}
+
+/// The financial record of a 10-Q of `company`; see [`record`]. The M-score is the last
+/// fiscal year's: it was estimated on whole years set beside each other.
+fn quarterly_record(
+    company: &Company,
+    quarter: &Quarter,
+    benchmark: &PriceHistory,
+    notes: &mut BTreeSet<String>,
+) -> Option<Record> {
+    let (filing, prices) = (&quarter.filing, &company.prices);
+    let (year, annual) = &quarter.annual;
+    let revenue = |stated: &Statement| stated.this.get("revenue").copied();
+    let three_back = day_number(&a_year_before(&a_year_before(&a_year_before(
+        &filing.period,
+    ))));
+    let away = |period: &str| (day_number(period) - three_back).abs();
+    // Four quarters three years before, from that quarter's 10-Q; without one, the fiscal
+    // year that ended nearest.
+    let revenue_before = (company.quarters.iter())
+        .find(|q| away(&q.filing.period) <= 15)
+        .and_then(|q| revenue(&q.stated))
+        .or_else(|| {
+            (company.reports.iter())
+                .filter(|r| away(&r.filing.period) <= 200)
+                .min_by_key(|r| away(&r.filing.period))
+                .and_then(|r| revenue(&r.stated))
+        });
+    let beside = Beside {
+        shares: (quarter.shares_before.as_ref())
+            .map(|(shares, counted)| shares * prices.split_factor(counted)),
+        revenue: revenue_before,
+        m_score: m_score(annual)?,
+        m_score_from: year.accession.clone(),
+    };
+    let label = format!("the quarter to {}", filing.period);
+    let report = ("10-Q", filing, &quarter.stated, label.as_str());
+    record(company, report, beside, benchmark, notes)
+}
+
+/// One report of `company` (its form, its filing, what it states, and what notes call it) as
+/// a row, or `None` (with a note) when a core item is not tagged.
+fn record(
+    company: &Company,
+    (form, filing, stated, label): (&str, &PeriodicFiling, &Statement, &str),
+    beside: Beside,
+    benchmark: &PriceHistory,
+    notes: &mut BTreeSet<String>,
+) -> Option<Record> {
     let this = |item: &str| stated.this.get(item).copied();
     let last = |item: &str| stated.last.get(item).copied();
     let (
@@ -465,8 +700,8 @@ fn record(
     )
     else {
         notes.insert(format!(
-            "FY{fiscal_year}: left out; revenue, net income, assets, equity, operating cash \
-             flow or shares are not tagged in {}",
+            "{label}: left out; revenue, net income, assets, equity, operating cash flow or \
+             shares are not tagged in {}",
             filing.accession
         ));
         return None;
@@ -520,14 +755,11 @@ fn record(
     // Shares on today's basis, so they can be multiplied by Yahoo's close and compared.
     let prices = &company.prices;
     let shares = shares_reported * prices.split_factor(&stated.share_date);
-    let previous = k.checked_sub(1).map(|p| &company.reports[p].stated);
-    let prev_shares = previous
-        .and_then(|p| Some(p.shares? * prices.split_factor(&p.share_date)))
-        .unwrap_or(shares);
+    let prev_shares = beside.shares.unwrap_or(shares);
     // A count that jumps with no split to explain it is more likely misread than real.
     if !(0.67..=1.5).contains(&(shares / prev_shares)) {
         notes.insert(format!(
-            "FY{fiscal_year}: shares went from {prev_shares:.0} to {shares:.0} with no split"
+            "{label}: shares went from {prev_shares:.0} to {shares:.0} with no split"
         ));
     }
     let market_cap = prices.close_on(&filing.filed) * shares;
@@ -565,85 +797,23 @@ fn record(
         _ => cost_of_equity,
     };
 
-    // Beneish M-score, eight ratios. Each compares this year with last year as the same
-    // report prints them, and is 1 (no change) when either year does not state what it
-    // needs: a placeholder is never put in, so a gross profit taken as all of revenue, or
-    // current assets taken as 40% of the total, moves no ratio.
-    let year_of = |items: &'_ Items| {
-        let get = |item: &str| items.get(item).copied();
-        let per_sale = move |item: &str| Some(get(item)? / get("revenue").filter(|r| *r != 0.0)?);
-        let gross = get("gross_profit").or_else(|| Some(get("revenue")? - get("cost_of_revenue")?));
-        let margin = gross
-            .zip(get("revenue").filter(|r| *r != 0.0))
-            .map(|(g, r)| g / r);
-        // The share of assets that is neither current nor plant: what may be capitalised.
-        let soft = match (get("current_assets"), get("ppe"), get("total_assets")) {
-            (Some(current), Some(plant), Some(all)) if all != 0.0 => {
-                Some(1.0 - (current + plant) / all)
-            }
-            _ => None,
-        };
-        let wear = match (get("depreciation"), get("ppe")) {
-            (Some(dep), Some(plant)) if dep + plant != 0.0 => Some(dep / (dep + plant)),
-            _ => None,
-        };
-        let owed = match (get("total_liabilities"), get("total_assets")) {
-            (Some(owed), Some(all)) if all != 0.0 => Some(owed / all),
-            _ => None,
-        };
-        (
-            per_sale("receivables"),
-            margin,
-            soft,
-            get("revenue"),
-            wear,
-            per_sale("sga"),
-            owed,
-        )
-    };
-    // Liabilities derived from assets less equity are a figure, not a placeholder, and are
-    // derived the same way for both years.
-    let mut this_year = stated.this.clone();
-    this_year.insert("total_liabilities", total_liabilities);
-    let mut last_year = stated.last.clone();
-    if let (None, Some(all), Some(equity)) = (
-        last("total_liabilities"),
-        last("total_assets"),
-        last("equity"),
-    ) {
-        last_year.insert("total_liabilities", all - equity);
-    }
-    let (dsr, gm, aq, sales, dep, sga, lev) = year_of(&this_year);
-    let (dsr0, gm0, aq0, sales0, dep0, sga0, lev0) = year_of(&last_year);
-    let m_score = -4.84
-        + 0.92 * ratio(dsr, dsr0)
-        + 0.528 * ratio(gm0, gm)
-        + 0.404 * ratio(aq, aq0)
-        + 0.892 * ratio(sales, sales0)
-        + 0.115 * ratio(dep0, dep)
-        - 0.172 * ratio(sga, sga0)
-        + 4.679 * (net_income - cfo) / total_assets
-        - 0.327 * ratio(lev, lev0);
     let prev_assets = last("total_assets");
 
-    let three_back = (fiscal_year.parse::<i32>().unwrap_or(0) - 3).to_string();
-    let revenue_3y_ago = company
-        .reports
-        .iter()
-        .find(|r| r.filing.period.starts_with(&three_back))
-        .and_then(|r| r.stated.this.get("revenue").copied())
-        .unwrap_or_else(|| {
-            notes.insert(
-                "growth for the earliest years uses the oldest revenue read (nothing three \
-                 years back)"
-                    .into(),
-            );
-            let oldest = &company.reports[0].stated;
-            oldest.this.get("revenue").copied().unwrap_or(revenue)
-        });
+    let revenue_3y_ago = beside.revenue.unwrap_or_else(|| {
+        notes.insert(
+            "growth for the earliest years uses the oldest revenue read (nothing three years \
+             back)"
+                .into(),
+        );
+        let oldest = company.reports.first().map(|r| &r.stated.this);
+        oldest
+            .and_then(|items| items.get("revenue").copied())
+            .unwrap_or(revenue)
+    });
 
-    let row = json!({
+    let mut row = json!({
         "record_id": filing.accession,
+        "form": form,
         "ticker": company.ticker,
         "market": "US",
         "industry": company.industry,
@@ -676,13 +846,16 @@ fn record(
         "prev_goodwill": last("goodwill").unwrap_or(0.0),
         "sbc_expense": this("sbc").unwrap_or(0.0),
         "insider_net_buy_usd": 0.0,
-        "beneish_m": m_score.clamp(-10.0, 10.0),
+        "beneish_m": beside.m_score.clamp(-10.0, 10.0),
         "roic": roic.clamp(-1.0, 2.0),
         "tax_rate": tax_rate,
         "cost_of_equity": cost_of_equity,
         "wacc": wacc,
         "not_stated": not_stated,
     });
+    if beside.m_score_from != filing.accession {
+        row["beneish_m_from"] = json!(beside.m_score_from);
+    }
     Some(Record {
         row,
         public: filing.public_from(),
@@ -698,7 +871,7 @@ fn record(
 const TEXTS_SINCE: &str = "2008-01-01";
 
 /// One section of a 10-K as a row of the market file's `filings`.
-fn text_row(ticker: &str, filing: &AnnualFiling, section: &str, content: &str) -> Value {
+fn text_row(ticker: &str, filing: &PeriodicFiling, section: &str, content: &str) -> Value {
     json!({
         "record_id": format!("{}:{section}", filing.accession),
         "ticker": ticker, "market": "US", "source": SOURCE_10K,
@@ -712,10 +885,10 @@ fn text_row(ticker: &str, filing: &AnnualFiling, section: &str, content: &str) -
 /// for what went wrong in one year not to be in the other's text, and near enough to be
 /// the same business.
 pub fn control_for<'a>(
-    filings: &'a [AnnualFiling],
-    event: &AnnualFiling,
-) -> Option<&'a AnnualFiling> {
-    let year = |f: &AnnualFiling| f.period.get(..4)?.parse::<i32>().ok();
+    filings: &'a [PeriodicFiling],
+    event: &PeriodicFiling,
+) -> Option<&'a PeriodicFiling> {
+    let year = |f: &PeriodicFiling| f.period.get(..4)?.parse::<i32>().ok();
     let of = year(event)?;
     [-3, 3, -2, 2]
         .iter()
@@ -743,13 +916,15 @@ pub fn build(
         let notes = notes_of.entry(&company.ticker).or_default();
         notes.extend(company.notes.iter().cloned());
         let days = &company.prices.days;
-        let records: Vec<Record> = (0..company.reports.len())
-            .filter_map(|k| record(company, k, benchmark, notes))
+        let mut records: Vec<Record> = (0..company.reports.len())
+            .filter_map(|k| annual_record(company, k, benchmark, notes))
             .collect();
         if days.len() < YEAR + MONTH || records.is_empty() {
             notes.insert("left out: under a year of prices, or no usable annual report".into());
             continue;
         }
+        let quarters = company.quarters.iter();
+        records.extend(quarters.filter_map(|q| quarterly_record(company, q, benchmark, notes)));
         let mut security = json!({
             "ticker": company.ticker, "name": company.name, "market": "US",
             "industry": company.industry, "list_date": days[0].date,
@@ -790,10 +965,12 @@ pub fn build(
                 row["next_trade_date"] = json!(next.date);
                 row["next_adj_close"] = json!(next.adj_close);
             }
+            // The latest period reported by then: a late 10-K does not put an older year
+            // before a quarter already reported.
             let on_file = records
                 .iter()
                 .filter(|r| r.public <= day.date)
-                .max_by(|a, b| (&a.public, &a.period).cmp(&(&b.public, &b.period)));
+                .max_by(|a, b| (&a.period, &a.public).cmp(&(&b.period, &b.public)));
             if let Some(on_file) = on_file {
                 let market_cap = day.close * on_file.shares;
                 row["market_cap"] = json!(market_cap);
@@ -855,7 +1032,8 @@ pub fn build(
         "group_sizes": group_sizes,
         "notes": notes_of,
         "assumptions": {
-            "statements": "each 10-K as first filed; the year before is the one printed in the same filing",
+            "statements": "each 10-K and 10-Q as first filed. A 10-K's year before is the one printed in it. A 10-Q's flows are the four quarters to its end (the last fiscal year, plus this year to date, less the same months a year before as the 10-Q of then first gave them), its balances are its last day's, and its year before is the same quarter's 10-Q; what it does not state stands as the last 10-K states it",
+            "beneish_m": "worked out from the last 10-K, whole years set beside each other; a 10-Q's row says which (beneish_m_from)",
             "public_from": "the first day whose close may use a 10-K: the day the SEC accepted it if before 4 p.m. New York time, else the next day; the day after the filing date when no acceptance time is listed",
             "market_cap": "each day's close times the shares in the latest report filed by then, both on today's share basis",
             "shares": "the count on the report's cover, multiplied by later stock splits",
@@ -903,6 +1081,7 @@ pub fn build(
             "costs:prices_are_daily_closes_without_spreads",
             "liquidity:adv_is_the_20_day_average_dollar_volume",
             "data:items_a_report_does_not_tag_are_left_neutral_not_guessed",
+            "data:between_annual_reports_flows_are_the_four_quarters_to_the_latest_10_q",
             "look_ahead:trades_are_at_the_close_of_the_trading_day_after_the_decision",
         ],
     });
@@ -917,10 +1096,10 @@ mod tests {
     use super::*;
     use crate::FixtureMarket;
     use crate::sec::statement;
-    use crate::sec::tests::{facts, stand_in, submissions};
+    use crate::sec::tests::{facts, periodic, quarterly_facts, stand_in, submissions};
     use crate::yahoo::Day;
     use std::sync::atomic::Ordering;
-    use trade_core::{AsOfDate, PitMarketSource, date_of_day, day_number};
+    use trade_core::{AsOfDate, PitMarketSource, ReadOnlyPitView, date_of_day, day_number};
 
     /// Sources that ask again replace what changes over time by what they are answered, and
     /// keep and use what they are not answered, saying so. Answers for other days' prices
@@ -1004,9 +1183,9 @@ mod tests {
     /// later, then two earlier, then two later. With nothing that near there is none.
     #[test]
     fn the_report_held_against_one_is_some_years_away() {
-        let of = |years: &[&str]| -> Vec<AnnualFiling> {
+        let of = |years: &[&str]| -> Vec<PeriodicFiling> {
             (years.iter())
-                .map(|year| AnnualFiling {
+                .map(|year| PeriodicFiling {
                     accession: format!("A{year}"),
                     filed: format!("{}-02-20", year.parse::<i32>().unwrap() + 1),
                     accepted: String::new(),
@@ -1066,9 +1245,183 @@ mod tests {
             sic_description: String::new(),
             prices,
             reports,
+            quarters: vec![],
             notes: vec![],
             events: vec![],
         }
+    }
+
+    /// The 10-Q to March 2024, filed on 2 May after the close, of a company whose last
+    /// 10-K is for 2023.
+    fn to_march(facts: &Value) -> Quarter {
+        let (year, ago) = (periodic("A23", "2023-12-31"), periodic("Q23", "2023-03-31"));
+        let filing = PeriodicFiling {
+            filed: "2024-05-02".into(),
+            accepted: "2024-05-02T20:31:00.000Z".into(),
+            ..periodic("Q24", "2024-03-31")
+        };
+        let annual = statement(facts, &year);
+        let Trailing {
+            stated,
+            shares_before,
+        } = trailing((facts, &filing), ((facts, &year), &annual), (facts, &ago)).unwrap();
+        Quarter {
+            filing,
+            stated,
+            shares_before,
+            annual: (year, annual),
+        }
+    }
+
+    /// Between annual reports the figures come from the latest 10-Q, from its first close
+    /// after the SEC accepted it, and nothing before that day changes. The M-score stays
+    /// the 10-K's, and the annual report is still the text to read. A 10-K that comes late
+    /// for an older year does not take the quarter's place.
+    #[test]
+    fn between_annual_reports_the_latest_10_q_is_on_file() {
+        let facts = quarterly_facts(|_| ());
+        let mut company = acme(flat_prices(10.0, &[]));
+        let year = PeriodicFiling {
+            filed: "2024-02-20".into(),
+            ..periodic("A23", "2023-12-31")
+        };
+        company.reports = vec![Report {
+            stated: statement(&facts, &year),
+            filing: year,
+            texts: [("mdna".to_string(), "Sales rose. ".repeat(60))].into(),
+        }];
+        let before = build(
+            std::slice::from_ref(&company),
+            &PriceHistory::default(),
+            &json!({}),
+            4,
+        );
+        company.quarters.push(to_march(&facts));
+        let mut built = build(&[company], &PriceHistory::default(), &json!({}), 4);
+
+        let rows = built.market["financials"].as_array().unwrap().clone();
+        assert_eq!(rows.len(), 2);
+        let (annual, quarter) = (&rows[0], &rows[1]);
+        assert_eq!(
+            (&annual["form"], &quarter["form"]),
+            (&json!("10-K"), &json!("10-Q"))
+        );
+        assert_eq!(
+            annual, &before.market["financials"][0],
+            "the 10-K's row is unchanged"
+        );
+        assert_eq!(
+            quarter["public_from"], "2024-05-03",
+            "accepted after the close"
+        );
+        let figures = |row: &Value| {
+            let keys = ["revenue", "total_assets", "prev_total_assets", "shares_out"];
+            keys.map(|key| row[key].as_f64().unwrap())
+        };
+        assert_eq!(figures(annual), [120.0, 220.0, 220.0, 52.0]);
+        assert_eq!(figures(quarter), [135.0, 230.0, 208.0, 51.0]);
+        assert_eq!(quarter["prev_shares_out"], 54.0);
+        assert_eq!(
+            (&quarter["beneish_m"], &quarter["beneish_m_from"]),
+            (&annual["beneish_m"], &json!("A23"))
+        );
+        let cap_on = |date: &str| {
+            let rows = built.market["prices"].as_array().unwrap();
+            rows.iter().find(|p| p["trade_date"] == date).unwrap()["market_cap"].clone()
+        };
+        assert_eq!(
+            (cap_on("2024-04-30"), cap_on("2024-05-31")),
+            (json!(520.0), json!(510.0))
+        );
+        // Nothing before the quarter was public knows of it.
+        let until = |dataset: &Dataset| -> Vec<Value> {
+            let rows = dataset.market["prices"].as_array().unwrap().iter();
+            let known = |p: &&Value| p["trade_date"].as_str().unwrap() < "2024-05-03";
+            rows.filter(known).cloned().collect()
+        };
+        assert_eq!(until(&built), until(&before));
+
+        // A 10-K for an older year, filed late, after the quarter was reported.
+        let mut late = annual.clone();
+        late["record_id"] = json!("LATE");
+        late["period_end"] = json!("2022-12-31");
+        late["filing_date"] = json!("2024-06-14");
+        late["public_from"] = json!("2024-06-17");
+        built.market["financials"]
+            .as_array_mut()
+            .unwrap()
+            .push(late);
+        let market = FixtureMarket::parse(&built.market.to_string()).unwrap();
+        let us = ["US".to_string()];
+        let on_file = |day: &str| {
+            let day = AsOfDate::new(day).unwrap();
+            let rows = market.get_pit_snapshot(&day, &us).unwrap();
+            (rows[0].fin_record_id.clone(), rows[0].revenue)
+        };
+        assert_eq!(on_file("2024-05-02"), ("A23".into(), 120.0));
+        assert_eq!(on_file("2024-05-03"), ("Q24".into(), 135.0));
+        assert_eq!(on_file("2024-06-28"), ("Q24".into(), 135.0));
+        // What the specialists read is still the latest annual report.
+        let official = market
+            .view(us.to_vec(), BTreeMap::new())
+            .official(&[SOURCE_10K.to_string()]);
+        let texts = official
+            .get_pit_filings("ACME", &AsOfDate::new("2024-05-31").unwrap())
+            .unwrap();
+        assert_eq!(
+            texts.len(),
+            1,
+            "a 10-Q since then does not put the text out of date"
+        );
+        assert_eq!(texts[0].record_id, "A23:mdna");
+    }
+
+    /// Each 10-Q is paired with the fiscal year before it and the same quarter a year
+    /// before. One without either, or without its own core figures, is not used, and how
+    /// many is said; nothing filed after the last day of data is looked at.
+    #[test]
+    fn a_10_q_needs_the_year_before_it_and_the_same_quarter_then() {
+        let facts = quarterly_facts(|_| ());
+        let annual = [(1, &facts, periodic("A23", "2023-12-31"))];
+        let quarterly: Vec<(&Value, PeriodicFiling)> = [
+            ("Q23", "2023-03-31"), // no 10-K for 2022
+            ("Q23-2", "2023-06-30"),
+            ("Q24", "2024-03-31"),
+            ("Q24-2", "2024-06-30"), // paired, but states nothing here
+            ("Q24-3", "2024-09-30"), // filed after the data ends
+        ]
+        .map(|(accession, period)| (&facts, periodic(accession, period)))
+        .into();
+        let mut notes = Vec::new();
+        let used = quarters(
+            &annual,
+            &quarterly,
+            ("2023-01-01", "2024-06-30"),
+            &mut notes,
+        );
+        let accessions: Vec<&str> = used.iter().map(|q| q.filing.accession.as_str()).collect();
+        assert_eq!(accessions, ["Q24"]);
+        assert_eq!(used[0].annual.0.accession, "A23");
+        assert!(
+            notes[0].starts_with("2 quarterly reports not used: no 10-K"),
+            "{notes:?}"
+        );
+        assert!(
+            notes[1].starts_with("1 quarterly report not used: revenue"),
+            "{notes:?}"
+        );
+        // A quarter that ended before the data starts is not read for its own sake.
+        notes.clear();
+        assert!(
+            quarters(
+                &annual,
+                &quarterly,
+                ("2024-04-01", "2024-03-30"),
+                &mut notes
+            )
+            .is_empty()
+        );
+        assert!(notes.is_empty());
     }
 
     /// The M-score is made of what the report states. This year states no gross profit and
