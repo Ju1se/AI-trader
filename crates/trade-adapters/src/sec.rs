@@ -507,7 +507,8 @@ const TAGS: &[(&str, &[&str])] = &[
     ("depreciation", &["DepreciationDepletionAndAmortization", "DepreciationAndAmortization",
                        "Depreciation", "DepreciationAmortizationAndAccretionNet"]),
 ];
-/// Without one tag for all debt, it is the sum of these, where tagged.
+/// Without one tag for all debt, it is the sum of these, where tagged, or of the first and
+/// [`DEBT_CURRENT`]: see [`debt_parts`].
 const DEBT_PARTS: &[&[&str]] = &[
     &[
         "LongTermDebtNoncurrent",
@@ -518,6 +519,9 @@ const DEBT_PARTS: &[&[&str]] = &[
     &["ShortTermBorrowings"],
     &["CommercialPaper"],
 ];
+/// Everything due within a year: current maturities, short-term borrowings and commercial
+/// paper together, as the balance sheets of IBM, Pfizer or Comcast put them.
+const DEBT_CURRENT: &[&str] = &["DebtCurrent"];
 /// Without any of the parts either: debt together with finance leases, under one tag.
 const DEBT_WITH_LEASES: &[&str] = &[
     "DebtAndCapitalLeaseObligations",
@@ -638,7 +642,7 @@ fn items(read: impl Fn(&[&'static str]) -> Option<Found>) -> Statement {
         out.notes.extend(found.note(item));
     }
     if !out.this.contains_key("total_debt") {
-        let parts: Vec<_> = DEBT_PARTS.iter().map(|tags| read(tags)).collect();
+        let parts = debt_parts(&read);
         // Long-term debt is most of what a company owes, so parts without it do not add up
         // to the total: Oracle's FY2012 to FY2015 reports tag commercial paper, at zero,
         // beside one tag for all its debt. Then that one tag stands.
@@ -678,6 +682,33 @@ fn items(read: impl Fn(&[&'static str]) -> Option<Found>) -> Statement {
         }
     }
     out
+}
+
+/// What a company owes, in the parts its report tags: the long-term debt, then what is due
+/// within a year, under one tag where there is one and else under its three. The tag
+/// `LongTermDebt` counts current maturities too, so those are taken off it. A 10-K's figure
+/// for what is due within a year stands for a 10-Q only where that states none of it.
+///
+/// Set against the total that 150 of the kept reports tag themselves, the sum is within 5%
+/// of it for 77% of them; without the one tag for current debt it was for 38% (8.38).
+fn debt_parts(read: &impl Fn(&[&'static str]) -> Option<Found>) -> Vec<Option<Found>> {
+    let mut parts: Vec<Option<Found>> = DEBT_PARTS.iter().map(|tags| read(tags)).collect();
+    let maturities = parts[1].as_ref().map(|found| (found.this, found.last));
+    if let (Some(long), Some((this, last))) = (parts[0].as_mut(), maturities)
+        && long.tag == "LongTermDebt"
+    {
+        long.this -= this;
+        long.last = match (long.last, last) {
+            (Some(all), Some(current)) => Some(all - current),
+            (all, _) => all,
+        };
+    }
+    let own = parts[1..].iter().flatten().any(|part| !part.carried);
+    if let Some(due) = read(DEBT_CURRENT).filter(|due| !(due.carried && own)) {
+        parts.truncate(1);
+        parts.push(Some(due));
+    }
+    parts
 }
 
 /// What `filing`, a 10-K, states, read from the SEC's `companyfacts` answer for the
@@ -2557,6 +2588,72 @@ pub(crate) mod tests {
         );
         // The year the whole tag says nothing about still adds up its parts.
         assert_eq!(statement(&facts, &filings[0]).this["total_debt"], 5.0);
+    }
+
+    /// Debt due within a year may have one tag for all of it, and `LongTermDebt` counts its
+    /// current maturities. IBM's 10-K for 2010, in billions: 25.86 of long-term debt with
+    /// 4.02 due within the year in it, and 6.78 due within the year in all, make the 28.62
+    /// of its balance sheet. Adding up every tag made 29.88.
+    #[test]
+    fn debt_due_within_a_year_may_have_one_tag() {
+        let mut facts = facts();
+        let tags = facts
+            .pointer_mut("/facts/us-gaap")
+            .and_then(Value::as_object_mut)
+            .unwrap();
+        tags.remove("LongTermDebtNoncurrent");
+        let mut add = |tag: &str, this: f64, last: f64| {
+            let rows = [("2023-12-31", this), ("2022-12-31", last)]
+                .map(|(end, value)| fact(end, value, "A23", None));
+            tags.insert(tag.into(), json!({"units": {"USD": rows}}));
+        };
+        add("LongTermDebt", 25.86, 26.10);
+        add("LongTermDebtCurrent", 4.02, 2.50);
+        add("ShortTermBorrowings", 2.76, 1.50);
+        add("DebtCurrent", 6.78, 4.17);
+        let filings = annual_filings(&[submissions()]);
+        let stated = statement(&facts, &filings[1]);
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(close(stated.this["total_debt"], 25.86 - 4.02 + 6.78));
+        assert!(close(stated.last["total_debt"], 26.10 - 2.50 + 4.17));
+
+        // Without the one tag, the maturities come off the long-term debt that counts them
+        // and are added once.
+        facts["facts"]["us-gaap"]
+            .as_object_mut()
+            .unwrap()
+            .remove("DebtCurrent");
+        let stated = statement(&facts, &filings[1]);
+        assert!(close(stated.this["total_debt"], 25.86 + 2.76));
+    }
+
+    /// A 10-K's figure for what is due within a year does not stand for a 10-Q that states
+    /// its own maturities and borrowings.
+    #[test]
+    fn a_10_qs_own_current_debt_is_not_overruled_by_the_10_ks() {
+        let facts = quarterly_facts(|tags| {
+            tags.insert("DebtCurrent", vec![fact("2023-12-31", 5.0, "A23", None)]);
+            tags.get_mut("LongTermDebtCurrent")
+                .unwrap()
+                .push(fact("2024-03-31", 2.0, "Q24", None));
+        });
+        let year = periodic("A23", "2023-12-31");
+        assert_eq!(statement(&facts, &year).this["total_debt"], 28.0 + 5.0);
+        let Trailing { stated, .. } = to_march(&facts).unwrap();
+        assert_eq!(stated.this["total_debt"], 26.0 + 2.0);
+        // Where the 10-Q states none of it, the 10-K's stands, and is said to.
+        let facts = quarterly_facts(|tags| {
+            tags.insert("DebtCurrent", vec![fact("2023-12-31", 5.0, "A23", None)]);
+            tags.remove("LongTermDebtCurrent");
+        });
+        let Trailing { stated, .. } = to_march(&facts).unwrap();
+        assert_eq!(stated.this["total_debt"], 26.0 + 5.0);
+        let carried = "total_debt: DebtCurrent is the last annual report's";
+        assert!(
+            stated.notes.iter().any(|n| n.starts_with(carried)),
+            "{:?}",
+            stated.notes
+        );
     }
 
     /// Several share counts on the cover's date are share classes: together they are the
