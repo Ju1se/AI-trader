@@ -164,13 +164,18 @@ fn the_backtest_selects_like_the_python_mvp_and_matches_its_own_baseline() {
         "periods": bt.periods,
         "pitfalls": pitfalls(&bt, &strategy.backtest, &market.assumptions()),
     });
+    // `PIN_GOLDEN=1 cargo test` writes what this code gives as the new pin.
+    if std::env::var_os("PIN_GOLDEN").is_some() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/backtest.json");
+        std::fs::write(path, serde_json::to_string_pretty(&ours).unwrap() + "\n").unwrap();
+    }
     assert_eq!(
         ours, pinned,
-        "the backtest moved; if intended, pin it again"
+        "the backtest moved; if intended, pin it again with PIN_GOLDEN=1"
     );
     // Four dates are three holding periods: too few for a Sharpe ratio, and it says so.
     assert_eq!(bt.periods.len(), 3);
-    assert!(bt.summary.insufficient_sample && bt.summary.sharpe_ratio.is_none());
+    assert!(bt.summary.insufficient_sample && bt.summary.return_to_volatility.is_none());
 }
 
 /// The survivorship exercise of `docs/资料/8 Common Backtesting Pitfalls Exercise.pdf`, run

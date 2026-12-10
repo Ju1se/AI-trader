@@ -96,9 +96,23 @@ pub struct Summary {
     pub left_universe: usize,
     pub insufficient_sample: bool,
     pub annualized_volatility: Option<f64>,
-    /// Annualised return over annualised volatility; no risk-free rate is subtracted.
-    pub sharpe_ratio: Option<f64>,
+    /// Annualised return over annualised volatility. Not a Sharpe ratio: that subtracts a
+    /// risk-free rate, and this data has none.
+    pub return_to_volatility: Option<f64>,
+    /// Annualised return over the annualised deviation of the periods that lost money
+    /// (Sortino, with zero as the target).
+    pub sortino_ratio: Option<f64>,
+    /// Annualised return over the largest fall from a peak (Calmar).
+    pub calmar_ratio: Option<f64>,
+    /// The largest fall from a peak, at the period ends: a fall and recovery inside a
+    /// period is not seen, so it may be deeper.
     pub max_drawdown: Option<f64>,
+    /// The annualised spread of the return against the benchmark (tracking error).
+    pub tracking_error: Option<f64>,
+    /// The annualised mean return against the benchmark over the tracking error.
+    pub information_ratio: Option<f64>,
+    /// The share of periods that beat the benchmark after costs.
+    pub hit_rate: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -436,12 +450,23 @@ fn summarize(periods: &[Period], config: &BacktestConfig) -> Summary {
         (mean_traded > 1e-9).then(|| (mean_gross_excess / mean_traded * 1e5).round() / 10.0);
 
     let enough = n >= config.min_periods.max(2);
+    let per_year = if years > 0.0 { (n as f64) / years } else { 0.0 };
+    // The standard deviation of one period, annualised: the standard error of the mean
+    // times sqrt(n), times the square root of the periods in a year.
+    let annual_spread = |xs: &[f64]| {
+        mean_and_error(xs)
+            .1
+            .filter(|_| enough && years > 0.0)
+            .map(|se| se * (n as f64).sqrt() * per_year.sqrt())
+    };
     let net: Vec<f64> = periods.iter().map(|p| p.net_return).collect();
-    let volatility = mean_and_error(&net)
-        .1
-        .filter(|_| enough && years > 0.0)
-        // The standard error times sqrt(n) is the standard deviation of one period.
-        .map(|se| se * (n as f64).sqrt() * ((n as f64) / years).sqrt());
+    let volatility = annual_spread(&net);
+    let tracking_error = annual_spread(&excess);
+    let downside = (enough && years > 0.0).then(|| {
+        let losses = net.iter().map(|r| r.min(0.0).powi(2)).sum::<f64>();
+        (losses / (n as f64)).sqrt() * per_year.sqrt()
+    });
+    let ratio = |over: Option<f64>| over.filter(|v| *v > 1e-9).map(|v| round4(annualized / v));
 
     Summary {
         periods: n,
@@ -463,10 +488,18 @@ fn summarize(periods: &[Period], config: &BacktestConfig) -> Summary {
         left_universe: periods.iter().map(|p| p.left_universe.len()).sum(),
         insufficient_sample: !enough,
         annualized_volatility: volatility.map(round4),
-        sharpe_ratio: volatility
-            .filter(|v| *v > 1e-9)
-            .map(|v| round4(annualized / v)),
+        return_to_volatility: ratio(volatility),
+        sortino_ratio: ratio(downside),
+        calmar_ratio: ratio(enough.then_some(-drawdown)),
         max_drawdown: enough.then(|| round4(drawdown)),
+        tracking_error: tracking_error.map(round4),
+        information_ratio: tracking_error
+            .filter(|v| *v > 1e-9)
+            .map(|v| round4(mean_excess * per_year / v)),
+        hit_rate: enough.then(|| {
+            let beat = excess.iter().filter(|x| **x > 0.0).count();
+            round4(beat as f64 / n as f64)
+        }),
     }
 }
 
@@ -784,7 +817,15 @@ mod tests {
             "{costs:?}"
         );
         assert!(!s.insufficient_sample);
-        assert!(s.sharpe_ratio.is_some() && s.max_drawdown.is_some());
+        assert!(s.return_to_volatility.is_some() && s.max_drawdown.is_some());
+        // Excess 0.049, -0.001 and -0.05095 (0.09905 against 0.15): one period in three.
+        assert_eq!(s.hit_rate, Some(0.3333));
+        // No period lost more than the one 0.1% cost: the downside is tiny, Sortino large.
+        assert!(s.sortino_ratio.unwrap() > 50.0);
+        // Never below a peak by more than that 0.1%.
+        assert!((s.max_drawdown.unwrap() + 0.001).abs() < 1e-4);
+        let (te, ir) = (s.tracking_error.unwrap(), s.information_ratio.unwrap());
+        assert!(te > 0.0 && ir < 0.0, "{te} {ir}");
     }
 
     /// Holding the same equal weights is not free: what drifted is traded back.
@@ -821,7 +862,15 @@ mod tests {
         let s = settle(&market, &schedule, &config(10, 24)).unwrap().summary;
         assert!(s.insufficient_sample);
         assert_eq!(
-            (s.sharpe_ratio, s.annualized_volatility, s.max_drawdown),
+            (
+                s.return_to_volatility,
+                s.annualized_volatility,
+                s.max_drawdown
+            ),
+            (None, None, None)
+        );
+        assert_eq!(
+            (s.information_ratio, s.hit_rate, s.calmar_ratio),
             (None, None, None)
         );
         assert_eq!(s.excess_interval_95, None);
