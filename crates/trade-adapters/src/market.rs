@@ -35,9 +35,19 @@ struct Financial {
     record_id: String,
     ticker: String,
     filing_date: String,
+    /// The first day whose close may use it. Data built before this was recorded uses the
+    /// filing date.
+    #[serde(default)]
+    public_from: Option<String>,
     period_end: String,
     #[serde(flatten)]
     rest: Map<String, Value>,
+}
+
+impl Financial {
+    fn public_from(&self) -> &str {
+        self.public_from.as_deref().unwrap_or(&self.filing_date)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,7 +81,16 @@ struct Filing {
     section: String,
     period_end: String,
     filing_date: String,
+    /// As for [`Financial`]: when it may be used, with the filing date as the fallback.
+    #[serde(default)]
+    public_from: Option<String>,
     content: String,
+}
+
+impl Filing {
+    fn public_from(&self) -> &str {
+        self.public_from.as_deref().unwrap_or(&self.filing_date)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,7 +163,7 @@ impl FixtureMarket {
                     .0
                     .financials
                     .iter()
-                    .filter(|f| f.ticker == s.ticker && f.filing_date.as_str() <= day)
+                    .filter(|f| f.ticker == s.ticker && f.public_from() <= day)
                     .max_by(|a, b| {
                         (&a.filing_date, &a.period_end).cmp(&(&b.filing_date, &b.period_end))
                     })?;
@@ -166,12 +185,12 @@ impl FixtureMarket {
         self.0
             .filings
             .iter()
-            .any(|f| f.record_id == record_id && filed(&f.filing_date))
+            .any(|f| f.record_id == record_id && filed(f.public_from()))
             || self
                 .0
                 .financials
                 .iter()
-                .any(|f| f.record_id == record_id && filed(&f.filing_date))
+                .any(|f| f.record_id == record_id && filed(f.public_from()))
     }
 
     /// Where a filing came from, such as `SEC_EDGAR_10K`. `None` for a record that is not a
@@ -198,7 +217,7 @@ impl FixtureMarket {
     /// The day the latest accounts of `ticker` public on `as_of` were filed.
     fn accounts_filed(&self, ticker: &str, as_of: &AsOfDate) -> Option<&str> {
         let filed = (self.0.financials.iter())
-            .filter(|f| f.ticker == ticker && f.filing_date.as_str() <= as_of.as_str());
+            .filter(|f| f.ticker == ticker && f.public_from() <= as_of.as_str());
         filed.map(|f| f.filing_date.as_str()).max()
     }
 
@@ -207,7 +226,7 @@ impl FixtureMarket {
             .0
             .filings
             .iter()
-            .filter(|f| f.ticker == ticker && f.filing_date.as_str() <= as_of.as_str())
+            .filter(|f| f.ticker == ticker && f.public_from() <= as_of.as_str())
             .collect();
         visible.sort_by(|a, b| {
             b.filing_date
@@ -451,6 +470,39 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A report accepted after the close counts from the next day, its figures and its texts
+    /// alike. Data that does not say when falls back to the filing date.
+    #[test]
+    fn a_report_counts_from_its_first_close() {
+        let data = serde_json::json!({
+            "securities": [{"ticker": "GIS", "market": "US", "list_date": "2000-01-01"}],
+            "financials": [
+                {"record_id": "FY20", "ticker": "GIS", "filing_date": "2020-07-02",
+                 "period_end": "2020-05-31"},
+                {"record_id": "FY21", "ticker": "GIS", "filing_date": "2021-06-30",
+                 "public_from": "2021-07-01", "period_end": "2021-05-30"},
+            ],
+            "prices": [],
+            "filings": [{"record_id": "FY21:mdna", "ticker": "GIS", "source": "SEC_EDGAR_10K",
+                         "section": "mdna", "period_end": "2021-05-30",
+                         "filing_date": "2021-06-30", "public_from": "2021-07-01",
+                         "content": "text"}],
+        });
+        let market = FixtureMarket::parse(&data.to_string()).unwrap();
+        let day = |d: &str| AsOfDate::new(d).unwrap();
+        assert!(market.record_public("FY20", &day("2020-07-02")));
+        for record in ["FY21", "FY21:mdna"] {
+            assert!(
+                !market.record_public(record, &day("2021-06-30")),
+                "{record}"
+            );
+            assert!(market.record_public(record, &day("2021-07-01")), "{record}");
+        }
+        let view = market.view(vec!["US".into()], BTreeMap::new());
+        let read = |d: &str| view.get_pit_filings("GIS", &day(d)).unwrap().len();
+        assert_eq!((read("2021-06-30"), read("2021-07-01")), (0, 1));
     }
 
     /// Returns run from one date to the next, for exactly the securities in the first

@@ -2,13 +2,14 @@
 //! they were filed and from daily prices.
 //!
 //! The rules that keep anything from reaching a date before it was public:
-//! - a report counts from the day it was filed, and holds what that filing said: this
-//!   year's figures and last year's side by side, never a later restatement;
+//! - a report counts from the first close after the SEC accepted it (`public_from`), and
+//!   holds what that filing said: this year's figures and last year's side by side, never
+//!   a later restatement;
 //! - market value is on every price row: that day's close times the shares in the latest
 //!   report filed by then, both on today's share basis, so valuation moves with the price;
 //! - returns and momentum use the dividend-adjusted close, and nothing else does, because
 //!   that adjustment lowers old prices by dividends paid later;
-//! - a text counts from its report's filing day.
+//! - a text counts from its report's first close, as its figures do.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -419,7 +420,8 @@ fn beta(stock: &PriceHistory, benchmark: &PriceHistory, date: &str) -> f64 {
 /// One annual record, and what the price rows need from it.
 struct Record {
     row: Value,
-    filed: String,
+    /// The first day whose close may use it: see [`AnnualFiling::public_from`].
+    public: String,
     period: String,
     shares: f64,
     debt: f64,
@@ -597,6 +599,7 @@ fn record(
         "industry": company.industry,
         "period_end": filing.period,
         "filing_date": filing.filed,
+        "public_from": filing.public_from(),
         "book_value": equity,
         "market_cap": market_cap,
         "enterprise_value": market_cap + total_debt - cash,
@@ -629,7 +632,7 @@ fn record(
     });
     Some(Record {
         row,
-        filed: filing.filed.clone(),
+        public: filing.public_from(),
         period: filing.period.clone(),
         shares,
         debt: total_debt,
@@ -647,7 +650,7 @@ fn text_row(ticker: &str, filing: &AnnualFiling, section: &str, content: &str) -
         "record_id": format!("{}:{section}", filing.accession),
         "ticker": ticker, "market": "US", "source": SOURCE_10K,
         "section": section, "period_end": filing.period,
-        "filing_date": filing.filed, "content": content,
+        "filing_date": filing.filed, "public_from": filing.public_from(), "content": content,
     })
 }
 
@@ -727,8 +730,8 @@ pub fn build(
             });
             let on_file = records
                 .iter()
-                .filter(|r| r.filed <= day.date)
-                .max_by(|a, b| (&a.filed, &a.period).cmp(&(&b.filed, &b.period)));
+                .filter(|r| r.public <= day.date)
+                .max_by(|a, b| (&a.public, &a.period).cmp(&(&b.public, &b.period)));
             if let Some(on_file) = on_file {
                 let market_cap = day.close * on_file.shares;
                 row["market_cap"] = json!(market_cap);
@@ -785,6 +788,7 @@ pub fn build(
         "notes": notes_of,
         "assumptions": {
             "statements": "each 10-K as first filed; the year before is the one printed in the same filing",
+            "public_from": "the first day whose close may use a 10-K: the day the SEC accepted it if before 4 p.m. New York time, else the next day; the day after the filing date when no acceptance time is listed",
             "market_cap": "each day's close times the shares in the latest report filed by then, both on today's share basis",
             "shares": "the count on the report's cover, multiplied by later stock splits",
             "insider_net_buy_usd": "not in the reports; 0",
@@ -804,7 +808,7 @@ pub fn build(
         // Stated to whoever reads a result made from this data: these go into every task
         // contract, delivery and backtest.
         "assumptions": [
-            "look_ahead:financials_count_from_their_real_filing_date_and_are_as_first_filed",
+            "look_ahead:financials_count_from_the_first_close_after_the_sec_accepted_them_and_are_as_first_filed",
             "look_ahead:market_value_is_each_days_close_times_the_shares_on_file",
             "survivorship:universe_is_stocks_listed_today",
             "costs:prices_are_daily_closes_without_spreads",
@@ -912,6 +916,7 @@ mod tests {
                 .map(|year| AnnualFiling {
                     accession: format!("A{year}"),
                     filed: format!("{}-02-20", year.parse::<i32>().unwrap() + 1),
+                    accepted: String::new(),
                     period: format!("{year}-12-31"),
                     document: "a.htm".into(),
                 })
