@@ -653,6 +653,10 @@ pub struct PitSecuritySnapshot {
     /// for the industries they were estimated on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sic: Option<u32>,
+    /// Filings of the year before the date that say something went wrong with the
+    /// accounts, as `kind:date`: `late_filing`, `auditor_change` or `non_reliance`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filing_events: Vec<String>,
     /// Statement items the report does not state, by name ("gross_profit", "total_debt").
     /// The figure given for such an item is a placeholder: whatever rests on it is unknown
     /// for this security, to be left neutral and never ranked or vetoed on.

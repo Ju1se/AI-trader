@@ -1016,6 +1016,7 @@ mod tests {
             is_halted: false,
             is_st: false,
             sic: None,
+            filing_events: Vec::new(),
             not_stated: Vec::new(),
         }
     }

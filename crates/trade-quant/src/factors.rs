@@ -509,6 +509,13 @@ pub fn score_pit_universe(
         if raw_acc > pen.accruals_above {
             m_pen += 0.5;
         }
+        // A change of auditor is often routine, but it is also how trouble with the
+        // accounts first shows: a half point, and said so for a person to look at.
+        let event =
+            |kind: &str| (row.filing_events.iter()).any(|e| e.split(':').next() == Some(kind));
+        if event("auditor_change") {
+            m_pen += 0.5;
+        }
         let l_pen = sf["amihud_illiq"].max(0.0);
         let risk_penalty = pen.distress_weight * d_pen
             + pen.manipulation_weight * m_pen
@@ -538,10 +545,24 @@ pub fn score_pit_universe(
         if row.cfo < 0.0 && row.net_income > 0.0 {
             veto_reasons.push("negative_cfo_positive_ni".into());
         }
+        // Within the year: the company said its earlier statements cannot be relied on, or
+        // could not file a 10-K or 10-Q on time.
+        if event("non_reliance") {
+            veto_reasons.push("non_reliance_on_past_statements".into());
+        }
+        if event("late_filing") {
+            veto_reasons.push("late_filing_notice".into());
+        }
         if row.adv_usd < params.min_adv_usd || row.is_halted || row.is_st {
             veto_reasons.push("illiquidity_or_restricted".into());
         }
 
+        let mut assumptions = assumptions[idx].clone();
+        assumptions.extend(
+            row.filing_events
+                .iter()
+                .map(|e| format!("filing_event:{e}")),
+        );
         results.push(QuantSecurityResult {
             ticker: row.ticker.clone(),
             name: row.name.clone(),
@@ -561,7 +582,7 @@ pub fn score_pit_universe(
             hard_veto: !veto_reasons.is_empty(),
             veto_reasons,
             adv_usd: row.adv_usd,
-            assumptions: assumptions[idx].clone(),
+            assumptions,
         });
     }
 
@@ -626,6 +647,7 @@ mod tests {
             is_halted: false,
             is_st: false,
             sic: None,
+            filing_events: Vec::new(),
             not_stated: Vec::new(),
         }
     }
@@ -753,6 +775,39 @@ mod tests {
         for vetoed in ["MAKER", "UNKNOWN"] {
             assert!(get(vetoed).veto_reasons[0].starts_with("distress_zscore"));
         }
+    }
+
+    /// Within a year of an 8-K saying earlier statements cannot be relied on, or of a notice
+    /// that a report will be late, a company is vetoed; a change of auditor costs a half
+    /// point of the manipulation penalty and is put in front of a person.
+    #[test]
+    fn filings_that_say_the_accounts_went_wrong_count() {
+        let as_of = AsOfDate::new("2026-02-10").unwrap();
+        let with = |ticker: &str, event: &str| PitSecuritySnapshot {
+            filing_events: vec![format!("{event}:2025-11-03")],
+            ..company(ticker)
+        };
+        let rows = [
+            company("A"),
+            with("RESTATED", "non_reliance"),
+            with("LATE", "late_filing"),
+            with("AUDITOR", "auditor_change"),
+        ];
+        let scored = score_pit_universe(&rows, &as_of, &FactorParams::default());
+        let get = |t: &str| scored.iter().find(|r| r.ticker == t).unwrap();
+        assert_eq!(
+            get("RESTATED").veto_reasons,
+            ["non_reliance_on_past_statements"]
+        );
+        assert_eq!(get("LATE").veto_reasons, ["late_filing_notice"]);
+        let auditor = get("AUDITOR");
+        assert!(auditor.veto_reasons.is_empty());
+        assert!((auditor.risk_penalty - get("A").risk_penalty - 0.15 * 0.5).abs() < 1e-4);
+        assert!(
+            auditor
+                .assumptions
+                .contains(&"filing_event:auditor_change:2025-11-03".to_string())
+        );
     }
 
     #[test]

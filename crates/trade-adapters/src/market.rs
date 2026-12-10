@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use trade_core::{
     AsOfDate, FilingDate, PeriodEndDate, PitMarketSource, PitSecuritySnapshot, ReadOnlyPitView,
-    UntrustedFiling,
+    UntrustedFiling, date_of_day, day_number,
 };
 
 /// Fields the point-in-time rules look at are typed; `rest` keeps the others as they are.
@@ -132,6 +132,28 @@ struct Fixture {
     assumptions: Vec<String>,
     #[serde(default)]
     index: Option<Index>,
+    #[serde(default)]
+    events: Vec<Event>,
+}
+
+/// A filing that says something went wrong with the accounts.
+#[derive(Debug, Deserialize)]
+struct Event {
+    ticker: String,
+    kind: String,
+    filing_date: String,
+    public_from: String,
+}
+
+/// The events of `ticker` in the year before `as_of`: public by its close, and not older,
+/// as `kind:filing date`.
+fn within_a_year(events: &[Event], ticker: &str, as_of: &AsOfDate) -> Vec<String> {
+    let year_before = date_of_day(day_number(as_of.as_str()) - 365);
+    (events.iter())
+        .filter(|e| e.ticker == ticker && e.public_from.as_str() <= as_of.as_str())
+        .filter(|e| e.public_from > year_before)
+        .map(|e| format!("{}:{}", e.kind, e.filing_date))
+        .collect()
 }
 
 /// Market data loaded from a fixture. Cheap to clone.
@@ -345,7 +367,11 @@ impl PitMarketSource for FixtureMarket {
     ) -> Result<Vec<PitSecuritySnapshot>, String> {
         self.active(as_of, markets)
             .into_iter()
-            .map(|(s, f, p)| snapshot_of(s, f, p))
+            .map(|(s, f, p)| {
+                let mut snapshot = snapshot_of(s, f, p)?;
+                snapshot.filing_events = within_a_year(&self.0.events, &s.ticker, as_of);
+                Ok(snapshot)
+            })
             .collect()
     }
 
@@ -522,6 +548,23 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// An event counts from its first close and for a year: not before, not after.
+    #[test]
+    fn an_event_counts_for_the_year_after_it_was_public() {
+        let event = |ticker: &str, public: &str| Event {
+            ticker: ticker.into(),
+            kind: "auditor_change".into(),
+            filing_date: "2014-07-30".into(),
+            public_from: public.into(),
+        };
+        let events = [event("HON", "2014-07-31"), event("ABT", "2014-07-31")];
+        let on = |d: &str| within_a_year(&events, "HON", &AsOfDate::new(d).unwrap());
+        assert!(on("2014-07-30").is_empty());
+        assert_eq!(on("2014-07-31"), ["auditor_change:2014-07-30"]);
+        assert_eq!(on("2015-07-30").len(), 1);
+        assert!(on("2015-07-31").is_empty());
     }
 
     /// A decision at a close trades at the next day's close where the data gives it, for

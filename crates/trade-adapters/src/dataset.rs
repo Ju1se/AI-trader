@@ -18,7 +18,8 @@ use std::sync::{Mutex, PoisonError};
 use serde_json::{Value, json};
 
 use crate::sec::{
-    AnnualFiling, Hosts, Items, Kept, SOURCE_10K, SecClient, Statement, annual_filings, statement,
+    AnnualFiling, FilingEvent, Hosts, Items, Kept, SOURCE_10K, SecClient, Statement,
+    annual_filings, filing_events, statement,
 };
 use crate::yahoo::{PriceHistory, fetch_prices};
 
@@ -59,6 +60,8 @@ pub struct Company {
     pub reports: Vec<Report>,
     /// What could not be fetched, such as a report's text.
     pub notes: Vec<String>,
+    /// Late-filing notices and 8-Ks about the auditor or restated accounts, oldest first.
+    pub events: Vec<FilingEvent>,
 }
 
 /// `market` is the market file; `run` says which dates to rebalance on and what every
@@ -274,6 +277,11 @@ impl Sources {
             prices,
             reports: Vec::new(),
             notes: Vec::new(),
+            // Nothing filed after the last day of data, as for the reports.
+            events: (filing_events(&pages).into_iter())
+                .chain(earlier.iter().flat_map(|(_, (_, old))| filing_events(old)))
+                .filter(|e| e.filed.as_str() <= until)
+                .collect(),
         };
         // A predecessor's reports count only for years before this registrant's first: after
         // a reorganization the old company may go on filing as a subsidiary, with other
@@ -695,8 +703,8 @@ pub fn build(
     calibration: &Value,
     quarters: usize,
 ) -> Dataset {
-    let (mut securities, mut financials, mut prices, mut filings) =
-        (vec![], vec![], vec![], vec![]);
+    let (mut securities, mut financials, mut prices, mut filings, mut events) =
+        (vec![], vec![], vec![], vec![], vec![]);
     let mut notes_of: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     // For each quarter end, the companies with a year of prices and a report on file, by
     // industry group.
@@ -775,6 +783,12 @@ pub fn build(
                 filings.push(text_row(&company.ticker, &report.filing, section, content));
             }
         }
+        events.extend(company.events.iter().map(|e| {
+            json!({
+                "ticker": company.ticker, "kind": e.kind, "form": e.form,
+                "accession": e.accession, "filing_date": e.filed, "public_from": e.public_from,
+            })
+        }));
         financials.extend(records.into_iter().map(|r| r.row));
     }
 
@@ -822,6 +836,7 @@ pub fn build(
             "operating_income": "as tagged, or income before taxes plus interest expense",
             "trading": "a rebalance decided at a month-end close buys and sells at the next trading day's close (next_adj_close on each price row); the last day fetched has no next day and trades at its own close",
             "index": "the benchmark's month-end prices, traded the same way, for comparing with the market",
+            "events": "late-filing notices (NT 10-K, NT 10-Q) and 8-Ks reporting a change of auditor (item 4.01) or that earlier statements should not be relied on (item 4.02), from the SEC's lists of filings, each counting from the first close after it was accepted",
             "sic": "each security's SEC industry code: Altman's Z is ranked, penalised and vetoed on for manufacturing (SIC 2000-3999) only, the firms it was estimated on, and left neutral elsewhere",
             "wacc": "4% plus 5.5% times the stock's three-year monthly beta to the benchmark before the filing, kept between 6% and 12%",
             "roic": format!("EBIT after a {:.0}% tax rate, over equity plus debt minus cash", TAX_RATE * 100.0),
@@ -849,6 +864,7 @@ pub fn build(
         "financials": financials,
         "prices": prices,
         "filings": filings,
+        "events": events,
         "agent_calibration": calibration,
         // Stated to whoever reads a result made from this data: these go into every task
         // contract, delivery and backtest.
@@ -1023,6 +1039,7 @@ mod tests {
             prices,
             reports,
             notes: vec![],
+            events: vec![],
         }
     }
 

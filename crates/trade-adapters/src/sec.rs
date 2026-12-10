@@ -307,12 +307,76 @@ impl AnnualFiling {
     /// p.m. carries that day as its filing date, but nobody could trade on it at that
     /// day's close. Without an acceptance time, the day after the filing date.
     pub fn public_from(&self) -> String {
-        match eastern(&self.accepted) {
-            Some((day, minute)) if minute < 16 * 60 => date_of_day(day),
-            Some((day, _)) => date_of_day(day + 1),
-            None => date_of_day(day_number(&self.filed) + 1),
+        first_close(&self.filed, &self.accepted)
+    }
+}
+
+/// The first day whose close may act on a filing dated `filed` and accepted at `accepted`
+/// (UTC, possibly empty): see [`AnnualFiling::public_from`].
+pub fn first_close(filed: &str, accepted: &str) -> String {
+    match eastern(accepted) {
+        Some((day, minute)) if minute < 16 * 60 => date_of_day(day),
+        Some((day, _)) => date_of_day(day + 1),
+        None => date_of_day(day_number(filed) + 1),
+    }
+}
+
+/// A filing that says something went wrong with the accounts, from the SEC's lists of a
+/// company's filings: a notice that a 10-K or 10-Q will be late (form 12b-25, listed as
+/// NT 10-K or NT 10-Q), or an 8-K reporting a change of auditor (item 4.01) or that earlier
+/// statements should no longer be relied on (item 4.02).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilingEvent {
+    pub accession: String,
+    /// `late_filing`, `auditor_change` or `non_reliance`.
+    pub kind: &'static str,
+    pub form: String,
+    pub filed: String,
+    pub public_from: String,
+}
+
+/// The events in `pages`, oldest first, each filing once.
+pub fn filing_events(pages: &[Value]) -> Vec<FilingEvent> {
+    let mut found = Vec::new();
+    for page in pages {
+        let list = page.pointer("/filings/recent").unwrap_or(page);
+        let column = |name: &str| list[name].as_array().cloned().unwrap_or_default();
+        let text = |cell: &Value| cell.as_str().unwrap_or_default().to_string();
+        let (forms, accessions, filed, accepted, items) = (
+            column("form"),
+            column("accessionNumber"),
+            column("filingDate"),
+            column("acceptanceDateTime"),
+            column("items"),
+        );
+        for (k, form) in forms.iter().map(text).enumerate() {
+            let cell = |cells: &[Value]| cells.get(k).map(text).unwrap_or_default();
+            let listed = cell(&items);
+            let item = |code: &str| listed.split(',').any(|i| i.trim() == code);
+            let eight_k = form == "8-K" || form == "8-K/A";
+            let kinds = [
+                (
+                    form.starts_with("NT 10-K") || form.starts_with("NT 10-Q"),
+                    "late_filing",
+                ),
+                (eight_k && item("4.01"), "auditor_change"),
+                (eight_k && item("4.02"), "non_reliance"),
+            ];
+            for (_, kind) in kinds.into_iter().filter(|(is, _)| *is) {
+                let (date, at) = (cell(&filed), cell(&accepted));
+                found.push(FilingEvent {
+                    accession: cell(&accessions),
+                    kind,
+                    form: form.clone(),
+                    public_from: first_close(&date, &at),
+                    filed: date,
+                });
+            }
         }
     }
+    found.sort_by(|a, b| (&a.filed, &a.accession, a.kind).cmp(&(&b.filed, &b.accession, b.kind)));
+    found.dedup_by(|a, b| a.accession == b.accession && a.kind == b.kind);
+    found
 }
 
 /// A UTC time (`YYYY-MM-DDTHH:MM...`) in New York: the day number and the minute of that
@@ -1730,6 +1794,36 @@ pub(crate) mod tests {
             "reportDate": ["2023-12-31", "2023-09-30", "2022-12-31"],
             "primaryDocument": ["a23.htm", "q3.htm", "a22.htm"],
         }}})
+    }
+
+    /// Late-filing notices and 8-Ks about the auditor or restated accounts are found in the
+    /// lists, each once; other forms and items are not events.
+    #[test]
+    fn the_lists_say_when_accounts_went_wrong() {
+        let listed = json!({"filings": {"recent": {
+            "form": ["8-K", "NT 10-K", "8-K", "10-K", "8-K/A", "NT 11-K"],
+            "accessionNumber": ["E1", "E2", "E3", "A1", "E1", "E4"],
+            "filingDate": ["2006-08-04", "2006-12-15", "2014-07-30", "2007-01-01", "2006-08-04", "2008-06-30"],
+            "acceptanceDateTime": ["2006-08-04T21:00:00.000Z", "", "2014-07-30T12:00:00.000Z",
+                                   "", "2006-08-04T21:00:00.000Z", ""],
+            "items": ["2.02,4.02,9.01", "", "4.01,9.01", "", "2.02,4.02,9.01", ""],
+            "reportDate": ["", "", "", "2006-09-30", "", ""],
+            "primaryDocument": ["", "", "", "a.htm", "", ""],
+        }}});
+        let events = filing_events(&[listed]);
+        let seen: Vec<(&str, &str, &str)> = (events.iter())
+            .map(|e| (e.kind, e.filed.as_str(), e.public_from.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                // Accepted at 5 p.m. New York time: public from the next day.
+                ("non_reliance", "2006-08-04", "2006-08-05"),
+                // No acceptance time: the day after the filing date.
+                ("late_filing", "2006-12-15", "2006-12-16"),
+                ("auditor_change", "2014-07-30", "2014-07-30"),
+            ]
+        );
     }
 
     /// A filing counts from the first close after the SEC accepted it, in New York time.
